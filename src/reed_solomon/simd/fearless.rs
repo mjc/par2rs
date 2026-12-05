@@ -1,9 +1,9 @@
 //! Cache-tiled GF(2^16) multiply-accumulate with split byte planes.
 
 use super::common::{build_nibble_tables_from_coeff, NibbleTables};
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-use fearless_simd::u8x32;
 use fearless_simd::{dispatch, u8x16, Level, Simd, SimdBase};
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+use fearless_simd::{u8x32, SimdCombine};
 use rayon::prelude::*;
 
 const TILE_BYTES: usize = 1024;
