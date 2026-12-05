@@ -10,8 +10,11 @@ use super::packet_generator::generate_recovery_set_id;
 use super::progress::CreateReporter;
 use super::source_file::{normalize_packet_path, packet_name_from_path, SourceFileInfo};
 use super::types::CreateConfig;
-use crate::create::backend::CreateRecoveryBackend;
+use crate::checksum::md5x2::Md5State;
+use crate::create::backend::{BatchInputSlot, CreateRecoveryBackend};
 use crate::domain::{BlockSize, ChunkSize, RecoverySetId, SourceBlockCount};
+use crate::reed_solomon::AlignedVec;
+use rayon::prelude::*;
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
@@ -26,35 +29,42 @@ fn default_output_base_path(output_name: &str) -> PathBuf {
         .to_path_buf()
 }
 
+/// Build the 68-byte PAR2 recovery slice packet header (including packet MD5).
+fn build_recovery_slice_packet_header(
+    exponent: u32,
+    recovery_data: &[u8],
+    recovery_set_id: RecoverySetId,
+) -> [u8; 68] {
+    let packet_length = 68u64 + recovery_data.len() as u64;
+    let mut header = [0u8; 68];
+    header[0..8].copy_from_slice(crate::packets::MAGIC_BYTES);
+    header[8..16].copy_from_slice(&packet_length.to_le_bytes());
+    header[32..48].copy_from_slice(recovery_set_id.as_bytes());
+    header[48..64].copy_from_slice(RECOVERY_PACKET_TYPE);
+    header[64..68].copy_from_slice(&exponent.to_le_bytes());
+
+    let mut hasher = Md5State::new();
+    hasher.update(&header[32..68]);
+    hasher.update(recovery_data);
+    let computed_md5 = hasher.finalize_bytes();
+    header[16..32].copy_from_slice(&computed_md5);
+    header
+}
+
 /// Serialize and write a single PAR2 recovery slice packet
 ///
 /// Computes the packet MD5, builds the packet, and writes it to `writer`.
 ///
 /// Reference: par2cmdline-turbo/src/par2creator.cpp WriteRecoveryPackets()
+#[cfg(test)]
 fn write_recovery_slice_packet<W: std::io::Write>(
     writer: &mut W,
     exponent: u32,
     recovery_data: &[u8],
     recovery_set_id: RecoverySetId,
 ) -> std::io::Result<()> {
-    use md5::{Digest, Md5};
-
-    let packet_length = 8 + 8 + 16 + 16 + 16 + 4 + recovery_data.len() as u64;
-
-    // Compute MD5 over: set_id || type || exponent || data
-    let mut hasher = Md5::new();
-    hasher.update(recovery_set_id.as_bytes());
-    hasher.update(RECOVERY_PACKET_TYPE);
-    hasher.update(exponent.to_le_bytes());
-    hasher.update(recovery_data);
-    let computed_md5 = hasher.finalize();
-
-    writer.write_all(crate::packets::MAGIC_BYTES)?;
-    writer.write_all(&packet_length.to_le_bytes())?;
-    writer.write_all(&computed_md5)?;
-    writer.write_all(recovery_set_id.as_bytes())?;
-    writer.write_all(RECOVERY_PACKET_TYPE)?;
-    writer.write_all(&exponent.to_le_bytes())?;
+    let header = build_recovery_slice_packet_header(exponent, recovery_data, recovery_set_id);
+    writer.write_all(&header)?;
     writer.write_all(recovery_data)
 }
 
@@ -115,7 +125,6 @@ fn encode_and_hash_files(
     use crate::checksum::compute_file_id;
     use crate::create::source_file::BlockChecksum;
     use crc32fast::Hasher as Crc32Hasher;
-    use md5::{Digest, Md5};
     use std::fs::File;
     use std::io::{Read, Seek};
 
@@ -125,10 +134,11 @@ fn encode_and_hash_files(
         .map_err(|err| CreateError::Other(format!("failed to create thread pool: {err}")))?;
 
     let mut file_handles: Vec<File> = Vec::with_capacity(source_files.len());
-    let mut file_md5_states: Vec<Md5> = Vec::with_capacity(source_files.len());
+    let mut file_positions: Vec<u64> = Vec::with_capacity(source_files.len());
+    let mut file_md5_states: Vec<Md5State> = Vec::with_capacity(source_files.len());
     let mut file_16k_buffers: Vec<Vec<u8>> = Vec::with_capacity(source_files.len());
 
-    let mut block_md5_states: Vec<Md5> = Vec::with_capacity(source_block_count as usize);
+    let mut block_md5_states: Vec<Md5State> = Vec::with_capacity(source_block_count as usize);
     let mut block_crc32_states: Vec<Crc32Hasher> = Vec::with_capacity(source_block_count as usize);
 
     // Per-file metadata: (block_count, global_block_offset)
@@ -137,13 +147,14 @@ fn encode_and_hash_files(
 
     for file in source_files {
         file_handles.push(open_for_reading(&file.path)?);
-        file_md5_states.push(Md5::new());
+        file_positions.push(0);
+        file_md5_states.push(Md5State::new());
         file_16k_buffers.push(vec![0u8; (file.size as usize).min(16 * 1024)]);
 
         let block_count = file.calculate_block_count(block_size);
         file_block_meta.push((block_count, global_block_offset));
         for _ in 0..block_count {
-            block_md5_states.push(Md5::new());
+            block_md5_states.push(Md5State::new());
             block_crc32_states.push(Crc32Hasher::new());
         }
         global_block_offset += block_count;
@@ -157,6 +168,19 @@ fn encode_and_hash_files(
             chunk_size,
         );
         let mut recovery_blocks = backend.recovery_blocks(block_size as usize);
+        let batch_cap = backend.batch_capacity().max(1);
+        let mut cur_batch: Vec<BatchInputSlot> = (0..batch_cap)
+            .map(|_| BatchInputSlot {
+                source_idx: 0,
+                data: AlignedVec::new_zeroed(chunk_size),
+            })
+            .collect();
+        let mut next_batch: Vec<BatchInputSlot> = (0..batch_cap)
+            .map(|_| BatchInputSlot {
+                source_idx: 0,
+                data: AlignedVec::new_zeroed(chunk_size),
+            })
+            .collect();
 
         // Main chunk loop
         let mut block_offset = 0u64;
@@ -164,11 +188,26 @@ fn encode_and_hash_files(
             let chunk_len = ((block_size - block_offset) as usize).min(chunk_size);
             backend.begin_chunk(chunk_len);
 
-            let mut file_block_idx = 0usize;
+            let mut cur_file_idx = 0usize;
+            let mut cur_block_in_file = 0u32;
+            let mut cur_global_block_idx = 0usize;
 
-            for (file_idx, file) in source_files.iter().enumerate() {
-                let (block_count, _) = file_block_meta[file_idx];
-                for block_idx in 0..block_count {
+            let mut fill_batch = |batch: &mut [BatchInputSlot]| -> CreateResult<usize> {
+                let mut filled = 0usize;
+                while filled < batch.len() && cur_file_idx < source_files.len() {
+                    let (block_count, _) = file_block_meta[cur_file_idx];
+                    if cur_block_in_file >= block_count {
+                        cur_file_idx += 1;
+                        cur_block_in_file = 0;
+                        continue;
+                    }
+
+                    let file = &source_files[cur_file_idx];
+                    let block_idx = cur_block_in_file;
+                    let global_idx = cur_global_block_idx;
+                    cur_block_in_file += 1;
+                    cur_global_block_idx += 1;
+
                     let is_last = block_idx == block_count - 1;
                     let block_actual = if is_last && file.size % block_size != 0 {
                         (file.size % block_size) as usize
@@ -181,37 +220,64 @@ fn encode_and_hash_files(
                         block_actual - block_offset as usize
                     };
                     let bytes_to_read = bytes_available.min(chunk_len);
-                    {
-                        let chunk = backend.prepare_transfer_buffer(file_block_idx);
-                        if bytes_to_read > 0 {
-                            let file_pos = block_idx as u64 * block_size + block_offset;
-                            file_handles[file_idx]
+
+                    let slot = &mut batch[filled];
+                    slot.source_idx = global_idx;
+                    let chunk = &mut slot.data[..chunk_len];
+
+                    if bytes_to_read > 0 {
+                        let file_pos = block_idx as u64 * block_size + block_offset;
+                        if file_positions[cur_file_idx] != file_pos {
+                            file_handles[cur_file_idx]
                                 .seek(std::io::SeekFrom::Start(file_pos))
                                 .map_err(|e| CreateError::FileReadError {
                                     file: file.path.to_string_lossy().to_string(),
                                     source: e,
                                 })?;
-                            file_handles[file_idx]
-                                .read_exact(&mut chunk[..bytes_to_read])
-                                .map_err(|e| CreateError::FileReadError {
-                                    file: file.path.to_string_lossy().to_string(),
-                                    source: e,
-                                })?;
-                            if file_pos < 16 * 1024 {
-                                let capture_start = file_pos as usize;
-                                let capture_end = (capture_start + bytes_to_read).min(16 * 1024);
-                                let capture_len = capture_end - capture_start;
-                                file_16k_buffers[file_idx][capture_start..capture_end]
-                                    .copy_from_slice(&chunk[..capture_len]);
-                            }
-                            file_md5_states[file_idx].update(&chunk[..bytes_to_read]);
+                            file_positions[cur_file_idx] = file_pos;
                         }
-                        block_md5_states[file_block_idx].update(&chunk[..chunk_len]);
-                        block_crc32_states[file_block_idx].update(&chunk[..chunk_len]);
+                        file_handles[cur_file_idx]
+                            .read_exact(&mut chunk[..bytes_to_read])
+                            .map_err(|e| CreateError::FileReadError {
+                                file: file.path.to_string_lossy().to_string(),
+                                source: e,
+                            })?;
+                        file_positions[cur_file_idx] = file_pos + bytes_to_read as u64;
+
+                        if file_pos < 16 * 1024 {
+                            let capture_start = file_pos as usize;
+                            let capture_end = (capture_start + bytes_to_read).min(16 * 1024);
+                            let capture_len = capture_end - capture_start;
+                            file_16k_buffers[cur_file_idx][capture_start..capture_end]
+                                .copy_from_slice(&chunk[..capture_len]);
+                        }
+                        Md5State::update_pair(
+                            &mut file_md5_states[cur_file_idx],
+                            &mut block_md5_states[global_idx],
+                            &chunk[..bytes_to_read],
+                        );
                     }
-                    backend.add_transfer_input(file_block_idx, file_block_idx);
-                    file_block_idx += 1;
+
+                    if bytes_to_read < chunk_len {
+                        let pad_len = chunk_len - bytes_to_read;
+                        chunk[bytes_to_read..].fill(0);
+                        block_md5_states[global_idx].update_zero_pad(pad_len);
+                    }
+
+                    block_crc32_states[global_idx].update(chunk);
+                    filled += 1;
                 }
+                Ok(filled)
+            };
+
+            let mut cur_len = fill_batch(&mut cur_batch)?;
+            while cur_len > 0 {
+                let (next_res, ()) = rayon::join(
+                    || fill_batch(&mut next_batch),
+                    || backend.process_batch_slots(&cur_batch[..cur_len]),
+                );
+                cur_len = next_res?;
+                std::mem::swap(&mut cur_batch, &mut next_batch);
             }
 
             backend.finish_chunk(&mut recovery_blocks, block_size as usize);
@@ -231,20 +297,21 @@ fn encode_and_hash_files(
     // Finalize file MD5s and block checksums
     let finalized_file_md5s: Vec<[u8; 16]> = file_md5_states
         .into_iter()
-        .map(|s| {
-            let h = s.finalize();
-            let mut b = [0u8; 16];
-            b.copy_from_slice(&h);
-            b
-        })
+        .map(Md5State::finalize_bytes)
         .collect();
 
     let file_16k_hashes = file_16k_buffers
         .iter()
-        .map(|bytes| crate::domain::Md5Hash::new(Md5::digest(bytes).into()))
+        .map(|bytes| {
+            let mut st = Md5State::new();
+            st.update(bytes);
+            st.finalize()
+        })
         .collect::<Vec<_>>();
 
     let mut hash_states: Vec<FileHashState> = Vec::with_capacity(source_files.len());
+    let mut block_md5_iter = block_md5_states.into_iter();
+    let mut block_crc32_iter = block_crc32_states.into_iter();
     let mut global_block_idx = 0usize;
 
     for (file_idx, file) in source_files.iter().enumerate() {
@@ -256,10 +323,14 @@ fn encode_and_hash_files(
 
         let mut checksums = Vec::with_capacity(block_count as usize);
         for block_idx in 0..block_count {
-            let md5_raw = block_md5_states[global_block_idx].clone().finalize();
-            let mut md5_bytes = [0u8; 16];
-            md5_bytes.copy_from_slice(&md5_raw);
-            let crc32 = block_crc32_states[global_block_idx].clone().finalize();
+            let md5_bytes = block_md5_iter
+                .next()
+                .expect("block_md5_states length matches source_block_count")
+                .finalize_bytes();
+            let crc32 = block_crc32_iter
+                .next()
+                .expect("block_crc32_states length matches source_block_count")
+                .finalize();
 
             log::debug!(
                 "Block {}: MD5={:02x}{:02x}..., CRC32={:08x}",
@@ -873,37 +944,59 @@ impl CreateContext {
         self.output_files
             .push(index_path.to_string_lossy().to_string());
 
+        // Precompute recovery packet headers (including MD5s) in parallel before writing.
+        let recovery_headers: Vec<[u8; 68]> = if self.recovery_blocks.is_empty() {
+            Vec::new()
+        } else {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(self.config.effective_threads())
+                .build()
+                .map_err(|err| {
+                    CreateError::Other(format!("failed to create thread pool: {err}"))
+                })?;
+            pool.install(|| {
+                self.recovery_blocks
+                    .par_iter()
+                    .map(|(exponent, data)| {
+                        build_recovery_slice_packet_header(*exponent as u32, data, recovery_set_id)
+                    })
+                    .collect()
+            })
+        };
+
         // Write each volume file: critical packets + its slice of recovery blocks
         // Reference: par2cmdline-turbo/src/par2creator.cpp WriteRecoveryPackets()
+        const VOL_WRITE_BUFFER_BYTES: usize = 1024 * 1024;
         for (entry, vol_path) in plan.iter().zip(volume_paths) {
-            let mut vol_file = open_output(&vol_path, self.config.overwrite_existing)?;
+            let vol_file = open_output(&vol_path, self.config.overwrite_existing)?;
+            let mut vol_writer =
+                std::io::BufWriter::with_capacity(VOL_WRITE_BUFFER_BYTES, vol_file);
 
-            vol_file
+            vol_writer
                 .write_all(&critical_bytes)
                 .map_err(|e| CreateError::FileCreateError {
                     file: vol_path.to_string_lossy().to_string(),
                     source: e,
                 })?;
 
-            // Write recovery slice packets for this volume
+            // Write recovery slice packets for this volume using precomputed headers
             for i in 0..entry.block_count {
                 let packet_exponent = entry.first_exponent + i;
                 let local_idx = (packet_exponent - self.config.first_recovery_block) as usize;
-                let (recovery_exponent, recovery_data) = &self.recovery_blocks[local_idx];
+                let (_, recovery_data) = &self.recovery_blocks[local_idx];
 
-                write_recovery_slice_packet(
-                    &mut vol_file,
-                    *recovery_exponent as u32,
-                    recovery_data,
-                    recovery_set_id,
-                )
-                .map_err(|e| packet_write_error("recovery packet", e))?;
+                vol_writer
+                    .write_all(&recovery_headers[local_idx])
+                    .and_then(|()| vol_writer.write_all(recovery_data))
+                    .map_err(|e| packet_write_error("recovery packet", e))?;
             }
 
-            vol_file.flush().map_err(|e| CreateError::FileCreateError {
-                file: vol_path.to_string_lossy().to_string(),
-                source: e,
-            })?;
+            vol_writer
+                .flush()
+                .map_err(|e| CreateError::FileCreateError {
+                    file: vol_path.to_string_lossy().to_string(),
+                    source: e,
+                })?;
             self.output_files
                 .push(vol_path.to_string_lossy().to_string());
         }

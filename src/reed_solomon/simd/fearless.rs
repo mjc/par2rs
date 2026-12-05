@@ -38,6 +38,10 @@ impl FearlessBackend {
         }
     }
 
+    pub(crate) const fn batch_capacity() -> usize {
+        BATCH_CAP
+    }
+
     pub(crate) fn begin_chunk(&mut self, chunk_len: usize) {
         self.tile_count = chunk_len.div_ceil(self.tile_bytes);
         let recovery_count = self.batch_tables.len() / BATCH_CAP;

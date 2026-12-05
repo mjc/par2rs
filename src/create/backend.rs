@@ -48,6 +48,12 @@ enum TiledBackendState {
     },
 }
 
+/// Preallocated raw source block slot for double-buffered I/O and GF16 pipelining.
+pub struct BatchInputSlot {
+    pub source_idx: usize,
+    pub data: AlignedVec,
+}
+
 /// Create-side recovery backend with all hot-path storage owned up front.
 ///
 /// Both input staging and output accumulators are stored tile-major so each
@@ -180,6 +186,71 @@ impl CreateRecoveryBackend {
                 output_tiles[..active_bytes].fill(0);
             }
         }
+    }
+
+    #[inline]
+    pub fn batch_capacity(&self) -> usize {
+        match &self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(_) => FearlessBackend::batch_capacity(),
+            #[cfg(not(feature = "fearless-simd"))]
+            TiledBackendState::BitSliced { .. } => BATCH_CAP,
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::Shuffle2xAvx2 { .. } => SHUFFLE2X_BATCH_CAP,
+        }
+    }
+
+    /// Stage a prefilled batch of source block chunks and accumulate them into
+    /// all recovery outputs in one flush.
+    #[inline]
+    pub fn process_batch_slots(&mut self, slots: &[BatchInputSlot]) {
+        if slots.is_empty() || self.chunk_len == 0 || self.recovery_count == 0 {
+            return;
+        }
+        debug_assert_eq!(self.batch_len, 0);
+        debug_assert!(slots.len() <= self.batch_capacity());
+
+        let chunk_len = self.chunk_len;
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            debug_assert!(slot.source_idx < self.source_count);
+            let input_chunk = &slot.data[..chunk_len];
+            match &mut self.state {
+                #[cfg(feature = "fearless-simd")]
+                TiledBackendState::FearlessSimd(state) => {
+                    state.stage(input_chunk, slot.source_idx, slot_idx);
+                }
+                #[cfg(not(feature = "fearless-simd"))]
+                TiledBackendState::BitSliced {
+                    current_plane_words,
+                    input_slab,
+                    batch_source_indices,
+                    engine,
+                    ..
+                } => {
+                    let slab_words = (*current_plane_words) * SLAB_PLANES;
+                    engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot_idx);
+                    batch_source_indices[slot_idx] = slot.source_idx;
+                }
+                #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+                TiledBackendState::Shuffle2xAvx2 {
+                    current_padded_bytes,
+                    input_slab,
+                    batch_source_indices,
+                    ..
+                } => {
+                    Self::prepare_shuffle2x_slot(
+                        input_chunk,
+                        *current_padded_bytes,
+                        input_slab,
+                        slot_idx,
+                    );
+                    batch_source_indices[slot_idx] = slot.source_idx;
+                }
+            }
+        }
+
+        self.batch_len = slots.len();
+        self.flush_batch();
     }
 
     #[inline]
