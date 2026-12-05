@@ -160,6 +160,7 @@ fn encode_and_hash_files(
         global_block_offset += block_count;
     }
 
+    let single_chunk_pass = (chunk_size as u64) >= block_size;
     let recovery_blocks = pool.install(|| {
         let mut backend = CreateRecoveryBackend::new(
             base_values,
@@ -259,7 +260,9 @@ fn encode_and_hash_files(
                             file_16k_buffers[cur_file_idx][capture_start..capture_end]
                                 .copy_from_slice(&chunk[..capture_len]);
                         }
-                        file_md5_states[cur_file_idx].update(&chunk[..bytes_to_read]);
+                        if single_chunk_pass || block_count <= 1 {
+                            file_md5_states[cur_file_idx].update(&chunk[..bytes_to_read]);
+                        }
                     }
 
                     if bytes_to_read < chunk_len {
@@ -332,11 +335,50 @@ fn encode_and_hash_files(
         Ok::<_, CreateError>(recovery_blocks)
     })?;
 
-    // Finalize file MD5s and block checksums
-    let finalized_file_md5s: Vec<[u8; 16]> = file_md5_states
-        .into_iter()
-        .map(Md5State::finalize_bytes)
-        .collect();
+    // Finalize file MD5s and block checksums.
+    // In multi-chunk mode (chunk_size < block_size), blocks of a multi-block file
+    // are read in transposed chunk-major order, so hash those files sequentially.
+    let finalized_file_md5s: Vec<[u8; 16]> = if single_chunk_pass {
+        file_md5_states
+            .into_iter()
+            .map(Md5State::finalize_bytes)
+            .collect()
+    } else {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut md5s = Vec::with_capacity(source_files.len());
+        for ((file_idx, file), mut state) in source_files
+            .iter()
+            .enumerate()
+            .zip(file_md5_states.into_iter())
+        {
+            let (block_count, _) = file_block_meta[file_idx];
+            if block_count <= 1 {
+                md5s.push(state.finalize_bytes());
+                continue;
+            }
+            let handle = &mut file_handles[file_idx];
+            handle
+                .seek(std::io::SeekFrom::Start(0))
+                .map_err(|e| CreateError::FileReadError {
+                    file: file.path.to_string_lossy().to_string(),
+                    source: e,
+                })?;
+            let mut remaining = file.size;
+            while remaining > 0 {
+                let to_read = remaining.min(buf.len() as u64) as usize;
+                handle
+                    .read_exact(&mut buf[..to_read])
+                    .map_err(|e| CreateError::FileReadError {
+                        file: file.path.to_string_lossy().to_string(),
+                        source: e,
+                    })?;
+                state.update(&buf[..to_read]);
+                remaining -= to_read as u64;
+            }
+            md5s.push(state.finalize_bytes());
+        }
+        md5s
+    };
 
     let file_16k_hashes = file_16k_buffers
         .iter()
