@@ -1,44 +1,20 @@
 //! Allocation-disciplined backend for PAR2 create recovery generation.
 
-use crate::reed_solomon::codec::{
-    build_split_mul_table, process_slice_multiply_add, SplitMulTable,
-};
 use crate::reed_solomon::galois::Galois16;
+use crate::reed_solomon::simd::{
+    detect_simd_support, process_slice_multiply_add_coeff_portable_simd,
+    process_slice_multiply_add_coeff_scalar, SimdLevel,
+};
 use crate::reed_solomon::AlignedVec;
 use rayon::prelude::*;
 
 #[cfg(target_arch = "x86_64")]
 use crate::reed_solomon::simd::{
-    detect_simd_support, prepare_avx2_coeff, process_slice_multiply_add_prepared_avx2,
-    process_slices_multiply_add_prepared_avx2_x2, Avx2PreparedCoeff, SimdLevel,
+    process_slice_multiply_add_coeff_avx2, process_slices_multiply_add_coeff_avx2_x2,
 };
 
 const DEFAULT_INPUT_BATCH_SIZE: usize = 12;
 const TRANSFER_BUFFER_COUNT: usize = 2;
-
-/// Prepared coefficient for one `(recovery output, source input)` pair.
-pub struct Gf16Coeff {
-    pub value: u16,
-    pub split: SplitMulTable,
-    #[cfg(target_arch = "x86_64")]
-    pub avx2: Option<Avx2PreparedCoeff>,
-}
-
-impl Gf16Coeff {
-    #[inline]
-    fn new(value: u16) -> Self {
-        let split = build_split_mul_table(Galois16::new(value));
-        #[cfg(target_arch = "x86_64")]
-        let avx2 = Some(prepare_avx2_coeff(&split));
-
-        Self {
-            value,
-            split,
-            #[cfg(target_arch = "x86_64")]
-            avx2,
-        }
-    }
-}
 
 /// Create-side recovery backend with all hot-path storage owned up front.
 pub struct CreateRecoveryBackend {
@@ -47,13 +23,10 @@ pub struct CreateRecoveryBackend {
     pub chunk_len: usize,
     pub output_chunks: Vec<AlignedVec>,
     pub input_staging: Vec<AlignedVec>,
-    pub coeffs: Vec<Gf16Coeff>,
-    #[cfg(target_arch = "x86_64")]
-    pub batch_coeffs: Vec<Avx2PreparedCoeff>,
+    pub coeffs: Vec<u16>,
     transfer_buffers: Vec<AlignedVec>,
     batch_source_indices: Vec<usize>,
     batch_len: usize,
-    #[cfg(target_arch = "x86_64")]
     simd_level: SimdLevel,
 }
 
@@ -69,21 +42,13 @@ impl CreateRecoveryBackend {
             .map(|offset| (first_recovery_block + offset as u32) as u16)
             .collect::<Vec<_>>();
 
-        let coeffs = recovery_exponents
-            .iter()
-            .flat_map(|&exponent| {
-                base_values
-                    .iter()
-                    .map(move |&base| Galois16::new(base).pow(exponent).value())
-            })
-            .map(Gf16Coeff::new)
-            .collect::<Vec<_>>();
-
-        #[cfg(target_arch = "x86_64")]
-        let batch_coeffs = coeffs
-            .iter()
-            .filter_map(|coeff| coeff.avx2.clone())
-            .collect::<Vec<_>>();
+        let mut coeffs = vec![0u16; recovery_count * source_count];
+        Galois16::fill_vandermonde_matrix(
+            base_values,
+            first_recovery_block,
+            recovery_count,
+            &mut coeffs,
+        );
 
         Self {
             recovery_exponents,
@@ -96,14 +61,11 @@ impl CreateRecoveryBackend {
                 .map(|_| AlignedVec::new_zeroed(max_chunk_len))
                 .collect(),
             coeffs,
-            #[cfg(target_arch = "x86_64")]
-            batch_coeffs,
             transfer_buffers: (0..TRANSFER_BUFFER_COUNT)
                 .map(|_| AlignedVec::new_zeroed(max_chunk_len))
                 .collect(),
             batch_source_indices: vec![0; DEFAULT_INPUT_BATCH_SIZE],
             batch_len: 0,
-            #[cfg(target_arch = "x86_64")]
             simd_level: detect_simd_support(),
         }
     }
@@ -117,8 +79,6 @@ impl CreateRecoveryBackend {
             self.coeffs.len(),
             self.recovery_exponents.len() * self.source_count
         );
-        #[cfg(target_arch = "x86_64")]
-        debug_assert_eq!(self.batch_coeffs.len(), self.coeffs.len());
         debug_assert!(self
             .input_staging
             .iter()
@@ -209,7 +169,6 @@ impl CreateRecoveryBackend {
         let coeffs = &self.coeffs;
         let input_staging = &self.input_staging;
         let source_indices = &self.batch_source_indices;
-        #[cfg(target_arch = "x86_64")]
         let simd_level = self.simd_level;
 
         self.output_chunks
@@ -233,12 +192,9 @@ impl CreateRecoveryBackend {
 
                 (0..batch_len).for_each(|batch_idx| {
                     let source_idx = source_indices[batch_idx];
-                    let coeff = &coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
+                    let coeff = coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
                     let input = &input_staging[batch_idx][..chunk_len];
-                    #[cfg(target_arch = "x86_64")]
                     Self::process_input_add(input, output, coeff, simd_level);
-                    #[cfg(not(target_arch = "x86_64"))]
-                    Self::process_input_add(input, output, coeff);
                 });
             });
 
@@ -253,42 +209,24 @@ impl CreateRecoveryBackend {
         batch_len: usize,
         input_staging: &[AlignedVec],
         source_indices: &[usize],
-        coeffs: &[Gf16Coeff],
+        coeffs: &[u16],
         output: &mut [u8],
     ) {
         let mut batch_idx = 0;
         while batch_idx + 1 < batch_len {
             let source_a = source_indices[batch_idx];
             let source_b = source_indices[batch_idx + 1];
-            let coeff_a = &coeffs[gf_coeff_index(recovery_idx, source_a, source_count)];
-            let coeff_b = &coeffs[gf_coeff_index(recovery_idx, source_b, source_count)];
+            let coeff_a = coeffs[gf_coeff_index(recovery_idx, source_a, source_count)];
+            let coeff_b = coeffs[gf_coeff_index(recovery_idx, source_b, source_count)];
 
-            match (&coeff_a.avx2, &coeff_b.avx2) {
-                (Some(prepared_a), Some(prepared_b)) => unsafe {
-                    process_slices_multiply_add_prepared_avx2_x2(
-                        &input_staging[batch_idx][..output.len()],
-                        prepared_a,
-                        &coeff_a.split,
-                        &input_staging[batch_idx + 1][..output.len()],
-                        prepared_b,
-                        &coeff_b.split,
-                        output,
-                    );
-                },
-                _ => {
-                    Self::process_input_add(
-                        &input_staging[batch_idx][..output.len()],
-                        output,
-                        coeff_a,
-                        SimdLevel::None,
-                    );
-                    Self::process_input_add(
-                        &input_staging[batch_idx + 1][..output.len()],
-                        output,
-                        coeff_b,
-                        SimdLevel::None,
-                    );
-                }
+            unsafe {
+                process_slices_multiply_add_coeff_avx2_x2(
+                    &input_staging[batch_idx][..output.len()],
+                    coeff_a,
+                    &input_staging[batch_idx + 1][..output.len()],
+                    coeff_b,
+                    output,
+                );
             }
 
             batch_idx += 2;
@@ -296,7 +234,7 @@ impl CreateRecoveryBackend {
 
         if batch_idx < batch_len {
             let source_idx = source_indices[batch_idx];
-            let coeff = &coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
+            let coeff = coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
             Self::process_input_add(
                 &input_staging[batch_idx][..output.len()],
                 output,
@@ -306,30 +244,24 @@ impl CreateRecoveryBackend {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
     #[inline]
-    fn process_input_add(
-        input: &[u8],
-        output: &mut [u8],
-        coeff: &Gf16Coeff,
-        simd_level: SimdLevel,
-    ) {
-        if matches!(simd_level, SimdLevel::Avx2) {
-            if let Some(prepared) = &coeff.avx2 {
-                unsafe {
-                    process_slice_multiply_add_prepared_avx2(input, output, prepared, &coeff.split);
-                }
-                return;
+    fn process_input_add(input: &[u8], output: &mut [u8], coeff: u16, simd_level: SimdLevel) {
+        match simd_level {
+            #[cfg(target_arch = "x86_64")]
+            SimdLevel::Avx2 => unsafe {
+                process_slice_multiply_add_coeff_avx2(input, output, coeff);
+            },
+            SimdLevel::PortableSimd => unsafe {
+                process_slice_multiply_add_coeff_portable_simd(input, output, coeff);
+            },
+            SimdLevel::Ssse3 | SimdLevel::None => {
+                process_slice_multiply_add_coeff_scalar(input, output, coeff);
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            SimdLevel::Avx2 => {
+                process_slice_multiply_add_coeff_scalar(input, output, coeff);
             }
         }
-
-        process_slice_multiply_add(input, output, &coeff.split);
-    }
-
-    #[cfg(not(target_arch = "x86_64"))]
-    #[inline]
-    fn process_input_add(input: &[u8], output: &mut [u8], coeff: &Gf16Coeff) {
-        process_slice_multiply_add(input, output, &coeff.split);
     }
 }
 
@@ -375,6 +307,48 @@ mod tests {
     }
 
     #[test]
+    fn backend_output_matches_encoder_across_multiple_batches_and_chunks() {
+        let block_size = 97;
+        let max_chunk_len = 40;
+        let source_count = 29;
+        let first_recovery_block = 3;
+        let recovery_count = 4;
+        let encoder = RecoveryBlockEncoder::new(block_size, source_count);
+        let inputs = (0..source_count)
+            .map(|src| {
+                (0..block_size)
+                    .map(|byte| ((src * 31 + byte * 7) & 0xFF) as u8)
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+
+        let mut backend = CreateRecoveryBackend::new(
+            encoder.base_values(),
+            first_recovery_block,
+            recovery_count,
+            max_chunk_len,
+        );
+        let mut recovery_blocks = backend.recovery_blocks(block_size);
+
+        let mut offset = 0;
+        while offset < block_size {
+            let chunk_len = (block_size - offset).min(max_chunk_len);
+            backend.begin_chunk(chunk_len);
+            for (idx, input) in inputs.iter().enumerate() {
+                backend.add_input(idx, &input[offset..offset + chunk_len]);
+            }
+            backend.finish_chunk(&mut recovery_blocks, block_size);
+            offset += chunk_len;
+        }
+
+        let refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        for (exponent, recovery_data) in &recovery_blocks {
+            let expected = encoder.encode_recovery_block(*exponent, &refs).unwrap();
+            assert_eq!(recovery_data, &expected, "mismatch for exponent={exponent}");
+        }
+    }
+
+    #[test]
     fn backend_reuses_fixed_transfer_buffers() {
         let encoder = RecoveryBlockEncoder::new(64, 2);
         let mut backend = CreateRecoveryBackend::new(encoder.base_values(), 7, 1, 64);
@@ -387,5 +361,16 @@ mod tests {
         assert_eq!(first, first_again);
         assert_eq!(first as usize % 32, 0);
         assert_eq!(second as usize % 32, 0);
+    }
+
+    #[test]
+    fn backend_stores_flat_u16_coefficients() {
+        let encoder = RecoveryBlockEncoder::new(64, 2000);
+        let backend = CreateRecoveryBackend::new(encoder.base_values(), 0, 200, 64);
+        assert_eq!(backend.coeffs.len(), 200 * 2000);
+        assert_eq!(
+            std::mem::size_of_val(backend.coeffs.as_slice()),
+            200 * 2000 * std::mem::size_of::<u16>()
+        );
     }
 }

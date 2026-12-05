@@ -8,7 +8,10 @@
 //! On ARM64, it achieves performance comparable to NEON.
 
 use super::super::codec::SplitMulTable;
-use super::common::{build_nibble_tables, process_slice_multiply_add_scalar};
+use super::common::{
+    build_nibble_tables, build_nibble_tables_from_coeff, process_slice_multiply_add_nibbles,
+    process_slice_xor, NibbleTables,
+};
 
 /// Portable SIMD implementation using nibble-based table lookups
 ///
@@ -25,13 +28,62 @@ pub unsafe fn process_slice_multiply_add_portable_simd(
     output: &mut [u8],
     tables: &SplitMulTable,
 ) {
+    let nibbles_low = build_nibble_tables(&tables.low);
+    let nibbles_high = build_nibble_tables(&tables.high);
+    process_slice_multiply_add_nibbles_portable_simd(input, output, &nibbles_low, &nibbles_high);
+}
+
+/// Portable SIMD GF(2^16) multiply-add synthesizing nibble tables directly from `coeff`.
+///
+/// # Safety
+/// - `input` and `output` slices must not alias
+pub unsafe fn process_slice_multiply_add_coeff_portable_simd(
+    input: &[u8],
+    output: &mut [u8],
+    coeff: u16,
+) {
+    if coeff == 0 {
+        return;
+    }
+    if coeff == 1 {
+        process_slice_xor_portable_simd(input, output);
+        return;
+    }
+    let (nibbles_low, nibbles_high) = build_nibble_tables_from_coeff(coeff);
+    process_slice_multiply_add_nibbles_portable_simd(input, output, &nibbles_low, &nibbles_high);
+}
+
+#[inline]
+fn process_slice_xor_portable_simd(input: &[u8], output: &mut [u8]) {
+    use std::simd::u8x16;
+
+    let len = input.len().min(output.len());
+    let simd_bytes = (len / 16) * 16;
+
+    for (in_chunk, out_chunk) in input[..simd_bytes]
+        .chunks_exact(16)
+        .zip(output[..simd_bytes].chunks_exact_mut(16))
+    {
+        let in_vec = u8x16::from_slice(in_chunk);
+        let out_vec = u8x16::from_slice(out_chunk);
+        (out_vec ^ in_vec).copy_to_slice(out_chunk);
+    }
+
+    if simd_bytes < len {
+        process_slice_xor(&input[simd_bytes..len], &mut output[simd_bytes..len]);
+    }
+}
+
+#[inline]
+fn process_slice_multiply_add_nibbles_portable_simd(
+    input: &[u8],
+    output: &mut [u8],
+    nibbles_low: &NibbleTables,
+    nibbles_high: &NibbleTables,
+) {
     use std::simd::{prelude::*, simd_swizzle, u8x16};
 
     let len = input.len().min(output.len());
-
-    // Build nibble lookup tables using common function
-    let nibbles_low = build_nibble_tables(&tables.low);
-    let nibbles_high = build_nibble_tables(&tables.high);
 
     // Load into SIMD vectors
     let tbl_lo_nib_lo = u8x16::from_array(nibbles_low.lo_nib_lo_byte);
@@ -48,12 +100,14 @@ pub unsafe fn process_slice_multiply_add_portable_simd(
 
     // Process 16 bytes at a time
     let simd_bytes = (len / 16) * 16;
-    let mut idx = 0;
 
-    while idx < simd_bytes {
+    for (in_chunk, out_chunk) in input[..simd_bytes]
+        .chunks_exact(16)
+        .zip(output[..simd_bytes].chunks_exact_mut(16))
+    {
         // Load 16 input bytes
-        let in_vec = u8x16::from_slice(&input[idx..idx + 16]);
-        let out_vec = u8x16::from_slice(&output[idx..idx + 16]);
+        let in_vec = u8x16::from_slice(in_chunk);
+        let out_vec = u8x16::from_slice(out_chunk);
 
         // De-interleave into even and odd bytes (same approach as NEON)
         // even_bytes: bytes at positions 0,2,4,6,8,10,12,14 (low bytes of u16 words)
@@ -96,13 +150,40 @@ pub unsafe fn process_slice_multiply_add_portable_simd(
         let final_result = out_vec ^ result;
 
         // Store back
-        final_result.copy_to_slice(&mut output[idx..idx + 16]);
-
-        idx += 16;
+        final_result.copy_to_slice(out_chunk);
     }
 
-    // Handle remaining bytes with scalar fallback
-    if idx < len {
-        process_slice_multiply_add_scalar(&input[idx..], &mut output[idx..], tables);
+    // Handle remaining bytes with zero-allocation nibble scalar fallback
+    if simd_bytes < len {
+        process_slice_multiply_add_nibbles(
+            &input[simd_bytes..len],
+            &mut output[simd_bytes..len],
+            nibbles_low,
+            nibbles_high,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reed_solomon::codec::build_split_mul_table;
+    use crate::reed_solomon::galois::Galois16;
+    use crate::reed_solomon::simd::common::process_slice_multiply_add_scalar;
+
+    #[test]
+    fn portable_simd_coeff_matches_split_table() {
+        let input = (0..131).map(|i| (i * 11 + 5) as u8).collect::<Vec<_>>();
+        for coeff in [0u16, 1, 2, 7, 0x8001, 0xFFFF] {
+            let split = build_split_mul_table(Galois16::new(coeff));
+            let mut expected = vec![0x3Cu8; input.len()];
+            process_slice_multiply_add_scalar(&input, &mut expected, &split);
+
+            let mut actual = vec![0x3Cu8; input.len()];
+            unsafe {
+                process_slice_multiply_add_coeff_portable_simd(&input, &mut actual, coeff);
+            }
+            assert_eq!(actual, expected, "mismatch for coeff={coeff}");
+        }
     }
 }

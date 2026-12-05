@@ -130,6 +130,67 @@ impl Galois16 {
         Self::new(table.antilog[result_log as usize])
     }
 
+    /// Populate a row-major `recovery_count × base_values.len()` coefficient matrix
+    /// with `Galois16::new(base_values[src]).pow((first_exponent + rec as u32) as u16).value()`.
+    pub fn fill_vandermonde_matrix(
+        base_values: &[u16],
+        first_exponent: u32,
+        recovery_count: usize,
+        out: &mut [u16],
+    ) {
+        let source_count = base_values.len();
+        assert_eq!(out.len(), recovery_count * source_count);
+        if recovery_count == 0 || source_count == 0 {
+            return;
+        }
+
+        let table = Self::get_table();
+        if first_exponent as usize + recovery_count <= COUNT {
+            let mut log_pairs: Vec<(u16, u16)> = Vec::with_capacity(source_count);
+            let first_row = &mut out[..source_count];
+            for (src, &base) in base_values.iter().enumerate() {
+                if base == 0 {
+                    log_pairs.push((LIMIT as u16, LIMIT as u16));
+                    first_row[src] = 0;
+                } else {
+                    let base_log = table.log[base as usize] as u32;
+                    let cur_log = (base_log * first_exponent) % LIMIT as u32;
+                    log_pairs.push((base_log as u16, cur_log as u16));
+                    first_row[src] = table.antilog[cur_log as usize];
+                }
+            }
+
+            for row in out[source_count..].chunks_exact_mut(source_count) {
+                for (dst, (base_log, cur_log)) in row.iter_mut().zip(log_pairs.iter_mut()) {
+                    if *base_log == LIMIT as u16 {
+                        *dst = 0;
+                        continue;
+                    }
+                    let mut next = *cur_log as u32 + *base_log as u32;
+                    if next >= LIMIT as u32 {
+                        next -= LIMIT as u32;
+                    }
+                    *cur_log = next as u16;
+                    *dst = table.antilog[next as usize];
+                }
+            }
+            return;
+        }
+
+        for (rec, row) in out.chunks_exact_mut(source_count).enumerate() {
+            let exponent = (first_exponent + rec as u32) as u16;
+            for (dst, &base) in row.iter_mut().zip(base_values.iter()) {
+                *dst = if base == 0 {
+                    0
+                } else {
+                    let log_val = table.log[base as usize] as u32;
+                    let result_log = (log_val * exponent as u32) % LIMIT as u32;
+                    table.antilog[result_log as usize]
+                };
+            }
+        }
+    }
+
     /// Get logarithm value
     pub fn log(&self) -> u16 {
         let table = Self::get_table();
@@ -508,6 +569,27 @@ mod tests {
 
         // a^2 * a^3 = a^5
         assert_eq!(a.pow(2) * a.pow(3), a.pow(5));
+    }
+
+    #[test]
+    fn fill_vandermonde_matrix_matches_pow() {
+        let base_values = [0u16, 1, 2, 3, 7, 0x8000, 0xFFFF];
+        for (first_exp, rec_count) in [(0u32, 8usize), (5, 10), (65532, 6)] {
+            let mut matrix = vec![0u16; rec_count * base_values.len()];
+            Galois16::fill_vandermonde_matrix(&base_values, first_exp, rec_count, &mut matrix);
+
+            for rec in 0..rec_count {
+                let exponent = (first_exp + rec as u32) as u16;
+                for (src, &base) in base_values.iter().enumerate() {
+                    let expected = Galois16::new(base).pow(exponent).value();
+                    assert_eq!(
+                        matrix[rec * base_values.len() + src],
+                        expected,
+                        "mismatch at rec={rec}, src={src}, base={base}, exp={exponent}"
+                    );
+                }
+            }
+        }
     }
 
     // ========================

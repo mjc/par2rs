@@ -19,13 +19,18 @@ use super::codec::SplitMulTable;
 
 // These are used in tests/benchmarks
 #[doc(hidden)]
-pub use portable::process_slice_multiply_add_portable_simd;
+pub use common::process_slice_multiply_add_coeff_scalar;
+#[doc(hidden)]
+pub use portable::{
+    process_slice_multiply_add_coeff_portable_simd, process_slice_multiply_add_portable_simd,
+};
 
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 pub use pshufb::{
-    prepare_avx2_coeff, process_slice_multiply_add_prepared_avx2,
-    process_slice_multiply_add_pshufb, process_slices_multiply_add_prepared_avx2_x2,
+    prepare_avx2_coeff, process_slice_multiply_add_coeff_avx2,
+    process_slice_multiply_add_prepared_avx2, process_slice_multiply_add_pshufb,
+    process_slices_multiply_add_coeff_avx2_x2, process_slices_multiply_add_prepared_avx2_x2,
     Avx2PreparedCoeff,
 };
 

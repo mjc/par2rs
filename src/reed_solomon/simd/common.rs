@@ -80,6 +80,152 @@ pub fn build_nibble_tables(table: &[u16; 256]) -> NibbleTables {
     }
 }
 
+/// Multiply a GF(2^16) value by `2` under the PAR2 generator polynomial `0x1100B`.
+#[inline(always)]
+pub const fn gf16_mul2(v: u16) -> u16 {
+    let mask = ((v as i16) >> 15) as u16;
+    (v << 1) ^ (mask & 0x100B)
+}
+
+#[inline(always)]
+fn build_nibble_pair_from_basis(b0: u16, b1: u16, b2: u16, b3: u16) -> ([u8; 16], [u8; 16]) {
+    let b01 = b0 ^ b1;
+    let b20 = b2 ^ b0;
+    let b21 = b2 ^ b1;
+    let b201 = b2 ^ b01;
+    let vals = [
+        0,
+        b0,
+        b1,
+        b01,
+        b2,
+        b20,
+        b21,
+        b201,
+        b3,
+        b3 ^ b0,
+        b3 ^ b1,
+        b3 ^ b01,
+        b3 ^ b2,
+        b3 ^ b20,
+        b3 ^ b21,
+        b3 ^ b201,
+    ];
+    let mut lo = [0u8; 16];
+    let mut hi = [0u8; 16];
+    let mut i = 0;
+    while i < 16 {
+        lo[i] = vals[i] as u8;
+        hi[i] = (vals[i] >> 8) as u8;
+        i += 1;
+    }
+    (lo, hi)
+}
+
+/// Synthesize `(low_byte, high_byte)` nibble lookup tables directly from a GF(2^16)
+/// coefficient on the stack with zero heap allocations.
+#[inline]
+pub fn build_nibble_tables_from_coeff(coeff: u16) -> (NibbleTables, NibbleTables) {
+    let b0 = coeff;
+    let b1 = gf16_mul2(b0);
+    let b2 = gf16_mul2(b1);
+    let b3 = gf16_mul2(b2);
+    let b4 = gf16_mul2(b3);
+    let b5 = gf16_mul2(b4);
+    let b6 = gf16_mul2(b5);
+    let b7 = gf16_mul2(b6);
+    let b8 = gf16_mul2(b7);
+    let b9 = gf16_mul2(b8);
+    let b10 = gf16_mul2(b9);
+    let b11 = gf16_mul2(b10);
+    let b12 = gf16_mul2(b11);
+    let b13 = gf16_mul2(b12);
+    let b14 = gf16_mul2(b13);
+    let b15 = gf16_mul2(b14);
+
+    let (low_lo_nib_lo, low_lo_nib_hi) = build_nibble_pair_from_basis(b0, b1, b2, b3);
+    let (low_hi_nib_lo, low_hi_nib_hi) = build_nibble_pair_from_basis(b4, b5, b6, b7);
+    let (high_lo_nib_lo, high_lo_nib_hi) = build_nibble_pair_from_basis(b8, b9, b10, b11);
+    let (high_hi_nib_lo, high_hi_nib_hi) = build_nibble_pair_from_basis(b12, b13, b14, b15);
+
+    (
+        NibbleTables {
+            lo_nib_lo_byte: low_lo_nib_lo,
+            lo_nib_hi_byte: low_lo_nib_hi,
+            hi_nib_lo_byte: low_hi_nib_lo,
+            hi_nib_hi_byte: low_hi_nib_hi,
+        },
+        NibbleTables {
+            lo_nib_lo_byte: high_lo_nib_lo,
+            lo_nib_hi_byte: high_lo_nib_hi,
+            hi_nib_lo_byte: high_hi_nib_lo,
+            hi_nib_hi_byte: high_hi_nib_hi,
+        },
+    )
+}
+
+/// Scalar XOR-accumulate over a slice: `output ^= input`.
+#[inline]
+pub fn process_slice_xor(input: &[u8], output: &mut [u8]) {
+    let len = input.len().min(output.len());
+    let mut in_chunks = input[..len].chunks_exact(16);
+    let mut out_chunks = output[..len].chunks_exact_mut(16);
+
+    for (in_chunk, out_chunk) in (&mut in_chunks).zip(&mut out_chunks) {
+        let a = u128::from_ne_bytes(in_chunk.try_into().unwrap());
+        let b = u128::from_ne_bytes(out_chunk.try_into().unwrap());
+        out_chunk.copy_from_slice(&(a ^ b).to_ne_bytes());
+    }
+
+    for (in_byte, out_byte) in in_chunks
+        .remainder()
+        .iter()
+        .zip(out_chunks.into_remainder())
+    {
+        *out_byte ^= *in_byte;
+    }
+}
+
+/// Scalar GF(2^16) multiply-accumulate using prebuilt nibble tables (zero heap allocation).
+#[inline]
+pub fn process_slice_multiply_add_nibbles(
+    input: &[u8],
+    output: &mut [u8],
+    low: &NibbleTables,
+    high: &NibbleTables,
+) {
+    let min_len = input.len().min(output.len());
+    let num_words = min_len / 2;
+
+    for idx in 0..num_words {
+        let byte_idx = idx * 2;
+        let b_lo = input[byte_idx];
+        let b_hi = input[byte_idx + 1];
+
+        let lo0 = (b_lo & 0x0F) as usize;
+        let hi0 = (b_lo >> 4) as usize;
+        let lo1 = (b_hi & 0x0F) as usize;
+        let hi1 = (b_hi >> 4) as usize;
+
+        output[byte_idx] ^= low.lo_nib_lo_byte[lo0]
+            ^ low.hi_nib_lo_byte[hi0]
+            ^ high.lo_nib_lo_byte[lo1]
+            ^ high.hi_nib_lo_byte[hi1];
+        output[byte_idx + 1] ^= low.lo_nib_hi_byte[lo0]
+            ^ low.hi_nib_hi_byte[hi0]
+            ^ high.lo_nib_hi_byte[lo1]
+            ^ high.hi_nib_hi_byte[hi1];
+    }
+
+    if min_len % 2 == 1 {
+        let last_idx = num_words * 2;
+        let b_lo = input[last_idx];
+        let lo0 = (b_lo & 0x0F) as usize;
+        let hi0 = (b_lo >> 4) as usize;
+        output[last_idx] ^= low.lo_nib_lo_byte[lo0] ^ low.hi_nib_lo_byte[hi0];
+    }
+}
+
 /// Scalar GF(2^16) multiply-add fallback
 ///
 /// Processes input word-by-word (16 bits at a time) using lookup tables.
@@ -123,6 +269,17 @@ pub fn process_slice_multiply_mode(
     tables: &SplitMulTable,
     mode: WriteOp,
 ) {
+    process_slice_multiply_words_mode(input, output, &tables.low, &tables.high, mode);
+}
+
+#[inline]
+fn process_slice_multiply_words_mode(
+    input: &[u8],
+    output: &mut [u8],
+    low: &[u16; 256],
+    high: &[u16; 256],
+    mode: WriteOp,
+) {
     let min_len = input.len().min(output.len());
     let num_words = min_len / 2;
 
@@ -135,8 +292,8 @@ pub fn process_slice_multiply_mode(
             let in_words = std::slice::from_raw_parts(input.as_ptr() as *const u16, num_words);
             let out_words =
                 std::slice::from_raw_parts_mut(output.as_mut_ptr() as *mut u16, num_words);
-            let low = &tables.low[..];
-            let high = &tables.high[..];
+            let low = &low[..];
+            let high = &high[..];
 
             // Simple loop - compiler auto-unrolls optimally for each architecture
             for idx in 0..num_words {
@@ -158,7 +315,7 @@ pub fn process_slice_multiply_mode(
     if min_len % 2 == 1 {
         let last_idx = num_words * 2;
         let in_byte = input[last_idx];
-        let low_byte = tables.low[in_byte as usize].to_le_bytes()[0];
+        let low_byte = low[in_byte as usize].to_le_bytes()[0];
         match mode {
             WriteOp::Direct => {
                 output[last_idx] = low_byte;
@@ -170,10 +327,98 @@ pub fn process_slice_multiply_mode(
     }
 }
 
+/// Scalar GF(2^16) multiply-accumulate from a raw `u16` coefficient without heap allocation.
+#[inline]
+pub fn process_slice_multiply_add_coeff_scalar(input: &[u8], output: &mut [u8], coeff: u16) {
+    if coeff == 0 {
+        return;
+    }
+    if coeff == 1 {
+        process_slice_xor(input, output);
+        return;
+    }
+
+    let min_len = input.len().min(output.len());
+    if min_len < 128 {
+        let (low, high) = build_nibble_tables_from_coeff(coeff);
+        process_slice_multiply_add_nibbles(input, output, &low, &high);
+        return;
+    }
+
+    let mut low = [0u16; 256];
+    let mut high = [0u16; 256];
+    let mut bit = coeff;
+    for k in 0..8 {
+        let step = 1usize << k;
+        for j in 0..step {
+            low[step + j] = low[j] ^ bit;
+        }
+        bit = gf16_mul2(bit);
+    }
+    for k in 0..8 {
+        let step = 1usize << k;
+        for j in 0..step {
+            high[step + j] = high[j] ^ bit;
+        }
+        bit = gf16_mul2(bit);
+    }
+
+    process_slice_multiply_words_mode(input, output, &low, &high, WriteOp::Add);
+}
+
 /// Convenience wrapper for XOR-accumulate mode
 ///
 /// This is the most common operation in Reed-Solomon reconstruction.
 #[inline]
 pub fn process_slice_multiply_add_scalar(input: &[u8], output: &mut [u8], tables: &SplitMulTable) {
     process_slice_multiply_mode(input, output, tables, WriteOp::Add);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reed_solomon::codec::build_split_mul_table;
+    use crate::reed_solomon::galois::Galois16;
+
+    #[test]
+    fn build_nibble_tables_from_coeff_matches_split_table_for_all_gf16() {
+        for coeff in 0u16..=u16::MAX {
+            let (low, high) = build_nibble_tables_from_coeff(coeff);
+            let split = build_split_mul_table(Galois16::new(coeff));
+            let expected_low = build_nibble_tables(&split.low);
+            let expected_high = build_nibble_tables(&split.high);
+
+            assert_eq!(low.lo_nib_lo_byte, expected_low.lo_nib_lo_byte);
+            assert_eq!(low.lo_nib_hi_byte, expected_low.lo_nib_hi_byte);
+            assert_eq!(low.hi_nib_lo_byte, expected_low.hi_nib_lo_byte);
+            assert_eq!(low.hi_nib_hi_byte, expected_low.hi_nib_hi_byte);
+            assert_eq!(high.lo_nib_lo_byte, expected_high.lo_nib_lo_byte);
+            assert_eq!(high.lo_nib_hi_byte, expected_high.lo_nib_hi_byte);
+            assert_eq!(high.hi_nib_lo_byte, expected_high.hi_nib_lo_byte);
+            assert_eq!(high.hi_nib_hi_byte, expected_high.hi_nib_hi_byte);
+        }
+    }
+
+    #[test]
+    fn process_slice_multiply_add_coeff_scalar_matches_split_table() {
+        let input = (0..259).map(|i| (i * 19 + 3) as u8).collect::<Vec<_>>();
+        for coeff in [0u16, 1, 2, 7, 0x8001, 0xFFFF] {
+            let split = build_split_mul_table(Galois16::new(coeff));
+            let mut expected = vec![0x5Au8; input.len()];
+            process_slice_multiply_add_scalar(&input, &mut expected, &split);
+
+            let mut actual = vec![0x5Au8; input.len()];
+            process_slice_multiply_add_coeff_scalar(&input, &mut actual, coeff);
+            assert_eq!(actual, expected, "mismatch for coeff={coeff}");
+
+            let mut short_expected = vec![0x5Au8; 31];
+            process_slice_multiply_add_scalar(&input[..31], &mut short_expected, &split);
+            let mut short_actual = vec![0x5Au8; 31];
+            process_slice_multiply_add_coeff_scalar(&input[..31], &mut short_actual, coeff);
+            assert_eq!(
+                short_actual, short_expected,
+                "short mismatch for coeff={coeff}"
+            );
+        }
+    }
 }

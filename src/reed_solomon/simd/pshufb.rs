@@ -51,7 +51,10 @@
 #[cfg(target_arch = "x86_64")]
 use super::super::codec::SplitMulTable;
 #[cfg(target_arch = "x86_64")]
-use super::common::{build_nibble_tables, process_slice_multiply_add_scalar, NibbleTables};
+use super::common::{
+    build_nibble_tables, build_nibble_tables_from_coeff, process_slice_multiply_add_nibbles,
+    process_slice_xor, NibbleTables,
+};
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -66,6 +69,16 @@ use std::arch::x86_64::*;
 pub struct Avx2PreparedCoeff {
     low: NibbleTables,
     high: NibbleTables,
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2PreparedCoeff {
+    /// Synthesize AVX2 PSHUFB nibble tables directly from a `u16` coefficient.
+    #[inline]
+    pub fn from_coeff(coeff: u16) -> Self {
+        let (low, high) = build_nibble_tables_from_coeff(coeff);
+        Self { low, high }
+    }
 }
 
 /// Prepare AVX2 PSHUFB tables for a split multiplication table.
@@ -208,14 +221,65 @@ pub unsafe fn process_slice_multiply_add_prepared_avx2(
     input: &[u8],
     output: &mut [u8],
     prepared: &Avx2PreparedCoeff,
-    scalar_tables: &SplitMulTable,
+    _scalar_tables: &SplitMulTable,
+) {
+    process_slice_multiply_add_prepared_avx2_inner(input, output, prepared);
+}
+
+/// PSHUFB-accelerated GF(2^16) multiply-add synthesizing tables from `coeff` on the stack.
+///
+/// # Safety
+/// Requires AVX2 and SSSE3 CPU support. `input` and `output` must not alias.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+pub unsafe fn process_slice_multiply_add_coeff_avx2(input: &[u8], output: &mut [u8], coeff: u16) {
+    if coeff == 0 {
+        return;
+    }
+    if coeff == 1 {
+        process_slice_xor_avx2(input, output);
+        return;
+    }
+    let prepared = Avx2PreparedCoeff::from_coeff(coeff);
+    process_slice_multiply_add_prepared_avx2_inner(input, output, &prepared);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+unsafe fn process_slice_xor_avx2(input: &[u8], output: &mut [u8]) {
+    let len = input.len().min(output.len());
+    let mut pos = 0;
+    let avx_end = (len / 32) * 32;
+    let input_ptr = input.as_ptr();
+    let output_ptr = output.as_mut_ptr();
+
+    while pos < avx_end {
+        let in_vec = _mm256_loadu_si256(input_ptr.add(pos) as *const __m256i);
+        let out_vec = _mm256_loadu_si256(output_ptr.add(pos) as *const __m256i);
+        _mm256_storeu_si256(
+            output_ptr.add(pos) as *mut __m256i,
+            _mm256_xor_si256(out_vec, in_vec),
+        );
+        pos += 32;
+    }
+
+    if pos < len {
+        process_slice_xor(&input[pos..len], &mut output[pos..len]);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+unsafe fn process_slice_multiply_add_prepared_avx2_inner(
+    input: &[u8],
+    output: &mut [u8],
+    prepared: &Avx2PreparedCoeff,
 ) {
     let len = input.len().min(output.len());
 
     // Need at least 32 bytes for AVX2 processing
     if len < 32 {
-        // Fall back to scalar for small buffers
-        process_slice_multiply_add_scalar(input, output, scalar_tables);
+        process_slice_multiply_add_nibbles(input, output, &prepared.low, &prepared.high);
         return;
     }
 
@@ -226,17 +290,12 @@ pub unsafe fn process_slice_multiply_add_prepared_avx2(
     let mut pos = 0;
     let avx_end = (len / 32) * 32;
 
-    // Check alignment of both input and output pointers
-    // Since we now allocate aligned buffers and process full buffers (not sub-slices),
-    // alignment should be maintained throughout the Reed-Solomon reconstruction path.
     let input_ptr = input.as_ptr();
     let output_ptr = output.as_ptr();
     let both_aligned =
         (input_ptr as usize).is_multiple_of(32) && (output_ptr as usize).is_multiple_of(32);
 
     while pos < avx_end {
-        // Load 32 bytes of input and output
-        // Use aligned loads/stores when both pointers are 32-byte aligned (common case now)
         let in_vec = if both_aligned {
             _mm256_load_si256(input_ptr.add(pos) as *const __m256i)
         } else {
@@ -251,23 +310,22 @@ pub unsafe fn process_slice_multiply_add_prepared_avx2(
         let result = multiply_vec_pshufb(in_vec, &table_vectors, mask_0x0f);
         let final_result = _mm256_xor_si256(out_vec, result);
 
-        // Store result using aligned store when possible (fast path for reconstruction)
         if both_aligned {
             _mm256_store_si256(output.as_mut_ptr().add(pos) as *mut __m256i, final_result);
         } else {
             _mm256_storeu_si256(output.as_mut_ptr().add(pos) as *mut __m256i, final_result);
         }
 
-        // Debug the final iteration to see if it's corrupting byte 512
-
         pos += 32;
     }
 
-    // Handle remaining bytes with scalar fallback
     if pos < len {
-        let _remaining = len - pos;
-
-        process_slice_multiply_add_scalar(&input[pos..], &mut output[pos..], scalar_tables);
+        process_slice_multiply_add_nibbles(
+            &input[pos..len],
+            &mut output[pos..len],
+            &prepared.low,
+            &prepared.high,
+        );
     }
 }
 
@@ -280,16 +338,60 @@ pub unsafe fn process_slice_multiply_add_prepared_avx2(
 pub unsafe fn process_slices_multiply_add_prepared_avx2_x2(
     input_a: &[u8],
     prepared_a: &Avx2PreparedCoeff,
-    scalar_a: &SplitMulTable,
+    _scalar_a: &SplitMulTable,
     input_b: &[u8],
     prepared_b: &Avx2PreparedCoeff,
-    scalar_b: &SplitMulTable,
+    _scalar_b: &SplitMulTable,
+    output: &mut [u8],
+) {
+    process_slices_multiply_add_prepared_avx2_x2_inner(
+        input_a, prepared_a, input_b, prepared_b, output,
+    );
+}
+
+/// PSHUFB-accelerated multiply-add for two inputs synthesizing tables from raw `u16` coefficients.
+///
+/// # Safety
+/// Requires AVX2 and SSSE3 CPU support. Neither input may alias `output`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+pub unsafe fn process_slices_multiply_add_coeff_avx2_x2(
+    input_a: &[u8],
+    coeff_a: u16,
+    input_b: &[u8],
+    coeff_b: u16,
+    output: &mut [u8],
+) {
+    if coeff_a <= 1 || coeff_b <= 1 {
+        process_slice_multiply_add_coeff_avx2(input_a, output, coeff_a);
+        process_slice_multiply_add_coeff_avx2(input_b, output, coeff_b);
+        return;
+    }
+
+    let prepared_a = Avx2PreparedCoeff::from_coeff(coeff_a);
+    let prepared_b = Avx2PreparedCoeff::from_coeff(coeff_b);
+    process_slices_multiply_add_prepared_avx2_x2_inner(
+        input_a,
+        &prepared_a,
+        input_b,
+        &prepared_b,
+        output,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+unsafe fn process_slices_multiply_add_prepared_avx2_x2_inner(
+    input_a: &[u8],
+    prepared_a: &Avx2PreparedCoeff,
+    input_b: &[u8],
+    prepared_b: &Avx2PreparedCoeff,
     output: &mut [u8],
 ) {
     let len = input_a.len().min(input_b.len()).min(output.len());
     if len < 32 {
-        process_slice_multiply_add_scalar(input_a, output, scalar_a);
-        process_slice_multiply_add_scalar(input_b, output, scalar_b);
+        process_slice_multiply_add_nibbles(input_a, output, &prepared_a.low, &prepared_a.high);
+        process_slice_multiply_add_nibbles(input_b, output, &prepared_b.low, &prepared_b.high);
         return;
     }
 
@@ -337,8 +439,18 @@ pub unsafe fn process_slices_multiply_add_prepared_avx2_x2(
     }
 
     if pos < len {
-        process_slice_multiply_add_scalar(&input_a[pos..], &mut output[pos..], scalar_a);
-        process_slice_multiply_add_scalar(&input_b[pos..], &mut output[pos..], scalar_b);
+        process_slice_multiply_add_nibbles(
+            &input_a[pos..len],
+            &mut output[pos..len],
+            &prepared_a.low,
+            &prepared_a.high,
+        );
+        process_slice_multiply_add_nibbles(
+            &input_b[pos..len],
+            &mut output[pos..len],
+            &prepared_b.low,
+            &prepared_b.high,
+        );
     }
 }
 
@@ -346,7 +458,8 @@ pub unsafe fn process_slices_multiply_add_prepared_avx2_x2(
 mod tests {
     #[cfg(target_arch = "x86_64")]
     use super::{
-        build_pshufb_tables, prepare_avx2_coeff, process_slice_multiply_add_pshufb,
+        build_pshufb_tables, prepare_avx2_coeff, process_slice_multiply_add_coeff_avx2,
+        process_slice_multiply_add_pshufb, process_slices_multiply_add_coeff_avx2_x2,
         process_slices_multiply_add_prepared_avx2_x2,
     };
 
@@ -460,5 +573,45 @@ mod tests {
         }
 
         assert_eq!(actual, expected);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn process_slices_multiply_add_coeff_avx2_matches_split_tables() {
+        if !is_x86_feature_detected!("avx2") || !is_x86_feature_detected!("ssse3") {
+            eprintln!("Skipping PSHUFB coeff test - AVX2/SSSE3 not supported");
+            return;
+        }
+
+        let input_a = (0..257).map(|idx| (idx * 3) as u8).collect::<Vec<_>>();
+        let input_b = (0..257).map(|idx| (idx * 5 + 11) as u8).collect::<Vec<_>>();
+
+        for (ca, cb) in [(0u16, 7u16), (1, 29), (7, 1), (0x8001, 0xFFFF)] {
+            let table_a = build_split_mul_table(Galois16::new(ca));
+            let table_b = build_split_mul_table(Galois16::new(cb));
+
+            let mut expected = vec![0xA5; input_a.len()];
+            process_slice_multiply_add(&input_a, &mut expected, &table_a);
+            process_slice_multiply_add(&input_b, &mut expected, &table_b);
+
+            let mut actual_x2 = vec![0xA5; input_a.len()];
+            unsafe {
+                process_slices_multiply_add_coeff_avx2_x2(
+                    &input_a,
+                    ca,
+                    &input_b,
+                    cb,
+                    &mut actual_x2,
+                );
+            }
+            assert_eq!(actual_x2, expected, "x2 mismatch for ({ca}, {cb})");
+
+            let mut actual_x1 = vec![0xA5; input_a.len()];
+            unsafe {
+                process_slice_multiply_add_coeff_avx2(&input_a, &mut actual_x1, ca);
+                process_slice_multiply_add_coeff_avx2(&input_b, &mut actual_x1, cb);
+            }
+            assert_eq!(actual_x1, expected, "x1 mismatch for ({ca}, {cb})");
+        }
     }
 }
