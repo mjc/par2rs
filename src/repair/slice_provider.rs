@@ -15,14 +15,138 @@ use super::error_helpers::{slice_provider_open, slice_provider_read_exact, slice
 use crate::domain::Crc32Value;
 use crate::RecoverySliceMetadata;
 use rustc_hash::FxHashMap as HashMap;
-use std::collections::hash_map::Entry;
 use std::collections::BTreeMap;
 use std::fs::File;
+use std::hash::Hash;
 use std::io::{BufReader, Read, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Default chunk size for reading data (64KB, same as par2cmdline)
 pub const DEFAULT_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Maximum open file handles kept by `ChunkedSliceProvider` to avoid `EMFILE`.
+const MAX_OPEN_FILE_HANDLES: usize = 128;
+const NONE_IDX: usize = usize::MAX;
+
+struct LruNode<K, V> {
+    key: K,
+    value: V,
+    prev: usize,
+    next: usize,
+}
+
+/// O(1) bounded LRU cache backed by an intrusive-index doubly linked list.
+struct LruCache<K, V> {
+    capacity: usize,
+    nodes: Vec<LruNode<K, V>>,
+    map: HashMap<K, usize>,
+    head: usize,
+    tail: usize,
+}
+
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            capacity,
+            nodes: Vec::new(),
+            map: HashMap::default(),
+            head: NONE_IDX,
+            tail: NONE_IDX,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.nodes.len()
+    }
+
+    #[inline]
+    fn contains_key(&self, key: &K) -> bool {
+        self.map.contains_key(key)
+    }
+
+    #[inline]
+    fn unlink(&mut self, idx: usize) {
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != NONE_IDX {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != NONE_IDX {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = NONE_IDX;
+        self.nodes[idx].next = NONE_IDX;
+    }
+
+    #[inline]
+    fn push_front(&mut self, idx: usize) {
+        self.nodes[idx].prev = NONE_IDX;
+        self.nodes[idx].next = self.head;
+        if self.head != NONE_IDX {
+            self.nodes[self.head].prev = idx;
+        } else {
+            self.tail = idx;
+        }
+        self.head = idx;
+    }
+
+    #[inline]
+    fn move_to_front(&mut self, idx: usize) {
+        if self.head == idx {
+            return;
+        }
+        self.unlink(idx);
+        self.push_front(idx);
+    }
+
+    #[inline]
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let &idx = self.map.get(key)?;
+        self.move_to_front(idx);
+        Some(&mut self.nodes[idx].value)
+    }
+
+    fn insert(&mut self, key: K, value: V) -> &mut V {
+        debug_assert!(self.capacity > 0);
+        if let Some(&idx) = self.map.get(&key) {
+            self.nodes[idx].value = value;
+            self.move_to_front(idx);
+            return &mut self.nodes[idx].value;
+        }
+
+        if self.nodes.len() < self.capacity {
+            let idx = self.nodes.len();
+            self.nodes.push(LruNode {
+                key: key.clone(),
+                value,
+                prev: NONE_IDX,
+                next: NONE_IDX,
+            });
+            self.push_front(idx);
+            self.map.insert(key, idx);
+            return &mut self.nodes[idx].value;
+        }
+
+        let idx = self.tail;
+        debug_assert_ne!(idx, NONE_IDX);
+        self.map.remove(&self.nodes[idx].key);
+        self.nodes[idx].key = key.clone();
+        self.nodes[idx].value = value;
+        self.move_to_front(idx);
+        self.map.insert(key, idx);
+        &mut self.nodes[idx].value
+    }
+}
+
+struct CachedReader {
+    reader: BufReader<File>,
+    pos: Option<u64>,
+}
 
 /// Actual file data size (may be less than slice_size for last slice)
 /// This is how many bytes are ACTUALLY in the file.
@@ -128,6 +252,22 @@ pub trait SliceProvider {
         chunk_size: usize,
     ) -> Result<ChunkData>;
 
+    /// Read a chunk of data directly into a caller-provided buffer.
+    ///
+    /// Returns the number of valid bytes written into `dst` (which may be less
+    /// than `dst.len()` at the end of a slice).
+    fn read_chunk_into(
+        &mut self,
+        slice_index: usize,
+        chunk_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let chunk = self.read_chunk(slice_index, chunk_offset, dst.len())?;
+        let len = chunk.valid_bytes.min(dst.len());
+        dst[..len].copy_from_slice(&chunk.data[..len]);
+        Ok(len)
+    }
+
     /// Get the size of a slice
     fn get_slice_size(&self, slice_index: usize) -> Option<usize>;
 
@@ -144,25 +284,21 @@ pub trait SliceProvider {
 
 /// A slice provider that reads data in chunks from files
 ///
-/// This provider maintains file handles and reads data on-demand,
+/// This provider maintains bounded open file handles and reads data on-demand,
 /// keeping only a small working set in memory.
 pub struct ChunkedSliceProvider {
     /// Map of slice index to location info - BTreeMap maintains sorted order!
     slice_locations: BTreeMap<usize, SliceLocation>,
-    /// Open file handles (cached for performance)
-    file_handles: HashMap<PathBuf, BufReader<File>>,
+    /// Bounded LRU cache of open file handles with tracked cursor position
+    file_handles: LruCache<PathBuf, CachedReader>,
     /// Logical slice size for Reed-Solomon (all slices appear this size, zero-padded)
     logical_slice_size: LogicalSliceSize,
     /// Cache of verified slices (to avoid re-verification)
     verified_slices: HashMap<usize, bool>,
-    /// Read-ahead cache: (slice_index, chunk_offset) -> data
-    /// Caches upcoming chunks to reduce I/O operations
-    chunk_cache: HashMap<(usize, usize), Vec<u8>>,
+    /// O(1) LRU read-ahead cache used only in multi-chunk mode: (slice_index, chunk_offset) -> data
+    chunk_cache: LruCache<(usize, usize), Vec<u8>>,
     /// Maximum number of chunks to cache (limits memory usage)
     max_cache_size: usize,
-    /// LRU tracking: tracks last access order for cache eviction
-    cache_access_counter: usize,
-    cache_access_times: HashMap<(usize, usize), usize>,
 }
 
 impl ChunkedSliceProvider {
@@ -177,13 +313,11 @@ impl ChunkedSliceProvider {
 
         Self {
             slice_locations: BTreeMap::new(),
-            file_handles: HashMap::default(),
+            file_handles: LruCache::new(MAX_OPEN_FILE_HANDLES),
             logical_slice_size: LogicalSliceSize::new(slice_size),
             verified_slices: HashMap::default(),
-            chunk_cache: HashMap::default(),
+            chunk_cache: LruCache::new(max_cache_size),
             max_cache_size,
-            cache_access_counter: 0,
-            cache_access_times: HashMap::default(),
         }
     }
 
@@ -192,136 +326,88 @@ impl ChunkedSliceProvider {
         self.slice_locations.insert(slice_index, location);
     }
 
-    /// Get or create a reader for the given file path
-    fn get_or_create_reader(&mut self, path: &Path) -> Result<&mut BufReader<File>> {
-        let reader = match self.file_handles.entry(path.to_path_buf()) {
-            Entry::Occupied(entry) => entry.into_mut(),
-            Entry::Vacant(entry) => {
-                let file = slice_provider_open(path)?;
-                let reader = BufReader::new(file);
-                entry.insert(reader)
-            }
-        };
-        Ok(reader)
+    /// Get or create a reader for the given file path without cloning `PathBuf` on cache hits.
+    fn get_or_create_reader<'a>(
+        file_handles: &'a mut LruCache<PathBuf, CachedReader>,
+        path: &Path,
+    ) -> Result<&'a mut CachedReader> {
+        let key = path.to_path_buf();
+        if !file_handles.contains_key(&key) {
+            let file = slice_provider_open(path)?;
+            file_handles.insert(
+                key.clone(),
+                CachedReader {
+                    reader: BufReader::new(file),
+                    pos: Some(0),
+                },
+            );
+        }
+        Ok(file_handles
+            .get_mut(&key)
+            .expect("inserted reader must exist in cache"))
     }
 
-    /// Find the least recently used cache entry for eviction
-    fn find_lru_cache_entry(&self) -> Option<(usize, usize)> {
-        self.cache_access_times
-            .iter()
-            .min_by_key(|(_, &access_time)| access_time)
-            .map(|(&key, _)| key)
+    /// Read exact bytes from `path` at `file_offset`, skipping `seek` when already positioned.
+    fn read_from_handle(
+        file_handles: &mut LruCache<PathBuf, CachedReader>,
+        path: &Path,
+        file_offset: u64,
+        dst: &mut [u8],
+    ) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let handle = Self::get_or_create_reader(file_handles, path)?;
+        if handle.pos != Some(file_offset) {
+            handle.pos = None;
+            slice_provider_seek(&mut handle.reader, SeekFrom::Start(file_offset), path)?;
+        }
+        if let Err(err) = slice_provider_read_exact(&mut handle.reader, dst, path) {
+            handle.pos = None;
+            return Err(err);
+        }
+        handle.pos = Some(file_offset + dst.len() as u64);
+        Ok(())
     }
 
-    /// Prefetch upcoming chunks from a slice to reduce I/O operations
+    /// Prefetch upcoming chunks from a slice to reduce I/O operations in multi-chunk mode.
     fn prefetch_chunks(
-        &mut self,
+        chunk_cache: &mut LruCache<(usize, usize), Vec<u8>>,
+        file_handles: &mut LruCache<PathBuf, CachedReader>,
+        max_cache_size: usize,
         slice_index: usize,
         start_offset: usize,
         chunk_size: usize,
         location: &SliceLocation,
     ) -> Result<()> {
-        // Don't prefetch if cache is getting full
-        if self.chunk_cache.len() >= self.max_cache_size * 9 / 10 {
+        if chunk_cache.len() >= max_cache_size * 9 / 10 {
             return Ok(());
         }
 
         const MB: usize = 1024 * 1024;
         let prefetch_count = if chunk_size >= MB { 1 } else { 4 };
+        let logical_size = location.logical_size.as_usize();
+        let actual_size = location.actual_size.as_usize();
 
         for i in 0..prefetch_count {
             let offset = start_offset + (i * chunk_size);
-
-            // Early exits using functional guard patterns
-            if offset >= location.actual_size.as_usize()
-                || self.chunk_cache.contains_key(&(slice_index, offset))
-            {
+            if offset >= actual_size || chunk_cache.contains_key(&(slice_index, offset)) {
                 continue;
             }
 
-            self.evict_lru_if_full();
-            self.read_and_cache_chunk(slice_index, offset, chunk_size, location)?;
+            let target_len = chunk_size.min(logical_size - offset);
+            let bytes_to_read = (actual_size - offset).min(target_len);
+            let mut buffer = crate::reed_solomon::alloc_aligned_vec(target_len);
+            Self::read_from_handle(
+                file_handles,
+                &location.file_path,
+                location.offset + offset as u64,
+                &mut buffer[..bytes_to_read],
+            )?;
+            chunk_cache.insert((slice_index, offset), buffer);
         }
 
         Ok(())
-    }
-
-    /// Evict the least recently used cache entry if cache is full
-    fn evict_lru_if_full(&mut self) {
-        if self.chunk_cache.len() >= self.max_cache_size {
-            if let Some(lru_key) = self.find_lru_cache_entry() {
-                self.chunk_cache.remove(&lru_key);
-                self.cache_access_times.remove(&lru_key);
-            }
-        }
-    }
-
-    /// Read a chunk from disk and add it to cache
-    fn read_and_cache_chunk(
-        &mut self,
-        slice_index: usize,
-        offset: usize,
-        chunk_size: usize,
-        location: &SliceLocation,
-    ) -> Result<()> {
-        let bytes_to_read = (location.actual_size.as_usize() - offset).min(chunk_size);
-        let mut buffer = vec![0u8; bytes_to_read];
-
-        let reader = self.get_or_create_reader(&location.file_path)?;
-        slice_provider_seek(
-            reader,
-            SeekFrom::Start(location.offset + offset as u64),
-            &location.file_path,
-        )?;
-        slice_provider_read_exact(reader, &mut buffer, &location.file_path)?;
-
-        self.cache_access_counter += 1;
-        let cache_key = (slice_index, offset);
-        self.chunk_cache.insert(cache_key, buffer);
-        self.cache_access_times
-            .insert(cache_key, self.cache_access_counter);
-
-        Ok(())
-    }
-
-    /// Read chunk data from file with zero-padding if needed
-    fn read_chunk_with_padding(
-        &mut self,
-        location: &SliceLocation,
-        chunk_offset: usize,
-        chunk_size: usize,
-        actual_data_end: usize,
-    ) -> Result<Vec<u8>> {
-        let bytes_to_read = (actual_data_end - chunk_offset).min(chunk_size);
-
-        // Use 32-byte aligned allocation for optimal SIMD performance
-        let mut buffer = crate::reed_solomon::alloc_aligned_vec(bytes_to_read);
-
-        let reader = self.get_or_create_reader(&location.file_path)?;
-        slice_provider_seek(
-            reader,
-            SeekFrom::Start(location.offset + chunk_offset as u64),
-            &location.file_path,
-        )?;
-        slice_provider_read_exact(reader, &mut buffer, &location.file_path)?;
-
-        // Add zero padding if chunk extends beyond actual data
-        let chunk_end = chunk_offset + chunk_size;
-        if chunk_end > actual_data_end && chunk_end <= location.logical_size.as_usize() {
-            let padding_needed = chunk_end - actual_data_end.max(chunk_offset + buffer.len());
-            buffer.resize(buffer.len() + padding_needed, 0);
-        }
-
-        Ok(buffer)
-    }
-
-    /// Update cache with LRU eviction
-    fn update_cache(&mut self, cache_key: (usize, usize), buffer: Vec<u8>) {
-        self.cache_access_counter += 1;
-        self.evict_lru_if_full();
-        self.chunk_cache.insert(cache_key, buffer);
-        self.cache_access_times
-            .insert(cache_key, self.cache_access_counter);
     }
 }
 
@@ -332,55 +418,108 @@ impl SliceProvider for ChunkedSliceProvider {
         chunk_offset: usize,
         chunk_size: usize,
     ) -> Result<ChunkData> {
-        let cache_key = (slice_index, chunk_offset);
-
-        // Check cache first - early return with cached data
-        if let Some(cached_data) = self.chunk_cache.get(&cache_key).cloned() {
-            self.cache_access_counter += 1;
-            self.cache_access_times
-                .insert(cache_key, self.cache_access_counter);
-            return Ok(ChunkData::new(cached_data));
-        }
-
-        // Note: We must clone location because we call &mut self methods below,
-        // which prevents holding a reference to self.slice_locations. This is
-        // unavoidable given the borrow checker rules, but amortized by the cache.
         let location = self
             .slice_locations
             .get(&slice_index)
-            .ok_or(SliceProviderError::SliceNotFound { index: slice_index })?
-            .clone();
+            .ok_or(SliceProviderError::SliceNotFound { index: slice_index })?;
 
-        // Validate chunk offset
-        if chunk_offset >= location.logical_size.as_usize() {
+        let logical_size = location.logical_size.as_usize();
+        if chunk_offset >= logical_size {
             return Err(SliceProviderError::InvalidChunkOffset {
                 offset: chunk_offset,
-                slice_size: location.logical_size.as_usize(),
+                slice_size: logical_size,
             });
         }
 
-        let actual_data_end = location.actual_size.as_usize();
+        let target_len = chunk_size.min(logical_size - chunk_offset);
+        let single_chunk_mode =
+            chunk_offset == 0 && chunk_size >= self.logical_slice_size.as_usize().max(logical_size);
+        let cache_key = (slice_index, chunk_offset);
 
-        // Handle entirely padding region - early return
-        if chunk_offset >= actual_data_end {
-            let padding_size = chunk_size.min(location.logical_size.as_usize() - chunk_offset);
-            return Ok(ChunkData::new(vec![0u8; padding_size]));
+        if !single_chunk_mode {
+            if let Some(cached_data) = self.chunk_cache.get_mut(&cache_key) {
+                if cached_data.len() == target_len {
+                    return Ok(ChunkData::new(cached_data.clone()));
+                }
+            }
         }
 
-        // Read real data and add padding if needed
-        let buffer =
-            self.read_chunk_with_padding(&location, chunk_offset, chunk_size, actual_data_end)?;
+        let actual_data_end = location.actual_size.as_usize();
+        if chunk_offset >= actual_data_end {
+            return Ok(ChunkData::new(vec![0u8; target_len]));
+        }
 
-        // Cache and prefetch
-        self.update_cache(cache_key, buffer.clone());
-        self.prefetch_chunks(
-            slice_index,
-            chunk_offset + chunk_size,
-            chunk_size,
-            &location,
+        let bytes_to_read = (actual_data_end - chunk_offset).min(target_len);
+        let mut buffer = crate::reed_solomon::alloc_aligned_vec(target_len);
+        Self::read_from_handle(
+            &mut self.file_handles,
+            &location.file_path,
+            location.offset + chunk_offset as u64,
+            &mut buffer[..bytes_to_read],
         )?;
 
+        if !single_chunk_mode {
+            self.chunk_cache.insert(cache_key, buffer.clone());
+            Self::prefetch_chunks(
+                &mut self.chunk_cache,
+                &mut self.file_handles,
+                self.max_cache_size,
+                slice_index,
+                chunk_offset + chunk_size,
+                chunk_size,
+                location,
+            )?;
+        }
+
         Ok(ChunkData::new(buffer))
+    }
+
+    fn read_chunk_into(
+        &mut self,
+        slice_index: usize,
+        chunk_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let location = self
+            .slice_locations
+            .get(&slice_index)
+            .ok_or(SliceProviderError::SliceNotFound { index: slice_index })?;
+
+        let logical_size = location.logical_size.as_usize();
+        if chunk_offset >= logical_size {
+            return Err(SliceProviderError::InvalidChunkOffset {
+                offset: chunk_offset,
+                slice_size: logical_size,
+            });
+        }
+
+        let target_len = dst.len().min(logical_size - chunk_offset);
+        let actual_data_end = location.actual_size.as_usize();
+        if chunk_offset >= actual_data_end {
+            dst[..target_len].fill(0);
+            return Ok(target_len);
+        }
+
+        let single_chunk_mode =
+            chunk_offset == 0 && dst.len() >= self.logical_slice_size.as_usize().max(logical_size);
+        if !single_chunk_mode {
+            if let Some(cached_data) = self.chunk_cache.get_mut(&(slice_index, chunk_offset)) {
+                if cached_data.len() == target_len {
+                    dst[..target_len].copy_from_slice(cached_data);
+                    return Ok(target_len);
+                }
+            }
+        }
+
+        let bytes_to_read = (actual_data_end - chunk_offset).min(target_len);
+        Self::read_from_handle(
+            &mut self.file_handles,
+            &location.file_path,
+            location.offset + chunk_offset as u64,
+            &mut dst[..bytes_to_read],
+        )?;
+        dst[bytes_to_read..target_len].fill(0);
+        Ok(target_len)
     }
 
     fn get_slice_size(&self, slice_index: usize) -> Option<usize> {
@@ -407,8 +546,7 @@ impl SliceProvider for ChunkedSliceProvider {
         let location = self
             .slice_locations
             .get(&slice_index)
-            .ok_or(SliceProviderError::SliceNotFound { index: slice_index })?
-            .clone();
+            .ok_or(SliceProviderError::SliceNotFound { index: slice_index })?;
 
         // If no expected CRC, can't verify
         let expected_crc = match location.expected_crc {
@@ -419,19 +557,27 @@ impl SliceProvider for ChunkedSliceProvider {
         // Read entire slice and compute CRC32
         // Note: PAR2 spec requires CRC32 on padded data (full logical size)
         let mut buffer = vec![0u8; self.logical_slice_size.as_usize()];
-        let reader = self.get_or_create_reader(&location.file_path)?;
-        slice_provider_seek(
-            reader,
-            SeekFrom::Start(location.offset),
-            &location.file_path,
-        )?;
+        let handle = Self::get_or_create_reader(&mut self.file_handles, &location.file_path)?;
+        if handle.pos != Some(location.offset) {
+            handle.pos = None;
+            slice_provider_seek(
+                &mut handle.reader,
+                SeekFrom::Start(location.offset),
+                &location.file_path,
+            )?;
+        }
 
-        let bytes_read = reader
+        let bytes_read = handle
+            .reader
             .read(&mut buffer[..location.actual_size.as_usize()])
-            .map_err(|e| SliceProviderError::FileReadError {
-                path: location.file_path.clone(),
-                source: e,
+            .map_err(|e| {
+                handle.pos = None;
+                SliceProviderError::FileReadError {
+                    path: location.file_path.clone(),
+                    source: e,
+                }
             })?;
+        handle.pos = Some(location.offset + bytes_read as u64);
         let is_valid = if bytes_read != location.actual_size.as_usize() {
             false
         } else {
@@ -563,5 +709,85 @@ mod tests {
         let chunk = provider.get_recovery_chunk(0, 0, 64).unwrap();
         assert_eq!(chunk.valid_bytes, 64);
         assert!(chunk.data.iter().all(|&b| b == 0x55));
+    }
+
+    #[test]
+    fn test_lru_cache_evicts_least_recently_used_in_o1() {
+        let mut cache = LruCache::new(2);
+        cache.insert((0, 0), vec![1]);
+        cache.insert((1, 0), vec![2]);
+        // Touch (0, 0) so (1, 0) becomes least recently used.
+        assert_eq!(cache.get_mut(&(0, 0)), Some(&mut vec![1]));
+        cache.insert((2, 0), vec![3]);
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.contains_key(&(0, 0)));
+        assert!(!cache.contains_key(&(1, 0)));
+        assert!(cache.contains_key(&(2, 0)));
+    }
+
+    #[test]
+    fn test_chunked_slice_provider_read_chunk_into_single_and_multi_chunk() {
+        let mut temp_file = NamedTempFile::new().unwrap();
+        let data: Vec<u8> = (0..1000).map(|i| (i * 7) as u8).collect();
+        temp_file.write_all(&data).unwrap();
+        temp_file.flush().unwrap();
+
+        let mut provider = ChunkedSliceProvider::new(1024);
+        provider.add_slice(
+            0,
+            SliceLocation {
+                file_path: temp_file.path().to_path_buf(),
+                offset: 0,
+                actual_size: ActualDataSize::new(1000),
+                logical_size: LogicalSliceSize::new(1024),
+                expected_crc: None,
+            },
+        );
+
+        // Single-chunk mode (dst.len() == logical slice size): bypasses chunk_cache completely.
+        let mut full_dst = vec![0xAAu8; 1024];
+        let full_read = provider.read_chunk_into(0, 0, &mut full_dst).unwrap();
+        assert_eq!(full_read, 1024);
+        assert_eq!(&full_dst[..1000], &data[..]);
+        assert!(full_dst[1000..].iter().all(|&b| b == 0));
+        assert_eq!(provider.chunk_cache.len(), 0);
+
+        // Multi-chunk mode: reads directly into caller buffer with padding.
+        let mut part_dst = vec![0xBBu8; 64];
+        let part_read = provider.read_chunk_into(0, 980, &mut part_dst).unwrap();
+        assert_eq!(part_read, 44);
+        assert_eq!(&part_dst[..20], &data[980..1000]);
+        assert!(part_dst[20..44].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn test_chunked_slice_provider_bounds_open_file_handles() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_count = MAX_OPEN_FILE_HANDLES + 20;
+        let mut provider = ChunkedSliceProvider::new(128);
+
+        for idx in 0..file_count {
+            let path = dir.path().join(format!("slice_{idx}.bin"));
+            std::fs::write(&path, vec![idx as u8; 128]).unwrap();
+            provider.add_slice(
+                idx,
+                SliceLocation {
+                    file_path: path,
+                    offset: 0,
+                    actual_size: ActualDataSize::new(128),
+                    logical_size: LogicalSliceSize::new(128),
+                    expected_crc: None,
+                },
+            );
+        }
+
+        let mut buf = [0u8; 128];
+        for idx in 0..file_count {
+            let n = provider.read_chunk_into(idx, 0, &mut buf).unwrap();
+            assert_eq!(n, 128);
+            assert!(buf.iter().all(|&b| b == idx as u8));
+        }
+        assert!(provider.file_handles.len() <= MAX_OPEN_FILE_HANDLES);
     }
 }
