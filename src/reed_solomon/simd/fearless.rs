@@ -217,7 +217,16 @@ macro_rules! byte_kernel {
             let (second_lo, _) = second_lo.as_chunks::<$width>();
             let (second_hi, _) = second_hi.as_chunks::<$width>();
 
-            for (index, (out_low, out_high)) in out_low.iter_mut().zip(out_high).enumerate() {
+            let vector_count = out_low.len();
+            let out_high = &mut out_high[..vector_count];
+            let first_lo = &first_lo[..vector_count];
+            let first_hi = &first_hi[..vector_count];
+            let second_lo = &second_lo[..vector_count];
+            let second_hi = &second_hi[..vector_count];
+
+            for index in 0..vector_count {
+                let out_low = &mut out_low[index];
+                let out_high = &mut out_high[index];
                 let (ll, lh) = product(&first_lo[index], first_low);
                 let (hl, hh) = product(&first_hi[index], first_high);
                 let mut lo = Vector::from_slice(simd, out_low) ^ ll ^ hl;
