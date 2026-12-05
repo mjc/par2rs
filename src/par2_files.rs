@@ -203,10 +203,40 @@ pub fn resolve_par2_file_argument(input: &Path) -> Option<PathBuf> {
         return Some(input.to_path_buf());
     }
 
-    [".par2", ".PAR2"]
-        .into_iter()
-        .map(|suffix| append_path_suffix(input, suffix))
-        .find(|candidate| candidate.exists())
+    let candidates = [
+        append_path_suffix(input, ".par2"),
+        append_path_suffix(input, ".PAR2"),
+    ];
+
+    // On case-insensitive filesystems (such as macOS APFS), `Path::exists()`
+    // on `.par2` returns true even when only `.PAR2` exists on disk. Match the
+    // actual directory entry casing when the parent directory is readable so
+    // resolved paths agree with `fs::read_dir` and avoid duplicate loading.
+    let dir = input
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if let (Some(lower_name), Some(upper_name), Ok(entries)) = (
+        candidates[0].file_name(),
+        candidates[1].file_name(),
+        fs::read_dir(dir),
+    ) {
+        let mut upper_match = false;
+        for entry in entries.filter_map(Result::ok) {
+            let name = entry.file_name();
+            if name == lower_name {
+                return Some(candidates[0].clone());
+            }
+            if name == upper_name {
+                upper_match = true;
+            }
+        }
+        if upper_match {
+            return Some(candidates[1].clone());
+        }
+    }
+
+    candidates.into_iter().find(|candidate| candidate.exists())
 }
 
 /// Find all PAR2 files in a directory, excluding the specified file
@@ -848,7 +878,9 @@ mod tests {
         let par2 = temp.path().join("file.dat.PAR2");
         std::fs::write(&par2, b"").unwrap();
 
-        assert_eq!(resolve_par2_file_argument(&source), Some(par2));
+        let resolved = resolve_par2_file_argument(&source);
+        assert_eq!(resolved.as_ref(), Some(&par2));
+        assert_eq!(collect_par2_files(resolved.as_ref().unwrap()), vec![par2]);
     }
 
     #[test]
