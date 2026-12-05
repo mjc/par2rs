@@ -251,20 +251,13 @@ fn encode_and_hash_files(
                             file_16k_buffers[cur_file_idx][capture_start..capture_end]
                                 .copy_from_slice(&chunk[..capture_len]);
                         }
-                        Md5State::update_pair(
-                            &mut file_md5_states[cur_file_idx],
-                            &mut block_md5_states[global_idx],
-                            &chunk[..bytes_to_read],
-                        );
+                        file_md5_states[cur_file_idx].update(&chunk[..bytes_to_read]);
                     }
 
                     if bytes_to_read < chunk_len {
-                        let pad_len = chunk_len - bytes_to_read;
                         chunk[bytes_to_read..].fill(0);
-                        block_md5_states[global_idx].update_zero_pad(pad_len);
                     }
 
-                    block_crc32_states[global_idx].update(chunk);
                     filled += 1;
                 }
                 Ok(filled)
@@ -272,9 +265,28 @@ fn encode_and_hash_files(
 
             let mut cur_len = fill_batch(&mut cur_batch)?;
             while cur_len > 0 {
-                let (next_res, ()) = rayon::join(
+                let base_idx = cur_batch[0].source_idx;
+                let active_slots = &cur_batch[..cur_len];
+                let md5_slice = &mut block_md5_states[base_idx..base_idx + cur_len];
+                let crc_slice = &mut block_crc32_states[base_idx..base_idx + cur_len];
+                let (next_res, ((), ())) = rayon::join(
                     || fill_batch(&mut next_batch),
-                    || backend.process_batch_slots(&cur_batch[..cur_len]),
+                    || {
+                        rayon::join(
+                            || {
+                                md5_slice
+                                    .par_iter_mut()
+                                    .zip(crc_slice.par_iter_mut())
+                                    .zip(active_slots.par_iter())
+                                    .for_each(|((md5, crc), slot)| {
+                                        let data = &slot.data[..chunk_len];
+                                        md5.update(data);
+                                        crc.update(data);
+                                    });
+                            },
+                            || backend.process_batch_slots(active_slots),
+                        )
+                    },
                 );
                 cur_len = next_res?;
                 std::mem::swap(&mut cur_batch, &mut next_batch);
