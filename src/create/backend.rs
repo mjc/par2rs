@@ -1,16 +1,22 @@
 //! Allocation-disciplined backend for PAR2 create recovery generation.
 
 use crate::reed_solomon::galois::Galois16;
+#[cfg(not(feature = "fearless-simd"))]
 use crate::reed_solomon::simd::bitsliced::{
     finish_tile_bitsliced, mul_add_tile_all_outputs, plane_words_for_bytes, tile_layout,
     BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
     TILE_PLANE_WORDS,
 };
+#[cfg(not(feature = "fearless-simd"))]
 use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::AlignedVec;
+#[cfg(not(feature = "fearless-simd"))]
 use rayon::prelude::*;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(feature = "fearless-simd")]
+use crate::reed_solomon::simd::fearless::FearlessBackend;
+
+#[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
 use crate::reed_solomon::simd::pshufb::{
     finish_shuffle2x_avx2, mul_add_shuffle2x_tile_all_outputs_avx2, prepare_shuffle2x_avx2,
     shuffle2x_padded_bytes, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
@@ -19,6 +25,9 @@ use crate::reed_solomon::simd::pshufb::{
 const TRANSFER_BUFFER_COUNT: usize = 2;
 
 enum TiledBackendState {
+    #[cfg(feature = "fearless-simd")]
+    FearlessSimd(FearlessBackend),
+    #[cfg(not(feature = "fearless-simd"))]
     BitSliced {
         max_plane_words: usize,
         current_plane_words: usize,
@@ -28,7 +37,7 @@ enum TiledBackendState {
         batch_source_indices: [usize; BATCH_CAP],
         engine: BitSlicedEngine,
     },
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
     Shuffle2xAvx2 {
         max_padded_bytes: usize,
         current_padded_bytes: usize,
@@ -44,7 +53,8 @@ enum TiledBackendState {
 /// Both input staging and output accumulators are stored tile-major so each
 /// Rayon worker sweeps all recovery outputs for a single L1d-resident input
 /// tile slab, with zero hot-path heap allocations:
-/// - ARM64 / non-AVX2: pure auto-vectorized bit-sliced engine (`16 KiB` L1d slab,
+/// - With `fearless-simd`: split-byte GF16 lookups over a 16 KiB input slab.
+/// - Default ARM64 / non-AVX2: pure auto-vectorized bit-sliced engine (`16 KiB` L1d slab,
 ///   emitting NEON `eor3` on Apple Silicon).
 /// - x86-64 AVX2: zero-spill split-byte `shuffle2x` engine (`24 KiB` L1d slab,
 ///   4 YMM table regs/coeff, 2 inputs in 13 YMM regs).
@@ -79,7 +89,7 @@ impl CreateRecoveryBackend {
             &mut coeffs,
         );
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
         let state = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
             let max_padded_bytes = shuffle2x_padded_bytes(max_chunk_len);
             TiledBackendState::Shuffle2xAvx2 {
@@ -94,8 +104,12 @@ impl CreateRecoveryBackend {
             Self::new_bitsliced_state(recovery_count, max_chunk_len)
         };
 
-        #[cfg(not(target_arch = "x86_64"))]
+        #[cfg(all(not(feature = "fearless-simd"), not(target_arch = "x86_64")))]
         let state = Self::new_bitsliced_state(recovery_count, max_chunk_len);
+
+        #[cfg(feature = "fearless-simd")]
+        let state =
+            TiledBackendState::FearlessSimd(FearlessBackend::new(recovery_count, max_chunk_len));
 
         Self {
             recovery_exponents,
@@ -111,6 +125,7 @@ impl CreateRecoveryBackend {
         }
     }
 
+    #[cfg(not(feature = "fearless-simd"))]
     fn new_bitsliced_state(recovery_count: usize, max_chunk_len: usize) -> TiledBackendState {
         let engine = BitSlicedEngine::detect();
         let max_plane_words = plane_words_for_bytes(max_chunk_len);
@@ -138,6 +153,9 @@ impl CreateRecoveryBackend {
         );
 
         match &mut self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(state) => state.begin_chunk(chunk_len),
+            #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 max_plane_words,
                 current_plane_words,
@@ -149,7 +167,7 @@ impl CreateRecoveryBackend {
                 let active_words = self.recovery_count * (*current_plane_words) * GF16_BITS;
                 output_tiles[..active_words].fill(0);
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 max_padded_bytes,
                 current_padded_bytes,
@@ -179,6 +197,9 @@ impl CreateRecoveryBackend {
 
         let slot = self.batch_len;
         let full = match &mut self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(state) => state.stage(input_chunk, source_idx, slot),
+            #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 current_plane_words,
                 input_slab,
@@ -191,7 +212,7 @@ impl CreateRecoveryBackend {
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == BATCH_CAP
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 current_padded_bytes,
                 input_slab,
@@ -218,6 +239,9 @@ impl CreateRecoveryBackend {
         let slot = self.batch_len;
         let input_chunk = &self.transfer_buffers[idx][..self.chunk_len];
         let full = match &mut self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(state) => state.stage(input_chunk, source_idx, slot),
+            #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 current_plane_words,
                 input_slab,
@@ -230,7 +254,7 @@ impl CreateRecoveryBackend {
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == BATCH_CAP
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 current_padded_bytes,
                 input_slab,
@@ -249,7 +273,7 @@ impl CreateRecoveryBackend {
         }
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
     #[inline]
     fn prepare_shuffle2x_slot(src: &[u8], padded_bytes: usize, input_slab: &mut [u8], slot: usize) {
         let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
@@ -292,6 +316,11 @@ impl CreateRecoveryBackend {
         }
 
         match &self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(state) => {
+                state.finish(recovery_blocks, chunk_len, block_size)
+            }
+            #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 current_plane_words,
                 output_tiles,
@@ -333,7 +362,7 @@ impl CreateRecoveryBackend {
                     },
                 );
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 current_padded_bytes,
                 output_tiles,
@@ -398,11 +427,15 @@ impl CreateRecoveryBackend {
         }
 
         let source_count = self.source_count;
+        #[cfg(not(feature = "fearless-simd"))]
         let recovery_count = self.recovery_count;
         let batch_len = self.batch_len;
         let coeffs = &self.coeffs;
 
         match &mut self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(state) => state.flush(coeffs, source_count, batch_len),
+            #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 current_plane_words,
                 output_tiles,
@@ -472,7 +505,7 @@ impl CreateRecoveryBackend {
                     run_full();
                 }
             }
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 current_padded_bytes,
                 output_tiles,

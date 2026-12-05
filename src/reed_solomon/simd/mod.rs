@@ -13,6 +13,8 @@
 
 pub mod bitsliced;
 pub mod common;
+#[cfg(feature = "fearless-simd")]
+pub mod fearless;
 pub mod portable;
 pub mod pshufb;
 pub mod tiled;
