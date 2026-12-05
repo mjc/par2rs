@@ -119,34 +119,53 @@ impl<'a> SuggestedBlock<'a> {
 #[inline]
 fn compute_block_and_file_hashes(
     block_data: &[u8],
-    file_hasher: &mut crate::checksum::HashAccumulator,
+    dual_hasher: &mut crate::checksum::DualMd5,
 ) -> (Md5Hash, Crc32Value) {
-    use md5::Digest;
-
-    let mut block_md5 = crate::checksum::new_md5_hasher();
     let mut crc_hasher = crc32fast::Hasher::new();
 
     for chunk in block_data.chunks(L1_HASH_CHUNK_SIZE) {
-        file_hasher.update_in_place(chunk);
+        dual_hasher.update_both(chunk);
         crc_hasher.update(chunk);
-        block_md5.update(chunk);
     }
 
     (
-        crate::checksum::finalize_md5(block_md5),
+        dual_hasher.finalize_lane1_and_reset(),
         Crc32Value::new(crc_hasher.finalize()),
     )
 }
 
 #[inline]
+fn compute_partial_block_and_file_hashes(
+    partial_data: &[u8],
+    block_size: usize,
+    dual_hasher: &mut crate::checksum::DualMd5,
+) -> (Md5Hash, Crc32Value) {
+    let mut crc_hasher = crc32fast::Hasher::new();
+
+    for chunk in partial_data.chunks(L1_HASH_CHUNK_SIZE) {
+        dual_hasher.update_both(chunk);
+        crc_hasher.update(chunk);
+    }
+
+    let zero_pad = block_size.saturating_sub(partial_data.len());
+    let block_md5 = dual_hasher.finalize_lane1_padded_and_reset(zero_pad);
+    let mut crc = crc_hasher.finalize();
+    if zero_pad > 0 {
+        crc = crate::checksum::crc_zero_pad(crc, zero_pad);
+    }
+
+    (block_md5, Crc32Value::new(crc))
+}
+
+#[inline]
 fn compute_crc_and_update_file_hasher(
     block_data: &[u8],
-    file_hasher: &mut crate::checksum::HashAccumulator,
+    dual_hasher: &mut crate::checksum::DualMd5,
 ) -> Crc32Value {
     let mut crc_hasher = crc32fast::Hasher::new();
 
     for chunk in block_data.chunks(L1_HASH_CHUNK_SIZE) {
-        file_hasher.update_in_place(chunk);
+        dual_hasher.update_lane0(chunk);
         crc_hasher.update(chunk);
     }
 
@@ -556,7 +575,7 @@ impl GlobalVerificationEngine {
         reporter_lock: &Mutex<&R>,
     ) -> (LocalBlockMap, FileScanMetadata) {
         use crate::checksum::rolling_crc::RollingCrcTable;
-        use crate::checksum::{compute_crc32, HashAccumulator};
+        use crate::checksum::{compute_crc32, DualMd5, HashAccumulator};
         use crate::verify::scanner_state::ScannerState;
         use crate::verify::types::{BlockSize, BufferPosition, BufferSize, ScanBuffer};
         use std::fs::File;
@@ -608,7 +627,8 @@ impl GlobalVerificationEngine {
         state.scan_metadata.actual_file_size = actual_file_size;
         state.scan_metadata.found_blocks.reserve(expected_blocks);
 
-        let mut file_hasher = compute_file_hashes.then(HashAccumulator::new);
+        let mut dual_hasher = compute_file_hashes.then(DualMd5::new);
+        let mut file_hasher: Option<HashAccumulator> = None;
         let mut suggested_next =
             expected_file_id.and_then(|fid| SuggestedBlock::from_file(&self.block_table, fid, 0));
 
@@ -631,13 +651,15 @@ impl GlobalVerificationEngine {
                         &mut local_block_map,
                         &mut state,
                         &mut suggested_next,
-                        file_hasher.as_mut(),
+                        dual_hasher.as_mut(),
                     );
 
                     if !matched.is_match() {
                         // `try_match_aligned_block` already fed `buffer[pos..pos + block_size]`
-                        // into `file_hasher`. Feed any remaining already-read bytes so
-                        // `file_hasher` stays aligned with the OS file cursor.
+                        // into lane 0 of `dual_hasher`. Extract lane 0 into a single-stream
+                        // `HashAccumulator` for Phase 2 and feed any remaining already-read
+                        // bytes so it stays aligned with the OS file cursor.
+                        file_hasher = dual_hasher.take().map(HashAccumulator::from_dual);
                         if let Some(ref mut acc) = file_hasher {
                             let hashed_end = pos + block_size_usize;
                             if hashed_end < bytes_in_buffer {
@@ -665,17 +687,28 @@ impl GlobalVerificationEngine {
                     let partial_data =
                         buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
 
-                    if let Some(ref mut acc) = file_hasher {
-                        acc.update_in_place(partial_data);
+                    if let Some(ref mut dual) = dual_hasher {
+                        let (md5_hash, crc32) = compute_partial_block_and_file_hashes(
+                            partial_data,
+                            block_size_usize,
+                            dual,
+                        );
+                        self.match_checksums_with_hint(
+                            md5_hash,
+                            crc32,
+                            &mut local_block_map,
+                            &mut state,
+                            &mut suggested_next,
+                        );
+                    } else {
+                        self.try_match_partial_block_with_hint(
+                            partial_data,
+                            block_size_usize,
+                            &mut local_block_map,
+                            &mut state,
+                            &mut suggested_next,
+                        );
                     }
-
-                    self.try_match_partial_block_with_hint(
-                        partial_data,
-                        block_size_usize,
-                        &mut local_block_map,
-                        &mut state,
-                        &mut suggested_next,
-                    );
 
                     state
                         .bytes_processed
@@ -699,7 +732,7 @@ impl GlobalVerificationEngine {
                 let next_read = match buffer.read_from(&mut file) {
                     Ok(n) => n,
                     Err(_) => {
-                        file_hasher = None;
+                        dual_hasher = None;
                         state.bytes_in_buffer = BufferSize::new(0);
                         break;
                     }
@@ -866,7 +899,12 @@ impl GlobalVerificationEngine {
         Self::report_progress(reporter_lock, &state, file_size);
 
         // Finalize single-pass file hashes (draining any unread tail if Phase 2 stopped early).
-        if let Some(mut acc) = file_hasher {
+        if let Some(dual) = dual_hasher {
+            let (hash_16k, hash_full, total_bytes) = dual.finalize_lane0_with_16k();
+            state.scan_metadata.actual_file_hash = Some(hash_full);
+            state.scan_metadata.actual_file_hash_16k = Some(hash_16k);
+            state.scan_metadata.actual_file_size = Some(total_bytes);
+        } else if let Some(mut acc) = file_hasher {
             let mut drain_ok = true;
             if !at_eof {
                 loop {
@@ -1243,21 +1281,21 @@ impl GlobalVerificationEngine {
     }
 
     /// Match an aligned block in Phase 1, checking `suggested_next` before probing `FxHashMap`
-    /// and updating `file_hasher` in the same pass while data stays hot in L1 cache.
+    /// and updating `dual_hasher` in the same pass while data stays hot in L1 cache.
     fn try_match_aligned_block<'a>(
         &'a self,
         block_data: &[u8],
         local_block_map: &mut LocalBlockMap,
         state: &mut ScannerState,
         suggested_next: &mut Option<SuggestedBlock<'a>>,
-        file_hasher: Option<&mut crate::checksum::HashAccumulator>,
+        dual_hasher: Option<&mut crate::checksum::DualMd5>,
     ) -> (BlockMatchResult, Crc32Value) {
         use crate::checksum::compute_crc32;
 
         let has_suggestion = suggested_next.and_then(|s| s.current()).is_some();
-        if let Some(acc) = file_hasher {
+        if let Some(dual) = dual_hasher {
             if has_suggestion {
-                let (md5_hash, crc32) = compute_block_and_file_hashes(block_data, acc);
+                let (md5_hash, crc32) = compute_block_and_file_hashes(block_data, dual);
                 let result = self.match_checksums_with_hint(
                     md5_hash,
                     crc32,
@@ -1267,7 +1305,7 @@ impl GlobalVerificationEngine {
                 );
                 return (result, crc32);
             }
-            let crc32 = compute_crc_and_update_file_hasher(block_data, acc);
+            let crc32 = compute_crc_and_update_file_hasher(block_data, dual);
             let result = self.match_crc_then_md5_with_hint(
                 crc32,
                 block_data,
