@@ -572,7 +572,7 @@ fn validate_pending_recovery_packets_parallel(
                         scratch,
                     ));
                 }
-                let mut shared = fallback_file
+                let shared = fallback_file
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 let mut file_ref = &**shared;
@@ -688,7 +688,11 @@ fn parse_packets_from_open_file(
                 {
                     validate_pending_recovery_packet_unix(&scan_file, pending, &mut scratch)
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                {
+                    validate_pending_recovery_packet_windows(&scan_file, pending, &mut scratch)
+                }
+                #[cfg(not(any(unix, windows)))]
                 {
                     validate_pending_recovery_packet_seek(&mut scan_file, pending, &mut scratch)
                 }
