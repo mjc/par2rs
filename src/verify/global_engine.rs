@@ -78,6 +78,268 @@ type LocalBlockMap = HashMap<(Md5Hash, Crc32Value), SmallVec<[(FileId, u32); 2]>
 /// simultaneous file MD5, block CRC32, and block MD5 computation.
 const L1_HASH_CHUNK_SIZE: usize = 16 * 1024;
 
+/// Target buffer size (3 MiB) for each buffer in the double-buffered parallel
+/// Phase 1 loop (yields 16 blocks / ~2.05 MiB per buffer for ~131 KiB blocks).
+const PARALLEL_BATCH_TARGET_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum number of blocks per parallel Phase 1 batch.
+const PARALLEL_MAX_BATCH_BLOCKS: usize = 16;
+/// Skip parallel batch double-buffering for gigantic (> 8 MiB) single blocks.
+const PARALLEL_MAX_SINGLE_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+/// Byte threshold for PAR2's 16 KiB file prefix MD5.
+const HASH_16K_THRESHOLD: u64 = 16 * 1024;
+
+/// Single-stream file MD5 hasher with 16 KiB prefix capture.
+///
+/// Backed by `md5::Md5` (asm-accelerated on aarch64 and x86-64) and cheaply
+/// cloneable at batch boundaries so a mid-batch mismatch in parallel Phase 1
+/// can rewind cleanly to the exact mismatch boundary for Phase 2 handoff.
+#[derive(Clone)]
+struct StreamingFileMd5 {
+    hasher: md5::Md5,
+    hash_16k: Option<Md5Hash>,
+    total_bytes: u64,
+}
+
+impl StreamingFileMd5 {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            hasher: crate::checksum::new_md5_hasher(),
+            hash_16k: None,
+            total_bytes: 0,
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        use md5::Digest;
+
+        if data.is_empty() {
+            return;
+        }
+        if self.hash_16k.is_none() && self.total_bytes < HASH_16K_THRESHOLD {
+            let remaining = (HASH_16K_THRESHOLD - self.total_bytes) as usize;
+            if data.len() >= remaining {
+                let (head, tail) = data.split_at(remaining);
+                self.hasher.update(head);
+                self.total_bytes = self.total_bytes.wrapping_add(head.len() as u64);
+                let digest: [u8; 16] = self.hasher.clone().finalize().into();
+                self.hash_16k = Some(Md5Hash::new(digest));
+                if !tail.is_empty() {
+                    self.hasher.update(tail);
+                    self.total_bytes = self.total_bytes.wrapping_add(tail.len() as u64);
+                }
+                return;
+            }
+        }
+        self.hasher.update(data);
+        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
+    }
+
+    #[inline]
+    fn finalize_with_len(self) -> (Md5Hash, Md5Hash, u64) {
+        use md5::Digest;
+
+        let digest: [u8; 16] = self.hasher.finalize().into();
+        let hash_full = Md5Hash::new(digest);
+        let hash_16k = self.hash_16k.unwrap_or(hash_full);
+        (hash_16k, hash_full, self.total_bytes)
+    }
+}
+
+/// File-level MD5 accumulator carried into Phase 2 fallback from either the
+/// single-threaded `DualMd5` path or the parallel `StreamingFileMd5` path.
+enum Phase2FileHasher {
+    DualLane(crate::checksum::HashAccumulator),
+    Streaming(StreamingFileMd5),
+}
+
+impl Phase2FileHasher {
+    #[inline]
+    fn update_in_place(&mut self, data: &[u8]) {
+        match self {
+            Self::DualLane(acc) => acc.update_in_place(data),
+            Self::Streaming(stream) => stream.update(data),
+        }
+    }
+
+    #[inline]
+    fn finalize_with_len(self) -> (Md5Hash, Md5Hash, u64) {
+        match self {
+            Self::DualLane(acc) => acc.finalize_with_len(),
+            Self::Streaming(stream) => stream.finalize_with_len(),
+        }
+    }
+}
+
+/// Compute a single block's `(MD5, CRC32)` in one L1-cache-hot pass.
+#[inline]
+fn compute_block_md5_and_crc_l1(block_data: &[u8]) -> (Md5Hash, Crc32Value) {
+    use md5::Digest;
+
+    let mut md5_hasher = crate::checksum::new_md5_hasher();
+    let mut crc_hasher = crc32fast::Hasher::new();
+
+    for chunk in block_data.chunks(L1_HASH_CHUNK_SIZE) {
+        md5_hasher.update(chunk);
+        crc_hasher.update(chunk);
+    }
+
+    (
+        Md5Hash::new(md5_hasher.finalize().into()),
+        Crc32Value::new(crc_hasher.finalize()),
+    )
+}
+
+/// Compute `(MD5, CRC32)` for two equal-length blocks concurrently using 2-way
+/// interleaved MD5 compression (`compress_2x`) in L1-cache-friendly chunks.
+#[inline]
+fn compute_block_pair_md5_and_crc_2x(
+    block0: &[u8],
+    block1: &[u8],
+) -> ((Md5Hash, Crc32Value), (Md5Hash, Crc32Value)) {
+    debug_assert_eq!(block0.len(), block1.len());
+    const INIT_STATE: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
+    const CHUNK_BLOCKS: usize = L1_HASH_CHUNK_SIZE / 64;
+
+    let mut state0 = INIT_STATE;
+    let mut state1 = INIT_STATE;
+    let mut crc0 = crc32fast::Hasher::new();
+    let mut crc1 = crc32fast::Hasher::new();
+
+    let (chunks0, rem0) = block0.as_chunks::<64>();
+    let (chunks1, rem1) = block1.as_chunks::<64>();
+
+    for (grp0, grp1) in chunks0
+        .chunks(CHUNK_BLOCKS)
+        .zip(chunks1.chunks(CHUNK_BLOCKS))
+    {
+        for (c0, c1) in grp0.iter().zip(grp1.iter()) {
+            crate::checksum::md5x2::compress_2x(&mut state0, c0, &mut state1, c1);
+        }
+        crc0.update(grp0.as_flattened());
+        crc1.update(grp1.as_flattened());
+    }
+
+    if !rem0.is_empty() {
+        crc0.update(rem0);
+        crc1.update(rem1);
+    }
+
+    let bit_len = (block0.len() as u64).wrapping_mul(8);
+    let mut pad0 = [0u8; 64];
+    let mut pad1 = [0u8; 64];
+    let rem_len = rem0.len();
+    pad0[..rem_len].copy_from_slice(rem0);
+    pad1[..rem_len].copy_from_slice(rem1);
+    pad0[rem_len] = 0x80;
+    pad1[rem_len] = 0x80;
+
+    if rem_len + 1 > 56 {
+        crate::checksum::md5x2::compress_2x(&mut state0, &pad0, &mut state1, &pad1);
+        pad0.fill(0);
+        pad1.fill(0);
+    }
+
+    pad0[56..64].copy_from_slice(&bit_len.to_le_bytes());
+    pad1[56..64].copy_from_slice(&bit_len.to_le_bytes());
+    crate::checksum::md5x2::compress_2x(&mut state0, &pad0, &mut state1, &pad1);
+
+    let mut out0 = [0u8; 16];
+    let mut out1 = [0u8; 16];
+    for i in 0..4 {
+        out0[i * 4..(i + 1) * 4].copy_from_slice(&state0[i].to_le_bytes());
+        out1[i * 4..(i + 1) * 4].copy_from_slice(&state1[i].to_le_bytes());
+    }
+
+    (
+        (Md5Hash::new(out0), Crc32Value::new(crc0.finalize())),
+        (Md5Hash::new(out1), Crc32Value::new(crc1.finalize())),
+    )
+}
+
+/// Compute `(MD5, CRC32)` for `full_blocks` contiguous aligned blocks into
+/// `out[..full_blocks]` using parallel 2-way interleaved MD5 (`compress_2x`).
+///
+/// `min_pairs_per_task` bounds task fan-out: when overlapped with serial
+/// `file_md5`, coarsening to 4 pairs per task finishes ~3x faster than
+/// `file_md5` while staying on a couple of fast performance cores instead of
+/// waking every thread in the pool.
+fn hash_aligned_blocks_2x_into(
+    full_bytes: &[u8],
+    block_size: usize,
+    full_blocks: usize,
+    min_pairs_per_task: usize,
+    out: &mut [(Md5Hash, Crc32Value)],
+) {
+    let pair_count = full_blocks / 2;
+    let has_odd = full_blocks % 2 == 1;
+
+    if pair_count > 0 {
+        let paired_bytes = &full_bytes[..pair_count * 2 * block_size];
+        out[..pair_count * 2]
+            .par_chunks_exact_mut(2)
+            .zip(paired_bytes.par_chunks_exact(2 * block_size))
+            .with_min_len(min_pairs_per_task)
+            .for_each(|(out_pair, data_pair)| {
+                let (b0, b1) = data_pair.split_at(block_size);
+                let (h0, h1) = compute_block_pair_md5_and_crc_2x(b0, b1);
+                out_pair[0] = h0;
+                out_pair[1] = h1;
+            });
+    }
+
+    if has_odd {
+        let last_start = pair_count * 2 * block_size;
+        out[full_blocks - 1] =
+            compute_block_md5_and_crc_l1(&full_bytes[last_start..last_start + block_size]);
+    }
+}
+
+/// Read from `reader` into `buf` until full or EOF, retrying on `Interrupted`.
+fn read_full_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match reader.read(&mut buf[total..]) {
+            Ok(0) => break,
+            Ok(n) => total += n,
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+#[inline]
+fn should_use_parallel_phase1(
+    parallel: bool,
+    block_size: usize,
+    actual_file_size: Option<u64>,
+    expected_file_id: Option<FileId>,
+) -> bool {
+    if !parallel
+        || block_size == 0
+        || block_size > PARALLEL_MAX_SINGLE_BLOCK_BYTES
+        || expected_file_id.is_none()
+    {
+        return false;
+    }
+    if rayon::current_num_threads() <= 1 {
+        return false;
+    }
+    let Some(actual_len) = actual_file_size else {
+        return false;
+    };
+    actual_len >= (block_size as u64).saturating_mul(2)
+}
+
+#[inline]
+fn parallel_batch_blocks(block_size: usize) -> usize {
+    let raw = (PARALLEL_BATCH_TARGET_BYTES / block_size).clamp(2, PARALLEL_MAX_BATCH_BLOCKS);
+    // Keep even block counts (>= 2) so all full blocks pair cleanly in `compress_2x`.
+    (raw & !1).max(2)
+}
+
 /// Sequential expected-block hint checked before probing `GlobalBlockTable`'s `FxHashMap`.
 #[derive(Clone, Copy)]
 struct SuggestedBlock<'a> {
@@ -349,10 +611,10 @@ impl GlobalVerificationEngine {
         // Wrap reporter in Mutex for thread-safe output (like par2cmdline-turbo's output_lock)
         let reporter_lock = Mutex::new(reporter);
 
-        // Collect files to scan
+        // Collect files to scan in deterministic recovery-set order
         let files_to_scan: Vec<_> = self
-            .file_descriptions
-            .values()
+            .ordered_file_descriptions()
+            .into_iter()
             .filter(|desc| {
                 let file_name = extract_file_name(desc);
                 let file_path = self.base_dir.join(&file_name);
@@ -360,25 +622,78 @@ impl GlobalVerificationEngine {
             })
             .collect();
 
-        // Scan files in parallel or sequentially based on config
-        let file_results: Vec<_> = if parallel {
+        let parallelize_files =
+            parallel && files_to_scan.len() > 1 && rayon::current_num_threads() > 1;
+        // When computing full-file MD5s across at least as many target files as
+        // Rayon workers, file-level parallelism already saturates all cores and
+        // per-file 2-way interleaved `DualMd5` delivers higher aggregate
+        // throughput per CPU core than splitting each file across threads.
+        let parallelize_blocks =
+            parallel && (self.skip_full_md5 || files_to_scan.len() < rayon::current_num_threads());
+
+        // Scan files in parallel or sequentially based on config.
+        // In multi-file parallel mode, defer per-file status reporting until after
+        // scanning finishes so output order stays deterministic and reporter lock
+        // contention is avoided.
+        let file_results: Vec<_> = if parallelize_files {
             files_to_scan
                 .par_iter()
-                .map(|file_description| self.process_single_file(file_description, &reporter_lock))
+                .map(|file_description| {
+                    self.process_single_file_with_options(
+                        file_description,
+                        &reporter_lock,
+                        parallelize_blocks,
+                        false,
+                    )
+                })
                 .collect()
         } else {
             files_to_scan
                 .iter()
-                .map(|file_description| self.process_single_file(file_description, &reporter_lock))
+                .map(|file_description| {
+                    self.process_single_file_with_options(
+                        file_description,
+                        &reporter_lock,
+                        parallelize_blocks,
+                        true,
+                    )
+                })
                 .collect()
         };
 
         // Merge all local maps into global map and collect statuses and metadata
+        // in deterministic file order.
         let mut global_block_map = HashMap::default();
         let mut file_statuses = HashMap::default();
         let mut scan_metadatas = HashMap::default();
 
-        for (local_map, _file_size, file_id, status, metadata) in file_results {
+        for (
+            file_name,
+            local_map,
+            _file_size,
+            file_id,
+            status,
+            damaged_blocks,
+            blocks_available,
+            total_blocks,
+            metadata,
+        ) in file_results
+        {
+            if parallelize_files {
+                {
+                    let reporter = reporter_lock.lock().unwrap();
+                    reporter.report_verifying_file(&file_name);
+                }
+                Self::report_file_status(
+                    &reporter_lock,
+                    &file_name,
+                    status,
+                    &damaged_blocks,
+                    blocks_available,
+                    total_blocks,
+                );
+            }
+
             // Store the computed status
             file_statuses.insert(file_id, status);
 
@@ -395,17 +710,22 @@ impl GlobalVerificationEngine {
         }
 
         let deduped_extra_files = Self::dedupe_extra_files(extra_files);
-        let extra_results: Vec<_> = if parallel {
-            deduped_extra_files
-                .par_iter()
-                .filter_map(|path| self.process_extra_file(path, &reporter_lock, &file_statuses))
-                .collect()
-        } else {
-            deduped_extra_files
-                .iter()
-                .filter_map(|path| self.process_extra_file(path, &reporter_lock, &file_statuses))
-                .collect()
-        };
+        let extra_results: Vec<_> =
+            if parallel && deduped_extra_files.len() > 1 && rayon::current_num_threads() > 1 {
+                deduped_extra_files
+                    .par_iter()
+                    .filter_map(|path| {
+                        self.process_extra_file(path, &reporter_lock, &file_statuses, parallel)
+                    })
+                    .collect()
+            } else {
+                deduped_extra_files
+                    .iter()
+                    .filter_map(|path| {
+                        self.process_extra_file(path, &reporter_lock, &file_statuses, parallel)
+                    })
+                    .collect()
+            };
 
         let mut renamed_matches = HashMap::default();
         let mut used_extra_paths = HashSet::default();
@@ -458,6 +778,7 @@ impl GlobalVerificationEngine {
         file_path: &Path,
         reporter_lock: &Mutex<&R>,
         file_statuses: &FileStatusMap,
+        parallel: bool,
     ) -> Option<(PathBuf, PathBuf, LocalBlockMap, FileScanMetadata)> {
         if Self::is_par2_path(file_path) {
             return None;
@@ -475,8 +796,15 @@ impl GlobalVerificationEngine {
         }
 
         let file_size = FileSize::new(metadata.len());
-        let (local_map, mut scan_metadata) =
-            self.scan_single_file_with_progress(file_path, file_size, None, true, reporter_lock);
+        let (local_map, mut scan_metadata) = self.scan_single_file_with_options(
+            file_path,
+            file_size,
+            None,
+            true,
+            parallel,
+            true,
+            reporter_lock,
+        );
 
         if scan_metadata.actual_file_hash.is_none() {
             Self::record_file_hashes(
@@ -491,16 +819,23 @@ impl GlobalVerificationEngine {
         Some((file_path.to_path_buf(), key, local_map, scan_metadata))
     }
 
-    /// Process a single file: scan blocks and report status
-    fn process_single_file<R: VerificationReporter>(
+    /// Process a single file: scan blocks and optionally report status inline.
+    #[allow(clippy::type_complexity)]
+    fn process_single_file_with_options<R: VerificationReporter>(
         &self,
         file_description: &FileDescriptionPacket,
         reporter_lock: &Mutex<&R>,
+        parallel: bool,
+        report_inline: bool,
     ) -> (
+        String,
         LocalBlockMap,
         FileSize,
         FileId,
         FileStatus,
+        Vec<u32>,
+        BlockCount,
+        BlockCount,
         FileScanMetadata,
     ) {
         use crate::verify::types::FileSize;
@@ -509,18 +844,19 @@ impl GlobalVerificationEngine {
         let file_path = self.base_dir.join(&file_name);
         let file_size = FileSize::new(file_description.file_length);
 
-        // Lock reporter to start file
-        {
+        if report_inline {
             let reporter = reporter_lock.lock().unwrap();
             reporter.report_verifying_file(&file_name);
         }
 
-        // Scan this file and get its local block map, reporting progress
-        let (local_block_map, mut scan_metadata) = self.scan_single_file_with_progress(
+        // Scan this file and get its local block map
+        let (local_block_map, mut scan_metadata) = self.scan_single_file_with_options(
             &file_path,
             file_size,
             Some(file_description.file_id),
             !self.skip_full_md5,
+            parallel,
+            report_inline,
             reporter_lock,
         );
 
@@ -540,32 +876,32 @@ impl GlobalVerificationEngine {
             &file_description.md5_hash,
         );
 
-        // Report status
-        Self::report_file_status(
-            reporter_lock,
-            &file_name,
-            status,
-            &damaged_blocks,
-            blocks_available,
-            total_blocks,
-        );
+        if report_inline {
+            Self::report_file_status(
+                reporter_lock,
+                &file_name,
+                status,
+                &damaged_blocks,
+                blocks_available,
+                total_blocks,
+            );
+        }
 
         (
+            file_name,
             local_block_map,
             file_size,
             file_description.file_id,
             status,
+            damaged_blocks,
+            blocks_available,
+            total_blocks,
             scan_metadata,
         )
     }
 
     /// Scan a single file and return its local block map with progress reporting.
-    ///
-    /// Intact files are verified in a single sequential read pass: full-file MD5,
-    /// 16 KiB MD5, block MD5, and block CRC32 are computed without re-reading the
-    /// file, without shifting buffers, and without building `RollingCrcTable`.
-    /// On the first misaligned or damaged block, scanning falls back to Phase 2
-    /// from the exact mismatch offset while continuing to feed the streaming file hasher.
+    #[cfg(test)]
     fn scan_single_file_with_progress<R: VerificationReporter>(
         &self,
         file_path: &Path,
@@ -574,12 +910,46 @@ impl GlobalVerificationEngine {
         compute_file_hashes: bool,
         reporter_lock: &Mutex<&R>,
     ) -> (LocalBlockMap, FileScanMetadata) {
+        self.scan_single_file_with_options(
+            file_path,
+            file_size,
+            expected_file_id,
+            compute_file_hashes,
+            false,
+            true,
+            reporter_lock,
+        )
+    }
+
+    /// Scan a single file and return its local block map with optional parallel
+    /// Phase 1 block hashing and progress reporting.
+    ///
+    /// Intact files are verified in a single sequential read pass: full-file MD5,
+    /// 16 KiB MD5, block MD5, and block CRC32 are computed without re-reading the
+    /// file, without shifting buffers, and without building `RollingCrcTable`.
+    /// When `parallel` is enabled on a multi-thread Rayon pool for a target file
+    /// with at least 2 full blocks, Phase 1 reads double-buffered batches and
+    /// overlaps single-stream file MD5 with parallel worker block hashing and
+    /// next-batch prefetching.
+    /// On the first misaligned or damaged block, scanning falls back to Phase 2
+    /// from the exact mismatch offset while continuing to feed the streaming file hasher.
+    #[allow(clippy::too_many_arguments)]
+    fn scan_single_file_with_options<'a, R: VerificationReporter>(
+        &'a self,
+        file_path: &Path,
+        file_size: FileSize,
+        expected_file_id: Option<FileId>,
+        compute_file_hashes: bool,
+        parallel: bool,
+        report_progress: bool,
+        reporter_lock: &Mutex<&R>,
+    ) -> (LocalBlockMap, FileScanMetadata) {
         use crate::checksum::rolling_crc::RollingCrcTable;
         use crate::checksum::{compute_crc32, DualMd5, HashAccumulator};
         use crate::verify::scanner_state::ScannerState;
         use crate::verify::types::{BlockSize, BufferPosition, BufferSize, ScanBuffer};
         use std::fs::File;
-        use std::io::Read;
+        use std::io::{Read, Seek, SeekFrom};
 
         let block_size = BlockSize::new(self.block_table.block_size() as usize);
         let block_size_usize = block_size.as_usize();
@@ -607,100 +977,250 @@ impl GlobalVerificationEngine {
         }
 
         let buffer_capacity = block_size.doubled();
-        let mut buffer = ScanBuffer::with_capacity(buffer_capacity);
-
-        // Initial fill of the buffer
-        let bytes_read = match buffer.read_from(&mut file) {
-            Ok(n) => n,
-            Err(_) => return (local_block_map, FileScanMetadata::new()),
-        };
-
-        log::debug!(
-            "Starting scan: block_size={}, buffer_capacity={}, bytes_read={}, file_size={}",
-            block_size_usize,
-            buffer_capacity,
-            bytes_read,
-            file_size.as_u64()
-        );
-
-        let mut state = ScannerState::new(bytes_read);
-        state.scan_metadata.actual_file_size = actual_file_size;
-        state.scan_metadata.found_blocks.reserve(expected_blocks);
-
-        let mut dual_hasher = compute_file_hashes.then(DualMd5::new);
-        let mut file_hasher: Option<HashAccumulator> = None;
         let mut suggested_next =
             expected_file_id.and_then(|fid| SuggestedBlock::from_file(&self.block_table, fid, 0));
 
-        // PHASE 1: Single-pass aligned block scanning across the entire file.
+        let mut dual_hasher: Option<DualMd5> = None;
+        let mut streaming_file_md5: Option<StreamingFileMd5> = None;
+        let mut file_hasher: Option<Phase2FileHasher> = None;
         let mut aligned_complete = true;
-        let mut at_eof = bytes_read < buffer_capacity;
+        let mut at_eof = false;
         let mut phase2_initial_crc: Option<Crc32Value> = None;
+        let mut buffer = ScanBuffer::with_capacity(0);
+        let mut state = ScannerState::new(0);
+        state.scan_metadata.actual_file_size = actual_file_size;
+        state.scan_metadata.found_blocks.reserve(expected_blocks);
 
-        if bytes_read > 0 {
-            loop {
-                let bytes_in_buffer = state.bytes_in_buffer.as_usize();
-                let mut pos = 0usize;
+        if should_use_parallel_phase1(
+            parallel,
+            block_size_usize,
+            actual_file_size,
+            expected_file_id,
+        ) {
+            // PHASE 1 (PARALLEL): Double-buffered batched aligned scanning.
+            // Overlaps single-stream `file_md5` on the current thread with
+            // 2-way interleaved (`compress_2x`) parallel block-pair hashing and
+            // next-batch prefetching via `rayon::join`.
+            let batch_blocks = parallel_batch_blocks(block_size_usize);
+            let batch_capacity = batch_blocks * block_size_usize;
+            let mut curr_buf = vec![0u8; batch_capacity];
+            let mut next_buf = vec![0u8; batch_capacity];
+            let mut block_hashes =
+                vec![(Md5Hash::new([0u8; 16]), Crc32Value::new(0)); batch_blocks];
 
-                while pos + block_size_usize <= bytes_in_buffer {
-                    state.buffer_position = BufferPosition::new(pos);
-                    let block_data = buffer.block_at(state.buffer_position, block_size);
+            // When overlapped with serial `file_md5`, 4 pairs per task (~1.2 ms)
+            // easily finishes inside `file_md5` (~3.8 ms) while staying on 2-3
+            // fast cores instead of waking the whole pool. When `file_md5` is
+            // skipped (pre-repair), fan out to 1 pair per task to use all cores.
+            let min_pairs_per_task = if compute_file_hashes { 4 } else { 1 };
 
-                    let (matched, crc32) = self.try_match_aligned_block(
-                        block_data,
-                        &mut local_block_map,
-                        &mut state,
-                        &mut suggested_next,
-                        dual_hasher.as_mut(),
-                    );
+            let mut curr_len = match read_full_or_eof(&mut file, &mut curr_buf) {
+                Ok(n) => n,
+                Err(_) => return (local_block_map, FileScanMetadata::new()),
+            };
+            let mut curr_file_offset: u64 = 0;
+            let mut file_md5 = compute_file_hashes.then(StreamingFileMd5::new);
 
-                    if !matched.is_match() {
-                        // `try_match_aligned_block` already fed `buffer[pos..pos + block_size]`
-                        // into lane 0 of `dual_hasher`. Extract lane 0 into a single-stream
-                        // `HashAccumulator` for Phase 2 and feed any remaining already-read
-                        // bytes so it stays aligned with the OS file cursor.
-                        file_hasher = dual_hasher.take().map(HashAccumulator::from_dual);
-                        if let Some(ref mut acc) = file_hasher {
-                            let hashed_end = pos + block_size_usize;
-                            if hashed_end < bytes_in_buffer {
-                                acc.update_in_place(
-                                    &buffer.as_slice()[hashed_end..bytes_in_buffer],
-                                );
+            if curr_len == 0 {
+                at_eof = true;
+            } else {
+                loop {
+                    let full_blocks = curr_len / block_size_usize;
+                    let full_bytes = full_blocks * block_size_usize;
+                    let remainder = curr_len - full_bytes;
+                    let curr_is_eof = curr_len < batch_capacity;
+
+                    if full_blocks == 0 {
+                        if remainder > 0 {
+                            state.buffer_position = BufferPosition::zero();
+                            let partial_data = &curr_buf[..remainder];
+                            if let Some(ref mut fmd5) = file_md5 {
+                                fmd5.update(partial_data);
                             }
+                            self.try_match_partial_block_with_hint(
+                                partial_data,
+                                block_size_usize,
+                                &mut local_block_map,
+                                &mut state,
+                                &mut suggested_next,
+                            );
+                            state.bytes_processed.advance_by_bytes(remainder as u64);
                         }
-                        phase2_initial_crc = Some(crc32);
-                        aligned_complete = false;
+                        state.bytes_in_buffer = BufferSize::new(0);
+                        at_eof = true;
                         break;
                     }
 
-                    pos += block_size_usize;
-                }
+                    let md5_before_batch = file_md5.clone();
+                    let mut prefetch_result: Option<std::io::Result<usize>> = None;
 
-                if !aligned_complete {
-                    break;
-                }
-
-                // Trailing partial block at EOF (also handles short files < block_size).
-                let remainder = bytes_in_buffer - pos;
-                if remainder > 0 {
-                    state.buffer_position = BufferPosition::new(pos);
-                    let partial_data =
-                        buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
-
-                    if let Some(ref mut dual) = dual_hasher {
-                        let (md5_hash, crc32) = compute_partial_block_and_file_hashes(
-                            partial_data,
-                            block_size_usize,
-                            dual,
+                    if let Some(ref mut fmd5) = file_md5 {
+                        rayon::join(
+                            || fmd5.update(&curr_buf[..full_bytes]),
+                            || {
+                                if !curr_is_eof {
+                                    rayon::join(
+                                        || {
+                                            hash_aligned_blocks_2x_into(
+                                                &curr_buf[..full_bytes],
+                                                block_size_usize,
+                                                full_blocks,
+                                                min_pairs_per_task,
+                                                &mut block_hashes[..full_blocks],
+                                            );
+                                        },
+                                        || {
+                                            prefetch_result =
+                                                Some(read_full_or_eof(&mut file, &mut next_buf));
+                                        },
+                                    );
+                                } else {
+                                    hash_aligned_blocks_2x_into(
+                                        &curr_buf[..full_bytes],
+                                        block_size_usize,
+                                        full_blocks,
+                                        min_pairs_per_task,
+                                        &mut block_hashes[..full_blocks],
+                                    );
+                                }
+                            },
                         );
-                        self.match_checksums_with_hint(
+                    } else if !curr_is_eof {
+                        rayon::join(
+                            || {
+                                hash_aligned_blocks_2x_into(
+                                    &curr_buf[..full_bytes],
+                                    block_size_usize,
+                                    full_blocks,
+                                    min_pairs_per_task,
+                                    &mut block_hashes[..full_blocks],
+                                );
+                            },
+                            || {
+                                prefetch_result = Some(read_full_or_eof(&mut file, &mut next_buf));
+                            },
+                        );
+                    } else {
+                        hash_aligned_blocks_2x_into(
+                            &curr_buf[..full_bytes],
+                            block_size_usize,
+                            full_blocks,
+                            min_pairs_per_task,
+                            &mut block_hashes[..full_blocks],
+                        );
+                    }
+
+                    let mut mismatch_block_idx: Option<usize> = None;
+                    for (i, &(md5_hash, crc32)) in block_hashes[..full_blocks].iter().enumerate() {
+                        state.buffer_position = BufferPosition::new(i * block_size_usize);
+                        let matched = self.match_checksums_with_hint(
                             md5_hash,
                             crc32,
                             &mut local_block_map,
                             &mut state,
                             &mut suggested_next,
                         );
-                    } else {
+                        if !matched.is_match() {
+                            mismatch_block_idx = Some(i);
+                            break;
+                        }
+                    }
+
+                    if let Some(mismatch_i) = mismatch_block_idx {
+                        // Reconstruct exact Phase 2 state at the first mismatched block boundary.
+                        let mismatch_pos = mismatch_i * block_size_usize;
+                        let mismatch_offset = curr_file_offset + mismatch_pos as u64;
+
+                        buffer = ScanBuffer::with_capacity(buffer_capacity);
+                        let avail_in_curr = curr_len - mismatch_pos;
+                        let take_curr = avail_in_curr.min(buffer_capacity);
+                        buffer.as_mut_slice()[..take_curr]
+                            .copy_from_slice(&curr_buf[mismatch_pos..mismatch_pos + take_curr]);
+
+                        let mut loaded = take_curr;
+                        let mut hit_eof = curr_is_eof && take_curr == avail_in_curr;
+                        let mut io_ok = true;
+
+                        if loaded < buffer_capacity && !curr_is_eof {
+                            match prefetch_result {
+                                Some(Ok(n)) => {
+                                    let take_next = n.min(buffer_capacity - loaded);
+                                    if take_next > 0 {
+                                        buffer.as_mut_slice()[loaded..loaded + take_next]
+                                            .copy_from_slice(&next_buf[..take_next]);
+                                        loaded += take_next;
+                                    }
+                                    if n < batch_capacity && take_next == n {
+                                        hit_eof = true;
+                                    }
+                                }
+                                Some(Err(_)) | None => {
+                                    if file
+                                        .seek(SeekFrom::Start(mismatch_offset + loaded as u64))
+                                        .is_ok()
+                                    {
+                                        match buffer.read_into_slice(&mut file, loaded) {
+                                            Ok(n) => {
+                                                loaded += n;
+                                                if loaded < buffer_capacity {
+                                                    hit_eof = true;
+                                                }
+                                            }
+                                            Err(_) => {
+                                                io_ok = false;
+                                                hit_eof = true;
+                                            }
+                                        }
+                                    } else {
+                                        io_ok = false;
+                                        hit_eof = true;
+                                    }
+                                }
+                            }
+                        }
+
+                        if io_ok && !hit_eof {
+                            let resume_offset = mismatch_offset + loaded as u64;
+                            if file.seek(SeekFrom::Start(resume_offset)).is_err() {
+                                io_ok = false;
+                                hit_eof = true;
+                            }
+                        }
+
+                        state.bytes_processed.advance_by_bytes(mismatch_pos as u64);
+                        state.buffer_position = BufferPosition::zero();
+                        state.bytes_in_buffer = BufferSize::new(loaded);
+                        if mismatch_offset > 0 {
+                            state.scan_phase.mark_advanced();
+                        }
+
+                        if io_ok {
+                            if let Some(mut fmd5) = md5_before_batch {
+                                fmd5.update(&curr_buf[..mismatch_pos]);
+                                fmd5.update(&buffer.as_slice()[..loaded]);
+                                file_hasher = Some(Phase2FileHasher::Streaming(fmd5));
+                            }
+                        }
+                        file_md5 = None;
+                        phase2_initial_crc = Some(block_hashes[mismatch_i].1);
+                        at_eof = hit_eof;
+                        aligned_complete = false;
+                        break;
+                    }
+
+                    // All full blocks in this batch matched.
+                    state.bytes_processed.advance_by_bytes(full_bytes as u64);
+                    curr_file_offset += full_bytes as u64;
+                    state.buffer_position = BufferPosition::zero();
+                    if report_progress {
+                        Self::report_progress(reporter_lock, &state, file_size);
+                    }
+
+                    if remainder > 0 {
+                        let partial_data = &curr_buf[full_bytes..curr_len];
+                        if let Some(ref mut fmd5) = file_md5 {
+                            fmd5.update(partial_data);
+                        }
                         self.try_match_partial_block_with_hint(
                             partial_data,
                             block_size_usize,
@@ -708,44 +1228,175 @@ impl GlobalVerificationEngine {
                             &mut state,
                             &mut suggested_next,
                         );
+                        state.bytes_processed.advance_by_bytes(remainder as u64);
+                        state.bytes_in_buffer = BufferSize::new(0);
+                        at_eof = true;
+                        break;
                     }
 
-                    state
-                        .bytes_processed
-                        .advance_by_bytes(bytes_in_buffer as u64);
+                    if curr_is_eof {
+                        state.bytes_in_buffer = BufferSize::new(0);
+                        at_eof = true;
+                        break;
+                    }
+
+                    match prefetch_result {
+                        Some(Ok(0)) => {
+                            state.bytes_in_buffer = BufferSize::new(0);
+                            at_eof = true;
+                            break;
+                        }
+                        Some(Ok(n)) => {
+                            std::mem::swap(&mut curr_buf, &mut next_buf);
+                            curr_len = n;
+                            state.scan_phase.mark_advanced();
+                        }
+                        Some(Err(_)) | None => {
+                            file_md5 = None;
+                            state.bytes_in_buffer = BufferSize::new(0);
+                            break;
+                        }
+                    }
+                }
+            }
+
+            streaming_file_md5 = file_md5;
+        } else {
+            // PHASE 1 (SINGLE-THREADED): Zero-Rayon-overhead DualMd5 path.
+            buffer = ScanBuffer::with_capacity(buffer_capacity);
+
+            let bytes_read = match buffer.read_from(&mut file) {
+                Ok(n) => n,
+                Err(_) => return (local_block_map, FileScanMetadata::new()),
+            };
+
+            log::debug!(
+                "Starting scan: block_size={}, buffer_capacity={}, bytes_read={}, file_size={}",
+                block_size_usize,
+                buffer_capacity,
+                bytes_read,
+                file_size.as_u64()
+            );
+
+            state.bytes_in_buffer = BufferSize::new(bytes_read);
+            dual_hasher = compute_file_hashes.then(DualMd5::new);
+            at_eof = bytes_read < buffer_capacity;
+
+            if bytes_read > 0 {
+                loop {
+                    let bytes_in_buffer = state.bytes_in_buffer.as_usize();
+                    let mut pos = 0usize;
+
+                    while pos + block_size_usize <= bytes_in_buffer {
+                        state.buffer_position = BufferPosition::new(pos);
+                        let block_data = buffer.block_at(state.buffer_position, block_size);
+
+                        let (matched, crc32) = self.try_match_aligned_block(
+                            block_data,
+                            &mut local_block_map,
+                            &mut state,
+                            &mut suggested_next,
+                            dual_hasher.as_mut(),
+                        );
+
+                        if !matched.is_match() {
+                            // `try_match_aligned_block` already fed `buffer[pos..pos + block_size]`
+                            // into lane 0 of `dual_hasher`. Extract lane 0 into a single-stream
+                            // `HashAccumulator` for Phase 2 and feed any remaining already-read
+                            // bytes so it stays aligned with the OS file cursor.
+                            file_hasher = dual_hasher
+                                .take()
+                                .map(HashAccumulator::from_dual)
+                                .map(Phase2FileHasher::DualLane);
+                            if let Some(ref mut acc) = file_hasher {
+                                let hashed_end = pos + block_size_usize;
+                                if hashed_end < bytes_in_buffer {
+                                    acc.update_in_place(
+                                        &buffer.as_slice()[hashed_end..bytes_in_buffer],
+                                    );
+                                }
+                            }
+                            phase2_initial_crc = Some(crc32);
+                            aligned_complete = false;
+                            break;
+                        }
+
+                        pos += block_size_usize;
+                    }
+
+                    if !aligned_complete {
+                        break;
+                    }
+
+                    // Trailing partial block at EOF (also handles short files < block_size).
+                    let remainder = bytes_in_buffer - pos;
+                    if remainder > 0 {
+                        state.buffer_position = BufferPosition::new(pos);
+                        let partial_data =
+                            buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
+
+                        if let Some(ref mut dual) = dual_hasher {
+                            let (md5_hash, crc32) = compute_partial_block_and_file_hashes(
+                                partial_data,
+                                block_size_usize,
+                                dual,
+                            );
+                            self.match_checksums_with_hint(
+                                md5_hash,
+                                crc32,
+                                &mut local_block_map,
+                                &mut state,
+                                &mut suggested_next,
+                            );
+                        } else {
+                            self.try_match_partial_block_with_hint(
+                                partial_data,
+                                block_size_usize,
+                                &mut local_block_map,
+                                &mut state,
+                                &mut suggested_next,
+                            );
+                        }
+
+                        state
+                            .bytes_processed
+                            .advance_by_bytes(bytes_in_buffer as u64);
+                        state.buffer_position = BufferPosition::zero();
+                        state.bytes_in_buffer = BufferSize::new(0);
+                        at_eof = true;
+                        break;
+                    }
+
+                    // All aligned blocks in this buffer matched; refill directly without copy_within.
+                    state.bytes_processed.advance_by_bytes(pos as u64);
                     state.buffer_position = BufferPosition::zero();
-                    state.bytes_in_buffer = BufferSize::new(0);
-                    at_eof = true;
-                    break;
-                }
+                    if report_progress {
+                        Self::report_progress(reporter_lock, &state, file_size);
+                    }
 
-                // All aligned blocks in this buffer matched; refill directly without copy_within.
-                state.bytes_processed.advance_by_bytes(pos as u64);
-                state.buffer_position = BufferPosition::zero();
-                Self::report_progress(reporter_lock, &state, file_size);
-
-                if at_eof {
-                    state.bytes_in_buffer = BufferSize::new(0);
-                    break;
-                }
-
-                let next_read = match buffer.read_from(&mut file) {
-                    Ok(n) => n,
-                    Err(_) => {
-                        dual_hasher = None;
+                    if at_eof {
                         state.bytes_in_buffer = BufferSize::new(0);
                         break;
                     }
-                };
-                state.bytes_in_buffer = BufferSize::new(next_read);
-                state.scan_phase.mark_advanced();
 
-                if next_read == 0 {
-                    at_eof = true;
-                    break;
-                }
-                if next_read < buffer_capacity {
-                    at_eof = true;
+                    let next_read = match buffer.read_from(&mut file) {
+                        Ok(n) => n,
+                        Err(_) => {
+                            dual_hasher = None;
+                            state.bytes_in_buffer = BufferSize::new(0);
+                            break;
+                        }
+                    };
+                    state.bytes_in_buffer = BufferSize::new(next_read);
+                    state.scan_phase.mark_advanced();
+
+                    if next_read == 0 {
+                        at_eof = true;
+                        break;
+                    }
+                    if next_read < buffer_capacity {
+                        at_eof = true;
+                    }
                 }
             }
         }
@@ -766,7 +1417,9 @@ impl GlobalVerificationEngine {
                     file_hasher.as_mut(),
                 ) {
                     Ok(BufferSlideResult::Success) => {
-                        Self::report_progress(reporter_lock, &state, file_size);
+                        if report_progress {
+                            Self::report_progress(reporter_lock, &state, file_size);
+                        }
                     }
                     Ok(BufferSlideResult::CannotSlide) => {
                         slide_ok = false;
@@ -872,7 +1525,9 @@ impl GlobalVerificationEngine {
                             file_hasher.as_mut(),
                         ) {
                             Ok(BufferSlideResult::Success) => {
-                                Self::report_progress(reporter_lock, &state, file_size);
+                                if report_progress {
+                                    Self::report_progress(reporter_lock, &state, file_size);
+                                }
                                 if let Some(crc) = preserved_crc {
                                     state.set_rolling_crc(Some(crc));
                                 }
@@ -896,10 +1551,17 @@ impl GlobalVerificationEngine {
         }
 
         // Mark file as 100% scanned
-        Self::report_progress(reporter_lock, &state, file_size);
+        if report_progress {
+            Self::report_progress(reporter_lock, &state, file_size);
+        }
 
         // Finalize single-pass file hashes (draining any unread tail if Phase 2 stopped early).
-        if let Some(dual) = dual_hasher {
+        if let Some(stream) = streaming_file_md5 {
+            let (hash_16k, hash_full, total_bytes) = stream.finalize_with_len();
+            state.scan_metadata.actual_file_hash = Some(hash_full);
+            state.scan_metadata.actual_file_hash_16k = Some(hash_16k);
+            state.scan_metadata.actual_file_size = Some(total_bytes);
+        } else if let Some(dual) = dual_hasher {
             let (hash_16k, hash_full, total_bytes) = dual.finalize_lane0_with_16k();
             state.scan_metadata.actual_file_hash = Some(hash_full);
             state.scan_metadata.actual_file_hash_16k = Some(hash_16k);
@@ -1382,7 +2044,7 @@ impl GlobalVerificationEngine {
         buffer: &mut crate::verify::types::ScanBuffer,
         state: &mut crate::verify::scanner_state::ScannerState,
         block_size: crate::verify::types::BlockSize,
-        file_hasher: Option<&mut crate::checksum::HashAccumulator>,
+        file_hasher: Option<&mut Phase2FileHasher>,
     ) -> Result<BufferSlideResult, ()> {
         use crate::verify::types::BufferSize;
 
@@ -4352,5 +5014,405 @@ mod tests {
 
         let full_results = engine.verify_recovery_set(&reporter, false);
         assert_eq!(full_results.files[0].status, FileStatus::Corrupted);
+    }
+
+    #[test]
+    fn test_parallel_phase1_intact_and_mid_batch_mismatch_handoffs() {
+        use crate::checksum::{
+            compute_block_checksums, compute_block_checksums_padded, FileCheckSummer,
+        };
+        use crate::reporters::SilentVerificationReporter;
+        use std::fs::File;
+        use std::io::Write;
+
+        let block_size = 4096usize;
+        // 40 full blocks + 777-byte partial block spans multiple parallel batches
+        // (batch_blocks = 32 -> batch 0 has 32 blocks, batch 1 has 8 full + partial).
+        let full_block_count = 40usize;
+        let partial_len = 777usize;
+        let data: Vec<u8> = (0..(full_block_count * block_size + partial_len))
+            .map(|i| ((i * 29 + (i / block_size) * 131 + 7) % 256) as u8)
+            .collect();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("parallel_phase1.bin");
+        File::create(&file_path).unwrap().write_all(&data).unwrap();
+
+        let expected_hashes =
+            FileCheckSummer::new(file_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        let mut checksums = Vec::new();
+        for chunk in data.chunks(block_size) {
+            if chunk.len() == block_size {
+                checksums.push(compute_block_checksums(chunk));
+            } else {
+                checksums.push(compute_block_checksums_padded(chunk, block_size));
+            }
+        }
+
+        let file_id = FileId::new([22; 16]);
+        let mut file_desc = create_test_file_desc(file_id, data.len() as u64);
+        file_desc.file_name = b"parallel_phase1.bin".to_vec();
+        file_desc.md5_hash = expected_hashes.hash_full;
+        file_desc.md5_16k = expected_hashes.hash_16k;
+
+        let packets = vec![
+            crate::Packet::Main(crate::packets::MainPacket {
+                length: 92,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([1; 16]),
+                slice_size: block_size as u64,
+                file_count: 1,
+                file_ids: vec![file_id],
+                non_recovery_file_ids: vec![],
+            }),
+            crate::Packet::FileDescription(file_desc),
+            crate::Packet::InputFileSliceChecksum(crate::packets::InputFileSliceChecksumPacket {
+                length: 64 + 16 + (checksums.len() * 20) as u64,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([1; 16]),
+                file_id,
+                slice_checksums: checksums,
+            }),
+        ];
+
+        let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
+        let reporter = SilentVerificationReporter;
+        let reporter_lock = Mutex::new(&reporter);
+
+        // 1. Intact multi-batch file with trailing partial block (parallel vs sequential)
+        let (par_map, par_meta) = engine.scan_single_file_with_options(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            true,
+            true,
+            true,
+            &reporter_lock,
+        );
+        let (seq_map, seq_meta) = engine.scan_single_file_with_options(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            true,
+            false,
+            true,
+            &reporter_lock,
+        );
+        assert_eq!(par_map.len(), full_block_count + 1);
+        assert_eq!(par_map.len(), seq_map.len());
+        assert_eq!(par_meta.actual_file_hash, Some(expected_hashes.hash_full));
+        assert_eq!(
+            par_meta.actual_file_hash_16k,
+            Some(expected_hashes.hash_16k)
+        );
+        assert_eq!(par_meta.actual_file_size, Some(data.len() as u64));
+        assert_eq!(par_meta.actual_file_hash, seq_meta.actual_file_hash);
+        assert_eq!(par_meta.actual_file_hash_16k, seq_meta.actual_file_hash_16k);
+        assert_eq!(par_meta.found_blocks, seq_meta.found_blocks);
+
+        // 2. Skip-full-MD5 mode in parallel Phase 1 finds all blocks and leaves hashes unset
+        let (skip_map, skip_meta) = engine.scan_single_file_with_options(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            false,
+            true,
+            false,
+            &reporter_lock,
+        );
+        assert_eq!(skip_map.len(), full_block_count + 1);
+        assert_eq!(skip_meta.actual_file_hash, None);
+        assert_eq!(skip_meta.actual_file_hash_16k, None);
+
+        // 2b. Verify parallel Phase 1 completes without deadlock on a 2-thread Rayon pool
+        let pool_2t = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let (p2_map, p2_meta) = pool_2t.install(|| {
+            engine.scan_single_file_with_options(
+                &file_path,
+                FileSize::new(data.len() as u64),
+                Some(file_id),
+                true,
+                true,
+                false,
+                &reporter_lock,
+            )
+        });
+        assert_eq!(p2_map.len(), full_block_count + 1);
+        assert_eq!(p2_meta.actual_file_hash, Some(expected_hashes.hash_full));
+        assert_eq!(p2_meta.actual_file_hash_16k, Some(expected_hashes.hash_16k));
+
+        // 3. Mid-batch mismatches at key boundaries:
+        //    - block 0 (start of batch 0)
+        //    - block 5 (interior of batch 0)
+        //    - block 15 (final block of batch 0, straddling into prefetched batch 1)
+        //    - block 31 (final block of batch 1, straddling into prefetched batch 2)
+        //    - block 39 (final full block immediately before partial EOF block)
+        for bad_block in [0usize, 5, 15, 31, 39] {
+            let mut damaged = data.clone();
+            damaged[bad_block * block_size + 123] ^= 0xFF;
+            File::create(&file_path)
+                .unwrap()
+                .write_all(&damaged)
+                .unwrap();
+
+            let expected_damaged =
+                FileCheckSummer::new(file_path.to_string_lossy().into_owned(), block_size)
+                    .unwrap()
+                    .compute_file_hashes()
+                    .unwrap();
+
+            let (p_map, p_meta) = engine.scan_single_file_with_options(
+                &file_path,
+                FileSize::new(data.len() as u64),
+                Some(file_id),
+                true,
+                true,
+                true,
+                &reporter_lock,
+            );
+            let (s_map, s_meta) = engine.scan_single_file_with_options(
+                &file_path,
+                FileSize::new(data.len() as u64),
+                Some(file_id),
+                true,
+                false,
+                true,
+                &reporter_lock,
+            );
+
+            // When the final full block (block 39) is corrupted, Phase 2 slides
+            // byte-by-byte into the remaining < 2*block_size tail and cannot
+            // align onto the 777-byte trailing partial block; parallel and
+            // sequential must still agree identically on every block and hash.
+            let expected_found = if bad_block == full_block_count - 1 {
+                full_block_count - 1
+            } else {
+                full_block_count
+            };
+            assert_eq!(
+                p_map.len(),
+                expected_found,
+                "bad_block={bad_block}: expected {expected_found} blocks"
+            );
+            assert_eq!(p_map.len(), s_map.len());
+            assert_eq!(
+                p_meta.actual_file_hash,
+                Some(expected_damaged.hash_full),
+                "bad_block={bad_block}: full MD5 must match"
+            );
+            assert_eq!(
+                p_meta.actual_file_hash_16k,
+                Some(expected_damaged.hash_16k),
+                "bad_block={bad_block}: 16k MD5 must match"
+            );
+            assert_eq!(p_meta.actual_file_size, Some(damaged.len() as u64));
+            assert_eq!(p_meta.found_blocks, s_meta.found_blocks);
+        }
+
+        // 4. Byte insertion at block 10 shifts all subsequent blocks by 17 bytes;
+        //    parallel Phase 1 must hand off to Phase 2 at block 10 and recover blocks 10..40.
+        let mut shifted = Vec::with_capacity(data.len() + 17);
+        shifted.extend_from_slice(&data[..10 * block_size]);
+        shifted.extend_from_slice(&[0xABu8; 17]);
+        shifted.extend_from_slice(&data[10 * block_size..]);
+        File::create(&file_path)
+            .unwrap()
+            .write_all(&shifted)
+            .unwrap();
+
+        let expected_shifted =
+            FileCheckSummer::new(file_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        let (p_map, p_meta) = engine.scan_single_file_with_options(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            true,
+            true,
+            true,
+            &reporter_lock,
+        );
+        let (s_map, s_meta) = engine.scan_single_file_with_options(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            true,
+            false,
+            true,
+            &reporter_lock,
+        );
+        assert_eq!(p_map.len(), s_map.len());
+        assert!(p_map.len() >= full_block_count);
+        assert_eq!(p_meta.actual_file_hash, Some(expected_shifted.hash_full));
+        assert_eq!(p_meta.actual_file_hash_16k, Some(expected_shifted.hash_16k));
+        assert_eq!(p_meta.actual_file_size, Some(shifted.len() as u64));
+        assert_eq!(p_meta.found_blocks, s_meta.found_blocks);
+    }
+
+    #[test]
+    fn test_parallel_multi_file_verification_matches_sequential_deterministically() {
+        use crate::checksum::{
+            compute_block_checksums, compute_block_checksums_padded, FileCheckSummer,
+        };
+        use crate::reporters::{Reporter, VerificationReporter};
+        use std::fs::File;
+        use std::io::Write;
+
+        #[derive(Default)]
+        struct RecordingReporter {
+            events: Mutex<Vec<String>>,
+        }
+
+        impl Reporter for RecordingReporter {
+            fn report_progress(&self, _message: &str, _progress: f64) {}
+            fn report_error(&self, _error: &str) {}
+            fn report_complete(&self, _message: &str) {}
+        }
+
+        impl VerificationReporter for RecordingReporter {
+            fn report_verification_start(&self, _parallel: bool) {}
+            fn report_files_found(&self, _count: usize) {}
+            fn report_verifying_file(&self, file_name: &str) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("start:{file_name}"));
+            }
+            fn report_file_status(&self, file_name: &str, status: FileStatus) {
+                self.events
+                    .lock()
+                    .unwrap()
+                    .push(format!("status:{file_name}:{status}"));
+            }
+            fn report_damaged_blocks(
+                &self,
+                file_name: &str,
+                damaged_blocks: &[u32],
+                available_blocks: usize,
+                total_blocks: usize,
+            ) {
+                self.events.lock().unwrap().push(format!(
+                    "damaged:{file_name}:{:?}:{available_blocks}/{total_blocks}",
+                    damaged_blocks
+                ));
+            }
+            fn report_verification_results(&self, _results: &VerificationResults) {}
+            fn report_scanning_progress(&self, _fraction: f64) {}
+        }
+
+        let block_size = 4096usize;
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_count = 6usize;
+
+        let mut file_ids = Vec::new();
+        let mut packets = Vec::new();
+
+        for idx in 0..file_count {
+            let file_name = format!("file_{idx:02}.bin");
+            let file_path = temp_dir.path().join(&file_name);
+            let len = (10 + idx) * block_size + (idx * 137);
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i * (17 + idx) + idx * 53 + (i / block_size) * 19) % 256) as u8)
+                .collect();
+            File::create(&file_path).unwrap().write_all(&data).unwrap();
+
+            let hashes = FileCheckSummer::new(file_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+            let checksums: Vec<_> = data
+                .chunks(block_size)
+                .map(|chunk| {
+                    if chunk.len() == block_size {
+                        compute_block_checksums(chunk)
+                    } else {
+                        compute_block_checksums_padded(chunk, block_size)
+                    }
+                })
+                .collect();
+
+            let mut id_bytes = [0u8; 16];
+            id_bytes[0] = (idx + 1) as u8;
+            let file_id = FileId::new(id_bytes);
+            file_ids.push(file_id);
+
+            let mut desc = create_test_file_desc(file_id, data.len() as u64);
+            desc.file_name = file_name.into_bytes();
+            desc.md5_hash = hashes.hash_full;
+            desc.md5_16k = hashes.hash_16k;
+            packets.push(crate::Packet::FileDescription(desc));
+            packets.push(crate::Packet::InputFileSliceChecksum(
+                crate::packets::InputFileSliceChecksumPacket {
+                    length: 64 + 16 + (checksums.len() * 20) as u64,
+                    md5: Md5Hash::new([0; 16]),
+                    set_id: crate::domain::RecoverySetId::new([1; 16]),
+                    file_id,
+                    slice_checksums: checksums,
+                },
+            ));
+
+            // Damage file 2 (one block corrupted) and remove file 4 (missing)
+            if idx == 2 {
+                let mut damaged = data;
+                damaged[3 * block_size + 42] ^= 0xFF;
+                File::create(&file_path)
+                    .unwrap()
+                    .write_all(&damaged)
+                    .unwrap();
+            } else if idx == 4 {
+                std::fs::remove_file(&file_path).unwrap();
+            }
+        }
+
+        packets.insert(
+            0,
+            crate::Packet::Main(crate::packets::MainPacket {
+                length: 64 + 12 + (file_count * 16) as u64,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([1; 16]),
+                slice_size: block_size as u64,
+                file_count: file_count as u32,
+                file_ids,
+                non_recovery_file_ids: vec![],
+            }),
+        );
+
+        let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
+        let par_reporter = RecordingReporter::default();
+        let seq_reporter = RecordingReporter::default();
+
+        let par_res = engine.verify_recovery_set(&par_reporter, true);
+        let seq_res = engine.verify_recovery_set(&seq_reporter, false);
+
+        assert_eq!(par_res.present_file_count, 4);
+        assert_eq!(par_res.corrupted_file_count, 1);
+        assert_eq!(par_res.missing_file_count, 1);
+        assert_eq!(par_res.available_block_count, seq_res.available_block_count);
+        assert_eq!(par_res.missing_block_count, seq_res.missing_block_count);
+        assert_eq!(par_res.files.len(), seq_res.files.len());
+        for (p, s) in par_res.files.iter().zip(seq_res.files.iter()) {
+            assert_eq!(p.file_name, s.file_name);
+            assert_eq!(p.status, s.status);
+            assert_eq!(p.blocks_available, s.blocks_available);
+            assert_eq!(p.damaged_blocks, s.damaged_blocks);
+            assert_eq!(p.block_positions, s.block_positions);
+        }
+
+        // Reporter events must be in exact deterministic recovery-set order.
+        assert_eq!(
+            *par_reporter.events.lock().unwrap(),
+            *seq_reporter.events.lock().unwrap()
+        );
     }
 }
