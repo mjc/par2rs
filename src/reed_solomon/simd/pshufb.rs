@@ -454,6 +454,336 @@ unsafe fn process_slices_multiply_add_prepared_avx2_x2_inner(
     }
 }
 
+/// Tile size in bytes for the split-byte AVX2 `shuffle2x` engine (1 KiB).
+///
+/// With 12 inputs per batch, one tile slab is `12 * 1 KiB = 12 KiB` per worker
+/// (`24 KiB` across two SMT siblings sharing a 32 KiB L1d cache), and 200
+/// outputs occupy `200 KiB` per worker (`400 KiB` per SMT pair, fitting inside
+/// Zen 3's 512 KiB L2 as well as Zen 4's 1 MiB L2).
+#[cfg(target_arch = "x86_64")]
+pub const SHUFFLE2X_TILE_BYTES: usize = 1024;
+
+/// Batch capacity for the split-byte AVX2 `shuffle2x` engine.
+#[cfg(target_arch = "x86_64")]
+pub const SHUFFLE2X_BATCH_CAP: usize = 12;
+
+/// Precomputed 4-vector AVX2 `vpshufb` lookup tables for one GF(2^16)
+/// coefficient in split-byte `shuffle2x` layout.
+///
+/// Stored once per `(recovery_idx, batch_slot)` per batch so every tile worker
+/// loads 4 aligned YMM vectors instead of rebuilding nibble tables per tile.
+#[cfg(target_arch = "x86_64")]
+#[repr(C, align(32))]
+#[derive(Clone, Copy)]
+pub struct Shuffle2xTable {
+    pub norm_lo: [u8; 32],
+    pub swap_lo: [u8; 32],
+    pub norm_hi: [u8; 32],
+    pub swap_hi: [u8; 32],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Shuffle2xTable {
+    #[inline]
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            norm_lo: [0; 32],
+            swap_lo: [0; 32],
+            norm_hi: [0; 32],
+            swap_hi: [0; 32],
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn from_coeff(coeff: u16) -> Self {
+        let (low, high) = build_nibble_tables_from_coeff(coeff);
+        let mut norm_lo = [0u8; 32];
+        let mut swap_lo = [0u8; 32];
+        let mut norm_hi = [0u8; 32];
+        let mut swap_hi = [0u8; 32];
+
+        norm_lo[..16].copy_from_slice(&low.lo_nib_lo_byte);
+        norm_lo[16..].copy_from_slice(&high.lo_nib_hi_byte);
+        swap_lo[..16].copy_from_slice(&low.lo_nib_hi_byte);
+        swap_lo[16..].copy_from_slice(&high.lo_nib_lo_byte);
+        norm_hi[..16].copy_from_slice(&low.hi_nib_lo_byte);
+        norm_hi[16..].copy_from_slice(&high.hi_nib_hi_byte);
+        swap_hi[..16].copy_from_slice(&low.hi_nib_hi_byte);
+        swap_hi[16..].copy_from_slice(&high.hi_nib_lo_byte);
+
+        Self {
+            norm_lo,
+            swap_lo,
+            norm_hi,
+            swap_hi,
+        }
+    }
+}
+
+/// Prepared byte length for a slice of `byte_len` bytes (rounded up to 32-byte AVX2 stride).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[must_use]
+pub const fn shuffle2x_padded_bytes(byte_len: usize) -> usize {
+    byte_len.div_ceil(32) * 32
+}
+
+/// Convert interleaved PAR2 bytes into split-byte AVX2 `shuffle2x` layout:
+/// each 32-byte vector stores 16 low bytes in lane 0 and 16 high bytes in lane 1.
+/// Trailing partial bytes (< 32) are zero-padded.
+///
+/// # Safety
+/// Requires AVX2 + SSSE3 support. `dst.len()` must be `shuffle2x_padded_bytes(src.len())`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+pub unsafe fn prepare_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
+    let padded = shuffle2x_padded_bytes(src.len());
+    debug_assert!(dst.len() >= padded);
+
+    let shuf = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, // lane 0
+        0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, // lane 1
+    );
+
+    let full = (src.len() / 32) * 32;
+    let mut off = 0;
+    while off < full {
+        let v = _mm256_loadu_si256(src.as_ptr().add(off) as *const __m256i);
+        let t = _mm256_shuffle_epi8(v, shuf);
+        let split = _mm256_permute4x64_epi64(t, 0xD8);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(off) as *mut __m256i, split);
+        off += 32;
+    }
+
+    if full < src.len() {
+        let mut pad = [0u8; 32];
+        pad[..src.len() - full].copy_from_slice(&src[full..]);
+        let v = _mm256_loadu_si256(pad.as_ptr() as *const __m256i);
+        let t = _mm256_shuffle_epi8(v, shuf);
+        let split = _mm256_permute4x64_epi64(t, 0xD8);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(full) as *mut __m256i, split);
+    }
+}
+
+/// Convert split-byte AVX2 `shuffle2x` layout back into interleaved PAR2 bytes.
+///
+/// # Safety
+/// Requires AVX2 + SSSE3 support. `src.len()` must be at least `shuffle2x_padded_bytes(dst.len())`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+pub unsafe fn finish_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
+    let padded = shuffle2x_padded_bytes(dst.len());
+    debug_assert!(src.len() >= padded);
+
+    let shuf = _mm256_setr_epi8(
+        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, // lane 0
+        0, 8, 1, 9, 2, 10, 3, 11, 4, 12, 5, 13, 6, 14, 7, 15, // lane 1
+    );
+
+    let full = (dst.len() / 32) * 32;
+    let mut off = 0;
+    while off < full {
+        let v = _mm256_loadu_si256(src.as_ptr().add(off) as *const __m256i);
+        let t = _mm256_permute4x64_epi64(v, 0xD8);
+        let interleaved = _mm256_shuffle_epi8(t, shuf);
+        _mm256_storeu_si256(dst.as_mut_ptr().add(off) as *mut __m256i, interleaved);
+        off += 32;
+    }
+
+    if full < dst.len() {
+        let v = _mm256_loadu_si256(src.as_ptr().add(full) as *const __m256i);
+        let t = _mm256_permute4x64_epi64(v, 0xD8);
+        let interleaved = _mm256_shuffle_epi8(t, shuf);
+        let mut pad = [0u8; 32];
+        _mm256_storeu_si256(pad.as_mut_ptr() as *mut __m256i, interleaved);
+        let rem = dst.len() - full;
+        dst[full..].copy_from_slice(&pad[..rem]);
+    }
+}
+
+/// Zero-spill 2-input split-byte `shuffle2x` multiply-accumulate on AVX2 using
+/// precomputed `Shuffle2xTable`s.
+///
+/// Uses 8 YMM table registers + 5 working registers = 13 YMM registers total
+/// (zero stack spills), 4 `vpshufb` per 32 bytes per input, and 1 shared
+/// `vperm2i128` across both inputs.
+///
+/// # Safety
+/// Requires AVX2 + SSSE3 support. All slice lengths must be equal and a multiple of 32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+pub unsafe fn mul_add_shuffle2x_avx2_x2(
+    src_a: &[u8],
+    table_a: &Shuffle2xTable,
+    src_b: &[u8],
+    table_b: &Shuffle2xTable,
+    dst: &mut [u8],
+) {
+    let len = dst.len();
+    debug_assert_eq!(src_a.len(), len);
+    debug_assert_eq!(src_b.len(), len);
+    debug_assert_eq!(len % 32, 0);
+
+    let norm_lo_a = _mm256_load_si256(table_a.norm_lo.as_ptr() as *const __m256i);
+    let swap_lo_a = _mm256_load_si256(table_a.swap_lo.as_ptr() as *const __m256i);
+    let norm_hi_a = _mm256_load_si256(table_a.norm_hi.as_ptr() as *const __m256i);
+    let swap_hi_a = _mm256_load_si256(table_a.swap_hi.as_ptr() as *const __m256i);
+    let norm_lo_b = _mm256_load_si256(table_b.norm_lo.as_ptr() as *const __m256i);
+    let swap_lo_b = _mm256_load_si256(table_b.swap_lo.as_ptr() as *const __m256i);
+    let norm_hi_b = _mm256_load_si256(table_b.norm_hi.as_ptr() as *const __m256i);
+    let swap_hi_b = _mm256_load_si256(table_b.swap_hi.as_ptr() as *const __m256i);
+    let mask_0f = _mm256_set1_epi8(0x0F);
+
+    let a_ptr = src_a.as_ptr();
+    let b_ptr = src_b.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+
+    let mut off = 0;
+    while off < len {
+        let data_a = _mm256_loadu_si256(a_ptr.add(off) as *const __m256i);
+        let lo_a = _mm256_and_si256(data_a, mask_0f);
+        let mut result = _mm256_shuffle_epi8(norm_lo_a, lo_a);
+        let mut swapped = _mm256_shuffle_epi8(swap_lo_a, lo_a);
+        let hi_a = _mm256_and_si256(_mm256_srli_epi16(data_a, 4), mask_0f);
+        result = _mm256_xor_si256(result, _mm256_shuffle_epi8(norm_hi_a, hi_a));
+        swapped = _mm256_xor_si256(swapped, _mm256_shuffle_epi8(swap_hi_a, hi_a));
+
+        result = _mm256_xor_si256(result, _mm256_loadu_si256(d_ptr.add(off) as *const __m256i));
+
+        let data_b = _mm256_loadu_si256(b_ptr.add(off) as *const __m256i);
+        let lo_b = _mm256_and_si256(data_b, mask_0f);
+        result = _mm256_xor_si256(result, _mm256_shuffle_epi8(norm_lo_b, lo_b));
+        swapped = _mm256_xor_si256(swapped, _mm256_shuffle_epi8(swap_lo_b, lo_b));
+        let hi_b = _mm256_and_si256(_mm256_srli_epi16(data_b, 4), mask_0f);
+        result = _mm256_xor_si256(result, _mm256_shuffle_epi8(norm_hi_b, hi_b));
+        swapped = _mm256_xor_si256(swapped, _mm256_shuffle_epi8(swap_hi_b, hi_b));
+
+        swapped = _mm256_permute2x128_si256(swapped, swapped, 0x01);
+        result = _mm256_xor_si256(result, swapped);
+        _mm256_storeu_si256(d_ptr.add(off) as *mut __m256i, result);
+
+        off += 32;
+    }
+}
+
+/// Zero-spill single-input split-byte `shuffle2x` multiply-accumulate on AVX2.
+///
+/// # Safety
+/// Requires AVX2 + SSSE3 support. Slice lengths must be equal and a multiple of 32.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+pub unsafe fn mul_add_shuffle2x_avx2_x1(src: &[u8], table: &Shuffle2xTable, dst: &mut [u8]) {
+    let len = dst.len();
+    debug_assert_eq!(src.len(), len);
+    debug_assert_eq!(len % 32, 0);
+
+    let norm_lo = _mm256_load_si256(table.norm_lo.as_ptr() as *const __m256i);
+    let swap_lo = _mm256_load_si256(table.swap_lo.as_ptr() as *const __m256i);
+    let norm_hi = _mm256_load_si256(table.norm_hi.as_ptr() as *const __m256i);
+    let swap_hi = _mm256_load_si256(table.swap_hi.as_ptr() as *const __m256i);
+    let mask_0f = _mm256_set1_epi8(0x0F);
+
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut off = 0;
+    while off < len {
+        let data = _mm256_loadu_si256(s_ptr.add(off) as *const __m256i);
+        let lo = _mm256_and_si256(data, mask_0f);
+        let mut result = _mm256_shuffle_epi8(norm_lo, lo);
+        let mut swapped = _mm256_shuffle_epi8(swap_lo, lo);
+        let hi = _mm256_and_si256(_mm256_srli_epi16(data, 4), mask_0f);
+        result = _mm256_xor_si256(result, _mm256_shuffle_epi8(norm_hi, hi));
+        swapped = _mm256_xor_si256(swapped, _mm256_shuffle_epi8(swap_hi, hi));
+
+        result = _mm256_xor_si256(result, _mm256_loadu_si256(d_ptr.add(off) as *const __m256i));
+        swapped = _mm256_permute2x128_si256(swapped, swapped, 0x01);
+        result = _mm256_xor_si256(result, swapped);
+        _mm256_storeu_si256(d_ptr.add(off) as *mut __m256i, result);
+
+        off += 32;
+    }
+}
+
+/// XOR one split-byte tile directly into `dst` (used for `coeff == 1`).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[inline]
+unsafe fn xor_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
+    let len = dst.len();
+    debug_assert_eq!(src.len(), len);
+    debug_assert_eq!(len % 32, 0);
+    let s_ptr = src.as_ptr();
+    let d_ptr = dst.as_mut_ptr();
+    let mut off = 0;
+    while off < len {
+        let a = _mm256_loadu_si256(s_ptr.add(off) as *const __m256i);
+        let b = _mm256_loadu_si256(d_ptr.add(off) as *const __m256i);
+        _mm256_storeu_si256(d_ptr.add(off) as *mut __m256i, _mm256_xor_si256(a, b));
+        off += 32;
+    }
+}
+
+/// Sweep a single L1-resident split-byte input tile slab across all recovery outputs on AVX2.
+///
+/// # Safety
+/// Requires AVX2 + SSSE3 support.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2", enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn mul_add_shuffle2x_tile_all_outputs_avx2(
+    slab_tile: &[u8],
+    tile_bytes: usize,
+    batch_len: usize,
+    batch_stride: usize,
+    source_indices: &[usize],
+    source_count: usize,
+    coeffs: &[u16],
+    batch_tables: &[Shuffle2xTable],
+    outputs_tile: &mut [u8],
+) {
+    debug_assert_eq!(tile_bytes % 32, 0);
+
+    for (recovery_idx, out_tile) in outputs_tile.chunks_exact_mut(tile_bytes).enumerate() {
+        let coeff_row = &coeffs[recovery_idx * source_count..(recovery_idx + 1) * source_count];
+        let table_row =
+            &batch_tables[recovery_idx * batch_stride..recovery_idx * batch_stride + batch_len];
+
+        let mut pending: Option<usize> = None;
+        for slot in 0..batch_len {
+            let coeff = coeff_row[source_indices[slot]];
+            if coeff == 0 {
+                continue;
+            }
+            if coeff == 1 {
+                let src = &slab_tile[slot * tile_bytes..(slot + 1) * tile_bytes];
+                xor_shuffle2x_avx2(src, out_tile);
+                continue;
+            }
+
+            if let Some(slot_a) = pending.take() {
+                let src_a = &slab_tile[slot_a * tile_bytes..(slot_a + 1) * tile_bytes];
+                let src_b = &slab_tile[slot * tile_bytes..(slot + 1) * tile_bytes];
+                mul_add_shuffle2x_avx2_x2(
+                    src_a,
+                    &table_row[slot_a],
+                    src_b,
+                    &table_row[slot],
+                    out_tile,
+                );
+            } else {
+                pending = Some(slot);
+            }
+        }
+
+        if let Some(slot_a) = pending {
+            let src_a = &slab_tile[slot_a * tile_bytes..(slot_a + 1) * tile_bytes];
+            mul_add_shuffle2x_avx2_x1(src_a, &table_row[slot_a], out_tile);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "x86_64")]
@@ -612,6 +942,61 @@ mod tests {
                 process_slice_multiply_add_coeff_avx2(&input_b, &mut actual_x1, cb);
             }
             assert_eq!(actual_x1, expected, "x1 mismatch for ({ca}, {cb})");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn shuffle2x_avx2_matches_reference_across_sizes_and_coeffs() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3")) {
+            return;
+        }
+        let coeffs = [0u16, 1, 2, 7, 42, 0x100B, 0x8001, 0xBEEF, 0xFFFF, 12345];
+        for len in [1usize, 17, 31, 32, 33, 64, 131, 528, 2048, 4111] {
+            let padded = super::shuffle2x_padded_bytes(len);
+            let inputs: Vec<Vec<u8>> = (0..coeffs.len())
+                .map(|slot| {
+                    (0..len)
+                        .map(|i| ((i * 29 + slot * 41 + 7) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+
+            let mut expected = vec![0u8; len];
+            for (input, &coeff) in inputs.iter().zip(&coeffs) {
+                let tbl = build_split_mul_table(Galois16::new(coeff));
+                process_slice_multiply_add(input, &mut expected, &tbl);
+            }
+
+            let mut slab = vec![0u8; padded * coeffs.len()];
+            let mut out_prep = vec![0u8; padded];
+            let source_indices: Vec<usize> = (0..coeffs.len()).collect();
+            let batch_tables: Vec<super::Shuffle2xTable> = coeffs
+                .iter()
+                .map(|&c| super::Shuffle2xTable::from_coeff(c))
+                .collect();
+            unsafe {
+                for (slot, input) in inputs.iter().enumerate() {
+                    super::prepare_shuffle2x_avx2(
+                        input,
+                        &mut slab[slot * padded..(slot + 1) * padded],
+                    );
+                }
+                super::mul_add_shuffle2x_tile_all_outputs_avx2(
+                    &slab,
+                    padded,
+                    coeffs.len(),
+                    coeffs.len(),
+                    &source_indices,
+                    coeffs.len(),
+                    &coeffs,
+                    &batch_tables,
+                    &mut out_prep,
+                );
+                let mut actual = vec![0u8; len];
+                super::finish_shuffle2x_avx2(&out_prep, &mut actual);
+                assert_eq!(actual, expected, "shuffle2x mismatch for len={len}");
+            }
         }
     }
 }

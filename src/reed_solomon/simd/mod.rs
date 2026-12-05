@@ -11,9 +11,11 @@
 //! This module is public for benchmarks and tests but not part of the stable API.
 //! Use `ReconstructionEngine` from the parent module instead.
 
+pub mod bitsliced;
 pub mod common;
 pub mod portable;
 pub mod pshufb;
+pub mod tiled;
 
 use super::codec::SplitMulTable;
 

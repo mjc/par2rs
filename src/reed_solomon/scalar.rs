@@ -189,6 +189,16 @@ pub fn process_slice_multiply_mode(
 /// ```
 #[inline]
 pub fn process_slice_multiply_direct(input: &[u8], output: &mut [u8], tables: &SplitMulTable) {
+    let min_len = input.len().min(output.len());
+    let coeff = tables.low[1];
+    if coeff == 0 {
+        output[..min_len].fill(0);
+        return;
+    }
+    if coeff == 1 {
+        output[..min_len].copy_from_slice(&input[..min_len]);
+        return;
+    }
     process_slice_multiply_mode(input, output, tables, WriteOp::Direct);
 }
 
@@ -210,5 +220,13 @@ pub fn process_slice_multiply_direct(input: &[u8], output: &mut [u8], tables: &S
 /// ```
 #[inline]
 pub fn process_slice_multiply_add(input: &[u8], output: &mut [u8], tables: &SplitMulTable) {
+    let coeff = tables.low[1];
+    if coeff == 0 {
+        return;
+    }
+    if coeff == 1 {
+        super::simd::common::process_slice_xor(input, output);
+        return;
+    }
     process_slice_multiply_mode(input, output, tables, WriteOp::Add);
 }

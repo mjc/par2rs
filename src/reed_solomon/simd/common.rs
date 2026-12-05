@@ -164,26 +164,10 @@ pub fn build_nibble_tables_from_coeff(coeff: u16) -> (NibbleTables, NibbleTables
     )
 }
 
-/// Scalar XOR-accumulate over a slice: `output ^= input`.
+/// Auto-vectorized XOR-accumulate over a slice: `output ^= input`.
 #[inline]
 pub fn process_slice_xor(input: &[u8], output: &mut [u8]) {
-    let len = input.len().min(output.len());
-    let mut in_chunks = input[..len].chunks_exact(16);
-    let mut out_chunks = output[..len].chunks_exact_mut(16);
-
-    for (in_chunk, out_chunk) in (&mut in_chunks).zip(&mut out_chunks) {
-        let a = u128::from_ne_bytes(in_chunk.try_into().unwrap());
-        let b = u128::from_ne_bytes(out_chunk.try_into().unwrap());
-        out_chunk.copy_from_slice(&(a ^ b).to_ne_bytes());
-    }
-
-    for (in_byte, out_byte) in in_chunks
-        .remainder()
-        .iter()
-        .zip(out_chunks.into_remainder())
-    {
-        *out_byte ^= *in_byte;
-    }
+    super::bitsliced::xor_slices_autovec(input, output, super::bitsliced::BitSliceIsa::detect());
 }
 
 /// Scalar GF(2^16) multiply-accumulate using prebuilt nibble tables (zero heap allocation).

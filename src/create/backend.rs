@@ -1,33 +1,62 @@
 //! Allocation-disciplined backend for PAR2 create recovery generation.
 
 use crate::reed_solomon::galois::Galois16;
-use crate::reed_solomon::simd::{
-    detect_simd_support, process_slice_multiply_add_coeff_portable_simd,
-    process_slice_multiply_add_coeff_scalar, SimdLevel,
+use crate::reed_solomon::simd::bitsliced::{
+    finish_tile_bitsliced, mul_add_tile_all_outputs, plane_words_for_bytes, tile_layout,
+    BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
+    TILE_PLANE_WORDS,
 };
+use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::AlignedVec;
 use rayon::prelude::*;
 
 #[cfg(target_arch = "x86_64")]
-use crate::reed_solomon::simd::{
-    process_slice_multiply_add_coeff_avx2, process_slices_multiply_add_coeff_avx2_x2,
+use crate::reed_solomon::simd::pshufb::{
+    finish_shuffle2x_avx2, mul_add_shuffle2x_tile_all_outputs_avx2, prepare_shuffle2x_avx2,
+    shuffle2x_padded_bytes, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
 };
 
-const DEFAULT_INPUT_BATCH_SIZE: usize = 12;
 const TRANSFER_BUFFER_COUNT: usize = 2;
 
+enum TiledBackendState {
+    BitSliced {
+        max_plane_words: usize,
+        current_plane_words: usize,
+        output_tiles: Vec<u64>,
+        input_slab: Vec<u64>,
+        schedules: Vec<BatchXorSchedule>,
+        batch_source_indices: [usize; BATCH_CAP],
+        engine: BitSlicedEngine,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Shuffle2xAvx2 {
+        max_padded_bytes: usize,
+        current_padded_bytes: usize,
+        output_tiles: Vec<u8>,
+        input_slab: Vec<u8>,
+        batch_tables: Vec<Shuffle2xTable>,
+        batch_source_indices: [usize; SHUFFLE2X_BATCH_CAP],
+    },
+}
+
 /// Create-side recovery backend with all hot-path storage owned up front.
+///
+/// Both input staging and output accumulators are stored tile-major so each
+/// Rayon worker sweeps all recovery outputs for a single L1d-resident input
+/// tile slab, with zero hot-path heap allocations:
+/// - ARM64 / non-AVX2: pure auto-vectorized bit-sliced engine (`16 KiB` L1d slab,
+///   emitting NEON `eor3` on Apple Silicon).
+/// - x86-64 AVX2: zero-spill split-byte `shuffle2x` engine (`24 KiB` L1d slab,
+///   4 YMM table regs/coeff, 2 inputs in 13 YMM regs).
 pub struct CreateRecoveryBackend {
     pub recovery_exponents: Vec<u16>,
     pub source_count: usize,
     pub chunk_len: usize,
-    pub output_chunks: Vec<AlignedVec>,
-    pub input_staging: Vec<AlignedVec>,
     pub coeffs: Vec<u16>,
+    recovery_count: usize,
     transfer_buffers: Vec<AlignedVec>,
-    batch_source_indices: Vec<usize>,
     batch_len: usize,
-    simd_level: SimdLevel,
+    state: TiledBackendState,
 }
 
 impl CreateRecoveryBackend {
@@ -50,23 +79,51 @@ impl CreateRecoveryBackend {
             &mut coeffs,
         );
 
+        #[cfg(target_arch = "x86_64")]
+        let state = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+            let max_padded_bytes = shuffle2x_padded_bytes(max_chunk_len);
+            TiledBackendState::Shuffle2xAvx2 {
+                max_padded_bytes,
+                current_padded_bytes: 0,
+                output_tiles: vec![0u8; recovery_count * max_padded_bytes],
+                input_slab: vec![0u8; SHUFFLE2X_BATCH_CAP * max_padded_bytes],
+                batch_tables: vec![Shuffle2xTable::zeroed(); recovery_count * SHUFFLE2X_BATCH_CAP],
+                batch_source_indices: [0; SHUFFLE2X_BATCH_CAP],
+            }
+        } else {
+            Self::new_bitsliced_state(recovery_count, max_chunk_len)
+        };
+
+        #[cfg(not(target_arch = "x86_64"))]
+        let state = Self::new_bitsliced_state(recovery_count, max_chunk_len);
+
         Self {
             recovery_exponents,
             source_count,
             chunk_len: 0,
-            output_chunks: (0..recovery_count)
-                .map(|_| AlignedVec::new_zeroed(max_chunk_len))
-                .collect(),
-            input_staging: (0..DEFAULT_INPUT_BATCH_SIZE)
-                .map(|_| AlignedVec::new_zeroed(max_chunk_len))
-                .collect(),
             coeffs,
+            recovery_count,
             transfer_buffers: (0..TRANSFER_BUFFER_COUNT)
                 .map(|_| AlignedVec::new_zeroed(max_chunk_len))
                 .collect(),
-            batch_source_indices: vec![0; DEFAULT_INPUT_BATCH_SIZE],
             batch_len: 0,
-            simd_level: detect_simd_support(),
+            state,
+        }
+    }
+
+    fn new_bitsliced_state(recovery_count: usize, max_chunk_len: usize) -> TiledBackendState {
+        let engine = BitSlicedEngine::detect();
+        let max_plane_words = plane_words_for_bytes(max_chunk_len);
+        let max_output_words = recovery_count * max_plane_words * GF16_BITS;
+        let max_slab_words = engine.batch_slab_words(max_chunk_len);
+        TiledBackendState::BitSliced {
+            max_plane_words,
+            current_plane_words: 0,
+            output_tiles: vec![0u64; max_output_words],
+            input_slab: vec![0u64; max_slab_words],
+            schedules: vec![BatchXorSchedule::default(); recovery_count],
+            batch_source_indices: [0; BATCH_CAP],
+            engine,
         }
     }
 
@@ -79,18 +136,32 @@ impl CreateRecoveryBackend {
             self.coeffs.len(),
             self.recovery_exponents.len() * self.source_count
         );
-        debug_assert!(self
-            .input_staging
-            .iter()
-            .all(|buffer| (buffer.as_ptr() as usize).is_multiple_of(32)));
-        debug_assert!(self
-            .output_chunks
-            .iter()
-            .all(|buffer| chunk_len <= buffer.len()));
 
-        self.output_chunks
-            .iter_mut()
-            .for_each(|chunk| chunk[..chunk_len].fill(0));
+        match &mut self.state {
+            TiledBackendState::BitSliced {
+                max_plane_words,
+                current_plane_words,
+                output_tiles,
+                ..
+            } => {
+                *current_plane_words = plane_words_for_bytes(chunk_len);
+                debug_assert!(*current_plane_words <= *max_plane_words);
+                let active_words = self.recovery_count * (*current_plane_words) * GF16_BITS;
+                output_tiles[..active_words].fill(0);
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledBackendState::Shuffle2xAvx2 {
+                max_padded_bytes,
+                current_padded_bytes,
+                output_tiles,
+                ..
+            } => {
+                *current_padded_bytes = shuffle2x_padded_bytes(chunk_len);
+                debug_assert!(*current_padded_bytes <= *max_padded_bytes);
+                let active_bytes = self.recovery_count * (*current_padded_bytes);
+                output_tiles[..active_bytes].fill(0);
+            }
+        }
     }
 
     #[inline]
@@ -105,14 +176,36 @@ impl CreateRecoveryBackend {
     pub fn add_input(&mut self, source_idx: usize, input_chunk: &[u8]) {
         debug_assert!(source_idx < self.source_count);
         debug_assert_eq!(input_chunk.len(), self.chunk_len);
-        debug_assert!(self.batch_len < self.input_staging.len());
 
         let slot = self.batch_len;
-        self.input_staging[slot][..self.chunk_len].copy_from_slice(input_chunk);
-        self.batch_source_indices[slot] = source_idx;
-        self.batch_len += 1;
+        let full = match &mut self.state {
+            TiledBackendState::BitSliced {
+                current_plane_words,
+                input_slab,
+                batch_source_indices,
+                engine,
+                ..
+            } => {
+                let slab_words = (*current_plane_words) * SLAB_PLANES;
+                engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == BATCH_CAP
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledBackendState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == SHUFFLE2X_BATCH_CAP
+            }
+        };
 
-        if self.batch_len == self.input_staging.len() {
+        self.batch_len = slot + 1;
+        if full {
             self.flush_batch();
         }
     }
@@ -121,16 +214,70 @@ impl CreateRecoveryBackend {
     pub fn add_transfer_input(&mut self, source_idx: usize, ring_index: usize) {
         let idx = ring_index % self.transfer_buffers.len();
         debug_assert!(self.chunk_len <= self.transfer_buffers[idx].len());
-        debug_assert!(self.batch_len < self.input_staging.len());
 
         let slot = self.batch_len;
-        self.input_staging[slot][..self.chunk_len]
-            .copy_from_slice(&self.transfer_buffers[idx][..self.chunk_len]);
-        self.batch_source_indices[slot] = source_idx;
-        self.batch_len += 1;
+        let input_chunk = &self.transfer_buffers[idx][..self.chunk_len];
+        let full = match &mut self.state {
+            TiledBackendState::BitSliced {
+                current_plane_words,
+                input_slab,
+                batch_source_indices,
+                engine,
+                ..
+            } => {
+                let slab_words = (*current_plane_words) * SLAB_PLANES;
+                engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == BATCH_CAP
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledBackendState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == SHUFFLE2X_BATCH_CAP
+            }
+        };
 
-        if self.batch_len == self.input_staging.len() {
+        self.batch_len = slot + 1;
+        if full {
             self.flush_batch();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prepare_shuffle2x_slot(src: &[u8], padded_bytes: usize, input_slab: &mut [u8], slot: usize) {
+        let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+        let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+
+        for tile_idx in 0..full_tiles {
+            let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+            let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(src.len());
+            let dst_start =
+                tile_idx * SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES + slot * SHUFFLE2X_TILE_BYTES;
+            unsafe {
+                prepare_shuffle2x_avx2(
+                    &src[byte_start..byte_end],
+                    &mut input_slab[dst_start..dst_start + SHUFFLE2X_TILE_BYTES],
+                );
+            }
+        }
+
+        if tail_bytes > 0 {
+            let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+            let dst_start =
+                full_tiles * SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES + slot * tail_bytes;
+            unsafe {
+                prepare_shuffle2x_avx2(
+                    &src[byte_start..],
+                    &mut input_slab[dst_start..dst_start + tail_bytes],
+                );
+            }
         }
     }
 
@@ -138,15 +285,101 @@ impl CreateRecoveryBackend {
     pub fn finish_chunk(&mut self, recovery_blocks: &mut [(u16, Vec<u8>)], block_size: usize) {
         self.flush_batch();
 
-        self.output_chunks
-            .iter()
-            .zip(recovery_blocks.iter_mut())
-            .for_each(|(output_chunk, (_, recovery_data))| {
-                debug_assert!(recovery_data.capacity() >= block_size);
-                debug_assert!(recovery_data.len() + self.chunk_len <= recovery_data.capacity());
-                debug_assert!(self.chunk_len <= output_chunk.len());
-                recovery_data.extend_from_slice(&output_chunk[..self.chunk_len]);
-            });
+        let chunk_len = self.chunk_len;
+        let recovery_count = self.recovery_count;
+        if chunk_len == 0 || recovery_count == 0 {
+            return;
+        }
+
+        match &self.state {
+            TiledBackendState::BitSliced {
+                current_plane_words,
+                output_tiles,
+                engine,
+                ..
+            } => {
+                let total_plane_words = *current_plane_words;
+                if total_plane_words == 0 {
+                    return;
+                }
+                let tiles = total_plane_words.div_ceil(TILE_PLANE_WORDS);
+                let isa = engine.isa();
+
+                recovery_blocks.par_iter_mut().enumerate().for_each(
+                    |(recovery_idx, (_, recovery_data))| {
+                        debug_assert!(recovery_data.capacity() >= block_size);
+                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
+                        let old_len = recovery_data.len();
+                        recovery_data.resize(old_len + chunk_len, 0);
+                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
+
+                        for tile_idx in 0..tiles {
+                            let (base_out_off, _, plane_words) =
+                                tile_layout(total_plane_words, tile_idx);
+                            let tile_start = base_out_off * recovery_count
+                                + recovery_idx * plane_words * GF16_BITS;
+                            let tile_src =
+                                &output_tiles[tile_start..tile_start + plane_words * GF16_BITS];
+                            let byte_start = tile_idx * TILE_BYTES;
+                            let byte_end =
+                                (byte_start + plane_words * BITSLICE_UNIT_BYTES).min(chunk_len);
+                            finish_tile_bitsliced(
+                                tile_src,
+                                &mut out_dst[byte_start..byte_end],
+                                plane_words,
+                                isa,
+                            );
+                        }
+                    },
+                );
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledBackendState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                output_tiles,
+                ..
+            } => {
+                let padded_bytes = *current_padded_bytes;
+                let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+                let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+                let full_tile_out_stride = recovery_count * SHUFFLE2X_TILE_BYTES;
+
+                recovery_blocks.par_iter_mut().enumerate().for_each(
+                    |(recovery_idx, (_, recovery_data))| {
+                        debug_assert!(recovery_data.capacity() >= block_size);
+                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
+                        let old_len = recovery_data.len();
+                        recovery_data.resize(old_len + chunk_len, 0);
+                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
+
+                        for tile_idx in 0..full_tiles {
+                            let src_start = tile_idx * full_tile_out_stride
+                                + recovery_idx * SHUFFLE2X_TILE_BYTES;
+                            let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+                            let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
+                            unsafe {
+                                finish_shuffle2x_avx2(
+                                    &output_tiles[src_start..src_start + SHUFFLE2X_TILE_BYTES],
+                                    &mut out_dst[byte_start..byte_end],
+                                );
+                            }
+                        }
+
+                        if tail_bytes > 0 {
+                            let src_start =
+                                full_tiles * full_tile_out_stride + recovery_idx * tail_bytes;
+                            let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+                            unsafe {
+                                finish_shuffle2x_avx2(
+                                    &output_tiles[src_start..src_start + tail_bytes],
+                                    &mut out_dst[byte_start..chunk_len],
+                                );
+                            }
+                        }
+                    },
+                );
+            }
+        }
     }
 
     #[inline]
@@ -159,109 +392,167 @@ impl CreateRecoveryBackend {
 
     #[inline]
     fn flush_batch(&mut self) {
-        if self.batch_len == 0 {
+        if self.batch_len == 0 || self.chunk_len == 0 || self.recovery_count == 0 {
+            self.batch_len = 0;
             return;
         }
 
-        let chunk_len = self.chunk_len;
         let source_count = self.source_count;
+        let recovery_count = self.recovery_count;
         let batch_len = self.batch_len;
         let coeffs = &self.coeffs;
-        let input_staging = &self.input_staging;
-        let source_indices = &self.batch_source_indices;
-        let simd_level = self.simd_level;
 
-        self.output_chunks
-            .par_iter_mut()
-            .enumerate()
-            .for_each(|(recovery_idx, output_chunk)| {
-                let output = &mut output_chunk[..chunk_len];
-                #[cfg(target_arch = "x86_64")]
-                if matches!(simd_level, SimdLevel::Avx2) {
-                    Self::process_batch_add_avx2_x2(
-                        recovery_idx,
-                        source_count,
-                        batch_len,
-                        input_staging,
-                        source_indices,
-                        coeffs,
-                        output,
-                    );
-                    return;
+        match &mut self.state {
+            TiledBackendState::BitSliced {
+                current_plane_words,
+                output_tiles,
+                input_slab,
+                schedules,
+                batch_source_indices,
+                engine,
+                ..
+            } => {
+                let total_plane_words = *current_plane_words;
+                let source_indices = &batch_source_indices[..batch_len];
+                let isa = engine.isa();
+
+                schedules
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(recovery_idx, schedule)| {
+                        let mut batch_coeffs = [0u16; BATCH_CAP];
+                        for (slot, &source_idx) in source_indices.iter().enumerate() {
+                            batch_coeffs[slot] =
+                                coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
+                        }
+                        schedule.fill_from_coeffs(&batch_coeffs[..batch_len]);
+                    });
+
+                let schedules_ref = &*schedules;
+                let full_tiles = total_plane_words / TILE_PLANE_WORDS;
+                let tail_words = total_plane_words % TILE_PLANE_WORDS;
+                let full_out_tile_words = recovery_count * TILE_PLANE_WORDS * GF16_BITS;
+                let full_slab_tile_words = TILE_PLANE_WORDS * SLAB_PLANES;
+                let full_out_total = full_tiles * full_out_tile_words;
+                let full_slab_total = full_tiles * full_slab_tile_words;
+
+                let (full_outputs, tail_outputs) = output_tiles
+                    [..recovery_count * total_plane_words * GF16_BITS]
+                    .split_at_mut(full_out_total);
+                let (full_slabs, tail_slab) =
+                    input_slab[..total_plane_words * SLAB_PLANES].split_at(full_slab_total);
+
+                let mut run_full = || {
+                    if full_tiles > 0 {
+                        full_outputs
+                            .par_chunks_exact_mut(full_out_tile_words)
+                            .zip(full_slabs.par_chunks_exact(full_slab_tile_words))
+                            .for_each(|(out_tile, slab_tile)| {
+                                mul_add_tile_all_outputs(
+                                    schedules_ref,
+                                    slab_tile,
+                                    TILE_PLANE_WORDS,
+                                    out_tile,
+                                    isa,
+                                );
+                            });
+                    }
+                };
+                if tail_words > 0 {
+                    rayon::join(run_full, || {
+                        mul_add_tile_all_outputs(
+                            schedules_ref,
+                            tail_slab,
+                            tail_words,
+                            tail_outputs,
+                            isa,
+                        );
+                    });
+                } else {
+                    run_full();
                 }
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledBackendState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                output_tiles,
+                input_slab,
+                batch_tables,
+                batch_source_indices,
+                ..
+            } => {
+                let padded_bytes = *current_padded_bytes;
+                let source_indices = &batch_source_indices[..batch_len];
 
-                (0..batch_len).for_each(|batch_idx| {
-                    let source_idx = source_indices[batch_idx];
-                    let coeff = coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
-                    let input = &input_staging[batch_idx][..chunk_len];
-                    Self::process_input_add(input, output, coeff, simd_level);
-                });
-            });
+                batch_tables
+                    .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
+                    .enumerate()
+                    .for_each(|(recovery_idx, table_row)| {
+                        let coeff_row =
+                            &coeffs[recovery_idx * source_count..(recovery_idx + 1) * source_count];
+                        for (slot, &source_idx) in source_indices.iter().enumerate() {
+                            let coeff = coeff_row[source_idx];
+                            if coeff > 1 {
+                                table_row[slot] = Shuffle2xTable::from_coeff(coeff);
+                            }
+                        }
+                    });
+
+                let batch_tables_ref = &*batch_tables;
+                let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+                let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+                let full_out_tile_bytes = recovery_count * SHUFFLE2X_TILE_BYTES;
+                let full_slab_tile_bytes = SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES;
+                let full_out_total = full_tiles * full_out_tile_bytes;
+                let full_slab_total = full_tiles * full_slab_tile_bytes;
+
+                let (full_outputs, tail_outputs) =
+                    output_tiles[..recovery_count * padded_bytes].split_at_mut(full_out_total);
+                let (full_slabs, tail_slab) =
+                    input_slab[..SHUFFLE2X_BATCH_CAP * padded_bytes].split_at(full_slab_total);
+
+                let mut run_full = || {
+                    if full_tiles > 0 {
+                        full_outputs
+                            .par_chunks_exact_mut(full_out_tile_bytes)
+                            .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
+                            .for_each(|(out_tile, slab_tile)| unsafe {
+                                mul_add_shuffle2x_tile_all_outputs_avx2(
+                                    slab_tile,
+                                    SHUFFLE2X_TILE_BYTES,
+                                    batch_len,
+                                    SHUFFLE2X_BATCH_CAP,
+                                    source_indices,
+                                    source_count,
+                                    coeffs,
+                                    batch_tables_ref,
+                                    out_tile,
+                                );
+                            });
+                    }
+                };
+
+                if tail_bytes > 0 {
+                    rayon::join(run_full, || unsafe {
+                        mul_add_shuffle2x_tile_all_outputs_avx2(
+                            tail_slab,
+                            tail_bytes,
+                            batch_len,
+                            SHUFFLE2X_BATCH_CAP,
+                            source_indices,
+                            source_count,
+                            coeffs,
+                            batch_tables_ref,
+                            tail_outputs,
+                        );
+                    });
+                } else {
+                    run_full();
+                }
+            }
+        }
 
         self.batch_len = 0;
-    }
-
-    #[cfg(target_arch = "x86_64")]
-    #[inline]
-    fn process_batch_add_avx2_x2(
-        recovery_idx: usize,
-        source_count: usize,
-        batch_len: usize,
-        input_staging: &[AlignedVec],
-        source_indices: &[usize],
-        coeffs: &[u16],
-        output: &mut [u8],
-    ) {
-        let mut batch_idx = 0;
-        while batch_idx + 1 < batch_len {
-            let source_a = source_indices[batch_idx];
-            let source_b = source_indices[batch_idx + 1];
-            let coeff_a = coeffs[gf_coeff_index(recovery_idx, source_a, source_count)];
-            let coeff_b = coeffs[gf_coeff_index(recovery_idx, source_b, source_count)];
-
-            unsafe {
-                process_slices_multiply_add_coeff_avx2_x2(
-                    &input_staging[batch_idx][..output.len()],
-                    coeff_a,
-                    &input_staging[batch_idx + 1][..output.len()],
-                    coeff_b,
-                    output,
-                );
-            }
-
-            batch_idx += 2;
-        }
-
-        if batch_idx < batch_len {
-            let source_idx = source_indices[batch_idx];
-            let coeff = coeffs[gf_coeff_index(recovery_idx, source_idx, source_count)];
-            Self::process_input_add(
-                &input_staging[batch_idx][..output.len()],
-                output,
-                coeff,
-                SimdLevel::Avx2,
-            );
-        }
-    }
-
-    #[inline]
-    fn process_input_add(input: &[u8], output: &mut [u8], coeff: u16, simd_level: SimdLevel) {
-        match simd_level {
-            #[cfg(target_arch = "x86_64")]
-            SimdLevel::Avx2 => unsafe {
-                process_slice_multiply_add_coeff_avx2(input, output, coeff);
-            },
-            SimdLevel::PortableSimd => unsafe {
-                process_slice_multiply_add_coeff_portable_simd(input, output, coeff);
-            },
-            SimdLevel::Ssse3 | SimdLevel::None => {
-                process_slice_multiply_add_coeff_scalar(input, output, coeff);
-            }
-            #[cfg(not(target_arch = "x86_64"))]
-            SimdLevel::Avx2 => {
-                process_slice_multiply_add_coeff_scalar(input, output, coeff);
-            }
-        }
     }
 }
 
