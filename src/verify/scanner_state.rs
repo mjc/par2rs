@@ -68,6 +68,7 @@ impl ScannerState {
 
     /// Check if we're scanning a remainder at the start of the buffer
     /// (This is used to avoid infinite loops when handling partial blocks)
+    #[cfg(test)]
     pub fn is_remainder_at_start(&self) -> bool {
         self.buffer_position == BufferPosition::zero()
     }

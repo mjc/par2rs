@@ -52,6 +52,7 @@ impl BufferSize {
         self.0 >= block_size.as_usize()
     }
 
+    #[cfg(test)]
     pub fn has_at_least_n_blocks(&self, n: usize, block_size: BlockSize) -> bool {
         self.0 >= n * block_size.as_usize()
     }
@@ -105,6 +106,10 @@ impl BytesProcessed {
 
     pub fn advance_by(&mut self, block_size: BlockSize) {
         self.0 += block_size.as_usize() as u64;
+    }
+
+    pub fn advance_by_bytes(&mut self, bytes: u64) {
+        self.0 += bytes;
     }
 
     #[allow(dead_code)]
@@ -426,6 +431,11 @@ impl ScanBuffer {
         &self.0
     }
 
+    /// Get the underlying buffer as a mutable slice
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
     /// Get a block at the given position
     pub fn block_at(&self, pos: BufferPosition, block_size: BlockSize) -> &[u8] {
         let range = pos.block_range(block_size);
@@ -444,18 +454,28 @@ impl ScanBuffer {
         self.0.copy_within(range, 0);
     }
 
-    /// Read data from a reader into the buffer
+    /// Read data from a reader into the buffer until full or EOF
     pub fn read_from<R: std::io::Read>(&mut self, reader: &mut R) -> std::io::Result<usize> {
-        reader.read(&mut self.0)
+        self.read_into_slice(reader, 0)
     }
 
-    /// Read data from a reader into a specific slice of the buffer
+    /// Read data from a reader into a specific slice of the buffer until full or EOF
     pub fn read_into_slice<R: std::io::Read>(
         &mut self,
         reader: &mut R,
         start: usize,
     ) -> std::io::Result<usize> {
-        reader.read(&mut self.0[start..])
+        let slice = &mut self.0[start..];
+        let mut total = 0;
+        while total < slice.len() {
+            match reader.read(&mut slice[total..]) {
+                Ok(0) => break,
+                Ok(n) => total += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(total)
     }
 
     /// Slide window and read more data from a reader

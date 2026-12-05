@@ -336,28 +336,70 @@ pub fn parse_packets_with_options<R: Read + Seek>(
     (packets, recovery_block_count)
 }
 
-/// Validate a recovery packet by loading it with binrw and checking its MD5
+/// Validate a recovery packet by streaming its body into an MD5 hasher
+/// without allocating heap memory for the recovery payload.
 fn validate_recovery_packet<R: Read + Seek>(
     reader: &mut R,
     header: &PacketHeader,
 ) -> std::io::Result<()> {
-    // Read the full packet into a buffer
-    let packet_data = read_full_packet(reader, header)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    use md5::Digest;
 
-    // Parse the recovery packet to validate structure
-    let mut cursor = std::io::Cursor::new(&packet_data);
-    let packet = cursor
-        .read_le::<RecoverySlicePacket>()
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+    const MIN_RECOVERY_PACKET_SIZE: u64 = 68;
+    if header.length < MIN_RECOVERY_PACKET_SIZE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "Recovery packet length {} is smaller than minimum {}",
+                header.length, MIN_RECOVERY_PACKET_SIZE
+            ),
+        ));
+    }
 
-    // Verify the MD5 hash
-    if !packet.verify() {
+    let mut hasher = crate::checksum::new_md5_hasher();
+    // Hash set_id (32..48) and packet_type (48..64) from the already-read header
+    hasher.update(&header.raw[32..64]);
+
+    let mut exponent_bytes = [0u8; 4];
+    reader.read_exact(&mut exponent_bytes).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Truncated recovery packet exponent",
+            )
+        } else {
+            e
+        }
+    })?;
+    let exponent = u32::from_le_bytes(exponent_bytes);
+    hasher.update(exponent_bytes);
+
+    let mut remaining = (header.length - MIN_RECOVERY_PACKET_SIZE) as usize;
+    let mut chunk_buf = [0u8; 16 * 1024];
+    while remaining > 0 {
+        let to_read = remaining.min(chunk_buf.len());
+        match reader.read(&mut chunk_buf[..to_read]) {
+            Ok(0) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Truncated recovery packet body",
+                ));
+            }
+            Ok(n) => {
+                hasher.update(&chunk_buf[..n]);
+                remaining -= n;
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+
+    let computed_md5: [u8; 16] = hasher.finalize().into();
+    if computed_md5 != header.raw[16..32] {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "Recovery packet MD5 verification failed for exponent {}",
-                packet.exponent
+                exponent
             ),
         ));
     }
@@ -801,6 +843,54 @@ mod tests {
                 matches!(packets[0], Packet::Main(_)),
                 "First packet should be Main"
             );
+        }
+
+        #[test]
+        fn streaming_recovery_validation_spans_multiple_chunks_and_advances_cursor() {
+            let exponent = 7u32;
+            let recovery_data: Vec<u8> = (0..(50 * 1024)).map(|i| (i % 251) as u8).collect();
+            let set_id = [0x22u8; 16];
+            let recovery_type = recovery_slice_packet::TYPE_OF_PACKET;
+
+            let mut md5_input = Vec::with_capacity(36 + recovery_data.len());
+            md5_input.extend_from_slice(&set_id);
+            md5_input.extend_from_slice(recovery_type);
+            md5_input.extend_from_slice(&exponent.to_le_bytes());
+            md5_input.extend_from_slice(&recovery_data);
+            let md5 = crate::checksum::compute_md5_bytes(&md5_input);
+
+            let total_length = 68u64 + recovery_data.len() as u64;
+            let mut stream = Vec::new();
+            stream.extend_from_slice(MAGIC_BYTES);
+            stream.extend_from_slice(&total_length.to_le_bytes());
+            stream.extend_from_slice(&md5);
+            stream.extend_from_slice(&set_id);
+            stream.extend_from_slice(recovery_type);
+            stream.extend_from_slice(&exponent.to_le_bytes());
+            stream.extend_from_slice(&recovery_data);
+
+            // Follow immediately with a Creator packet to confirm exact stream positioning.
+            stream.extend_from_slice(include_bytes!(
+                "../../tests/fixtures/packets/CreatorPacket.par2"
+            ));
+
+            let mut cursor = Cursor::new(&stream);
+            let (packets, recovery_count) = parse_packets_with_options(&mut cursor, false);
+            assert_eq!(recovery_count, 1);
+            assert_eq!(packets.len(), 1);
+            assert!(matches!(packets[0], Packet::Creator(_)));
+        }
+
+        #[test]
+        fn streaming_recovery_validation_rejects_short_header_length() {
+            let mut recovery_type = [0u8; 16];
+            recovery_type.copy_from_slice(recovery_slice_packet::TYPE_OF_PACKET);
+            let short_packet = create_valid_header(&recovery_type, 64);
+
+            let mut cursor = Cursor::new(&short_packet);
+            let (packets, recovery_count) = parse_packets_with_options(&mut cursor, false);
+            assert_eq!(recovery_count, 0);
+            assert!(packets.is_empty());
         }
     }
 }

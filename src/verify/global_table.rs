@@ -92,10 +92,18 @@ pub struct GlobalTableStats {
     pub file_count: usize,
 }
 
+/// Compact per-file block reference used for O(1) sequential expected-block checks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FileBlockRef {
+    pub checksums: BlockChecksums,
+    pub has_duplicates: bool,
+}
+
 /// Global block verification table
 ///
 /// This table provides fast lookup of blocks by their checksums, similar to
 /// par2cmdline's VerificationHashTable. It supports:
+/// - O(1) sequential expected-block lookup per file
 /// - O(1) lookup by CRC32 for initial filtering
 /// - Full MD5 verification for confirmed matches
 /// - Handling of duplicate blocks (same content in multiple locations)
@@ -103,8 +111,8 @@ pub struct GlobalTableStats {
 pub struct GlobalBlockTable {
     /// Primary hash table indexed by CRC32 for fast lookup
     crc_table: HashMap<Crc32Value, Vec<GlobalBlockEntry>>,
-    /// Secondary index by MD5 for exact matching
-    md5_table: HashMap<Md5Hash, Vec<GlobalBlockEntry>>,
+    /// Per-file ordered block checksums for sequential expected-block checks
+    file_blocks: HashMap<FileId, Vec<Option<FileBlockRef>>>,
     /// Statistics about the table
     stats: GlobalTableStats,
     /// Block size for this recovery set
@@ -116,7 +124,7 @@ impl GlobalBlockTable {
     pub fn new(block_size: u64) -> Self {
         Self {
             crc_table: HashMap::default(),
-            md5_table: HashMap::default(),
+            file_blocks: HashMap::default(),
             stats: GlobalTableStats::default(),
             block_size,
         }
@@ -144,6 +152,8 @@ impl GlobalBlockTable {
         // Update statistics
         self.stats.total_blocks += 1;
 
+        let mut existing_duplicate_pos: Option<GlobalBlockPosition> = None;
+
         // Add to CRC table
         match self.crc_table.entry(crc32) {
             Entry::Occupied(mut occupied) => {
@@ -154,6 +164,7 @@ impl GlobalBlockTable {
                 for existing in existing_entries.iter_mut() {
                     if existing.checksums.md5_hash == md5_hash {
                         // Found duplicate - add to chain
+                        existing_duplicate_pos = Some(existing.position);
                         existing.add_duplicate(entry.clone());
                         self.stats.duplicate_blocks += 1;
                         found_duplicate = true;
@@ -172,18 +183,25 @@ impl GlobalBlockTable {
             }
         }
 
-        // Add to MD5 table for direct MD5 lookups
-        self.md5_table
-            .entry(md5_hash)
-            .or_default()
-            .push(GlobalBlockEntry::new(
-                file_id,
-                block_number,
-                is_first_block,
-                md5_hash,
-                crc32,
-                block_size,
-            ));
+        // If this block duplicates an earlier block, mark the earlier slot too so
+        // sequential fast-path lookup knows to emit all duplicate positions.
+        if let Some(prev_pos) = existing_duplicate_pos {
+            if let Some(prev_slots) = self.file_blocks.get_mut(&prev_pos.file_id) {
+                if let Some(Some(prev_slot)) = prev_slots.get_mut(prev_pos.block_number as usize) {
+                    prev_slot.has_duplicates = true;
+                }
+            }
+        }
+
+        let slots = self.file_blocks.entry(file_id).or_default();
+        let idx = block_number as usize;
+        if slots.len() <= idx {
+            slots.resize(idx + 1, None);
+        }
+        slots[idx] = Some(FileBlockRef {
+            checksums: BlockChecksums { md5_hash, crc32 },
+            has_duplicates: existing_duplicate_pos.is_some(),
+        });
     }
 
     /// Find blocks matching the given CRC32
@@ -193,9 +211,24 @@ impl GlobalBlockTable {
         self.crc_table.get(&crc32).map(|v| v.as_slice())
     }
 
-    /// Find blocks matching the given MD5 hash
-    pub fn find_by_md5(&self, md5_hash: &Md5Hash) -> Option<&[GlobalBlockEntry]> {
-        self.md5_table.get(md5_hash).map(|v| v.as_slice())
+    /// Get ordered block references for a file in O(1) time.
+    #[inline(always)]
+    pub(crate) fn file_block_slots(&self, file_id: FileId) -> Option<&[Option<FileBlockRef>]> {
+        self.file_blocks.get(&file_id).map(|v| v.as_slice())
+    }
+
+    /// Get a single expected block reference by `(file_id, block_number)`.
+    #[inline(always)]
+    pub(crate) fn get_file_block_ref(
+        &self,
+        file_id: FileId,
+        block_number: u32,
+    ) -> Option<FileBlockRef> {
+        self.file_blocks
+            .get(&file_id)
+            .and_then(|slots| slots.get(block_number as usize))
+            .copied()
+            .flatten()
     }
 
     /// Find exact block match by both CRC32 and MD5
@@ -278,6 +311,11 @@ impl GlobalBlockTableBuilder {
     /// Add all blocks from a file's slice checksums
     pub fn add_file_blocks(&mut self, file_id: FileId, slice_checksums: &[(Md5Hash, Crc32Value)]) {
         self.file_count += 1;
+        self.table
+            .file_blocks
+            .entry(file_id)
+            .or_default()
+            .reserve(slice_checksums.len());
 
         for (block_number, (md5_hash, crc32)) in slice_checksums.iter().enumerate() {
             self.table.add_block(
@@ -323,10 +361,12 @@ mod tests {
         assert!(crc_results.is_some());
         assert_eq!(crc_results.unwrap().len(), 1);
 
-        // Test MD5 lookup
-        let md5_results = table.find_by_md5(&md5_hash);
-        assert!(md5_results.is_some());
-        assert_eq!(md5_results.unwrap().len(), 1);
+        // Test per-file sequential block reference lookup
+        let block_ref = table.get_file_block_ref(file_id, 0);
+        assert!(block_ref.is_some());
+        assert_eq!(block_ref.unwrap().checksums.md5_hash, md5_hash);
+        assert_eq!(block_ref.unwrap().checksums.crc32, crc32);
+        assert!(!block_ref.unwrap().has_duplicates);
 
         // Test exact match
         let exact_match = table.find_exact_match(&md5_hash, crc32);

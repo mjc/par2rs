@@ -18,6 +18,19 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 // Export rolling CRC32 module for efficient sliding window operations
 pub mod rolling_crc;
+pub use rolling_crc::crc_zero_pad;
+
+/// Fixed zero buffer used to feed trailing zero-padding into MD5 without heap allocation.
+static ZERO_PAD_BUFFER: [u8; 4096] = [0u8; 4096];
+
+#[inline]
+fn update_md5_zero_pad(hasher: &mut Md5, mut zero_pad: usize) {
+    while zero_pad > 0 {
+        let chunk = zero_pad.min(ZERO_PAD_BUFFER.len());
+        hasher.update(&ZERO_PAD_BUFFER[..chunk]);
+        zero_pad -= chunk;
+    }
+}
 
 // Export MD5 reader for streaming hash computation during reads
 mod md5_reader;
@@ -66,15 +79,15 @@ pub fn compute_crc32(data: &[u8]) -> Crc32Value {
 /// Compute CRC32 with zero-padding to specified block size
 ///
 /// This is used for partial blocks in PAR2 verification.
-/// If data is shorter than block_size, it's padded with zeros.
+/// If data is shorter than block_size, the CRC is extended algebraically
+/// in GF(2^32) without allocating a padded buffer.
 #[inline]
 pub fn compute_crc32_padded(data: &[u8], block_size: usize) -> Crc32Value {
+    let crc = crc32fast::hash(data);
     if data.len() < block_size {
-        let mut padded = vec![0u8; block_size];
-        padded[..data.len()].copy_from_slice(data);
-        Crc32Value::new(crc32fast::hash(&padded))
+        Crc32Value::new(crc_zero_pad(crc, block_size - data.len()))
     } else {
-        Crc32Value::new(crc32fast::hash(data))
+        Crc32Value::new(crc)
     }
 }
 
@@ -143,53 +156,30 @@ pub fn compute_md5_crc32_simultaneous(data: &[u8]) -> (Md5Hash, Crc32Value) {
     )
 }
 
-/// Compute MD5 and CRC32 simultaneously with zero-padding (par2cmdline style)
+/// Compute MD5 and CRC32 simultaneously with zero-padding without heap allocation.
 ///
-/// For partial blocks at the end of files, this computes both checksums
-/// with zero-padding to the target block size, all in a single pass.
-///
-/// This is significantly more efficient than the padded separate version
-/// because it only allocates and processes the padded buffer once.
-///
-/// # Arguments
-///
-/// * `data` - The actual block data (may be shorter than target_size)
-/// * `target_size` - The block size to pad to (usually the PAR2 block size)
-///
-/// # Performance
-///
-/// For partial blocks:
-/// - Old: allocate padding, compute MD5, compute CRC32 (3 operations)
-/// - New: allocate padding, compute both simultaneously (2 operations)
-///
-/// Expected speedup: 1.3-1.5x for partial block processing
+/// Partial blocks at the end of files are zero-padded to `target_size` by
+/// feeding MD5 from a fixed zero buffer and extending CRC32 algebraically.
 #[inline]
 pub fn compute_md5_crc32_simultaneous_padded(
     data: &[u8],
     target_size: usize,
 ) -> (Md5Hash, Crc32Value) {
-    use crc32fast::Hasher as Crc32Hasher;
     use md5::Digest;
 
-    if data.len() >= target_size {
-        // No padding needed, use direct simultaneous computation
-        return compute_md5_crc32_simultaneous(data);
-    }
-
-    // Need to pad - allocate once and compute both hashes in one pass
-    let mut padded = vec![0u8; target_size];
-    padded[..data.len()].copy_from_slice(data);
-
     let mut md5_hasher = Md5::new();
-    let mut crc_hasher = Crc32Hasher::new();
+    md5_hasher.update(data);
+    let mut crc = crc32fast::hash(data);
 
-    // Single pass through padded data
-    md5_hasher.update(&padded);
-    crc_hasher.update(&padded);
+    if data.len() < target_size {
+        let zero_pad = target_size - data.len();
+        update_md5_zero_pad(&mut md5_hasher, zero_pad);
+        crc = crc_zero_pad(crc, zero_pad);
+    }
 
     (
         Md5Hash::new(md5_hasher.finalize().into()),
-        Crc32Value::new(crc_hasher.finalize()),
+        Crc32Value::new(crc),
     )
 }
 
@@ -436,8 +426,8 @@ pub struct ChecksumResults {
     pub file_size: u64,
 }
 
-/// State for accumulating hashes while reading
-struct HashAccumulator {
+/// State for accumulating 16 KiB and full-file MD5 hashes while reading sequentially.
+pub(crate) struct HashAccumulator {
     hasher_16k: Md5,
     hasher_full: Md5,
     total_bytes_read: u64,
@@ -445,7 +435,7 @@ struct HashAccumulator {
 }
 
 impl HashAccumulator {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             hasher_16k: new_md5_hasher(),
             hasher_full: new_md5_hasher(),
@@ -454,7 +444,8 @@ impl HashAccumulator {
         }
     }
 
-    fn update(mut self, data: &[u8]) -> Self {
+    #[inline]
+    pub(crate) fn update_in_place(&mut self, data: &[u8]) {
         let bytes_read = data.len() as u64;
 
         if !self.is_16k_complete && self.total_bytes_read < HASH_16K_THRESHOLD {
@@ -479,7 +470,22 @@ impl HashAccumulator {
         }
 
         self.total_bytes_read += bytes_read;
+    }
+
+    fn update(mut self, data: &[u8]) -> Self {
+        self.update_in_place(data);
         self
+    }
+
+    pub(crate) fn finalize_with_len(self) -> (Md5Hash, Md5Hash, u64) {
+        let total = self.total_bytes_read;
+        let hash_16k = finalize_md5(self.hasher_16k);
+        let hash_full = if total < HASH_16K_THRESHOLD {
+            hash_16k
+        } else {
+            finalize_md5(self.hasher_full)
+        };
+        (hash_16k, hash_full, total)
     }
 
     fn finalize(self, file_size: u64) -> (Md5Hash, Md5Hash) {
@@ -1117,5 +1123,32 @@ mod tests {
 
         assert_eq!(md5_1, md5_2);
         assert_eq!(crc_1, crc_2);
+    }
+
+    #[test]
+    fn test_padded_checksums_across_zero_buffer_boundaries() {
+        let payload: Vec<u8> = (0..137).map(|i| (i * 19 + 7) as u8).collect();
+        for &target_size in &[137usize, 138, 256, 4096, 4096 + 137, 4097 + 137, 134_220] {
+            let mut naive = vec![0u8; target_size];
+            naive[..payload.len()].copy_from_slice(&payload);
+            let expected_md5 = compute_md5(&naive);
+            let expected_crc = compute_crc32(&naive);
+
+            assert_eq!(
+                compute_crc32_padded(&payload, target_size),
+                expected_crc,
+                "compute_crc32_padded mismatch for target_size={target_size}"
+            );
+            let (actual_md5, actual_crc) =
+                compute_md5_crc32_simultaneous_padded(&payload, target_size);
+            assert_eq!(
+                actual_md5, expected_md5,
+                "padded MD5 mismatch for target_size={target_size}"
+            );
+            assert_eq!(
+                actual_crc, expected_crc,
+                "padded CRC32 mismatch for target_size={target_size}"
+            );
+        }
     }
 }

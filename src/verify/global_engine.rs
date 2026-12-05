@@ -4,7 +4,7 @@
 //! approach similar to par2cmdline. It verifies the entire recovery set holistically
 //! rather than individual files in isolation.
 
-use super::global_table::{GlobalBlockTable, GlobalBlockTableBuilder};
+use super::global_table::{FileBlockRef, GlobalBlockTable, GlobalBlockTableBuilder};
 use super::scanner_state::ScannerState;
 use super::types::{
     BlockCount, BlockNumber, BlockVerificationResult, FileScanMetadata, FileSize, FileStatus,
@@ -73,6 +73,85 @@ enum ScanAction {
 /// Local block map type: maps (MD5, CRC32) -> list of (FileId, block_number)
 /// Uses SmallVec to avoid heap allocation for 1-2 entries (common case)
 type LocalBlockMap = HashMap<(Md5Hash, Crc32Value), SmallVec<[(FileId, u32); 2]>>;
+
+/// L1-friendly chunk size (16 KiB) for keeping block data hot in cache across
+/// simultaneous file MD5, block CRC32, and block MD5 computation.
+const L1_HASH_CHUNK_SIZE: usize = 16 * 1024;
+
+/// Sequential expected-block hint checked before probing `GlobalBlockTable`'s `FxHashMap`.
+#[derive(Clone, Copy)]
+struct SuggestedBlock<'a> {
+    file_id: FileId,
+    slots: &'a [Option<FileBlockRef>],
+    next_index: usize,
+}
+
+impl<'a> SuggestedBlock<'a> {
+    #[inline]
+    fn from_file(table: &'a GlobalBlockTable, file_id: FileId, next_index: usize) -> Option<Self> {
+        let slots = table.file_block_slots(file_id)?;
+        if next_index < slots.len() {
+            Some(Self {
+                file_id,
+                slots,
+                next_index,
+            })
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn current(&self) -> Option<(u32, FileBlockRef)> {
+        self.slots
+            .get(self.next_index)
+            .copied()
+            .flatten()
+            .map(|slot| (self.next_index as u32, slot))
+    }
+
+    #[inline]
+    fn advance(&mut self) {
+        self.next_index += 1;
+    }
+}
+
+#[inline]
+fn compute_block_and_file_hashes(
+    block_data: &[u8],
+    file_hasher: &mut crate::checksum::HashAccumulator,
+) -> (Md5Hash, Crc32Value) {
+    use md5::Digest;
+
+    let mut block_md5 = crate::checksum::new_md5_hasher();
+    let mut crc_hasher = crc32fast::Hasher::new();
+
+    for chunk in block_data.chunks(L1_HASH_CHUNK_SIZE) {
+        file_hasher.update_in_place(chunk);
+        crc_hasher.update(chunk);
+        block_md5.update(chunk);
+    }
+
+    (
+        crate::checksum::finalize_md5(block_md5),
+        Crc32Value::new(crc_hasher.finalize()),
+    )
+}
+
+#[inline]
+fn compute_crc_and_update_file_hasher(
+    block_data: &[u8],
+    file_hasher: &mut crate::checksum::HashAccumulator,
+) -> Crc32Value {
+    let mut crc_hasher = crc32fast::Hasher::new();
+
+    for chunk in block_data.chunks(L1_HASH_CHUNK_SIZE) {
+        file_hasher.update_in_place(chunk);
+        crc_hasher.update(chunk);
+    }
+
+    Crc32Value::new(crc_hasher.finalize())
+}
 
 /// Enhanced verification engine with global block table
 ///
@@ -378,9 +457,9 @@ impl GlobalVerificationEngine {
 
         let file_size = FileSize::new(metadata.len());
         let (local_map, mut scan_metadata) =
-            self.scan_single_file_with_progress(file_path, file_size, reporter_lock);
+            self.scan_single_file_with_progress(file_path, file_size, None, true, reporter_lock);
 
-        if self.skip_full_md5 && scan_metadata.actual_file_hash.is_none() {
+        if scan_metadata.actual_file_hash.is_none() {
             Self::record_file_hashes(
                 file_path,
                 super::types::BlockSize::new(self.block_table.block_size() as usize),
@@ -418,8 +497,13 @@ impl GlobalVerificationEngine {
         }
 
         // Scan this file and get its local block map, reporting progress
-        let (local_block_map, mut scan_metadata) =
-            self.scan_single_file_with_progress(&file_path, file_size, reporter_lock);
+        let (local_block_map, mut scan_metadata) = self.scan_single_file_with_progress(
+            &file_path,
+            file_size,
+            Some(file_description.file_id),
+            !self.skip_full_md5,
+            reporter_lock,
+        );
 
         // Calculate status for this file
         let total_blocks = self.calculate_total_blocks(file_size);
@@ -456,20 +540,37 @@ impl GlobalVerificationEngine {
         )
     }
 
-    /// Scan a single file and return its local block map with progress reporting
+    /// Scan a single file and return its local block map with progress reporting.
+    ///
+    /// Intact files are verified in a single sequential read pass: full-file MD5,
+    /// 16 KiB MD5, block MD5, and block CRC32 are computed without re-reading the
+    /// file, without shifting buffers, and without building `RollingCrcTable`.
+    /// On the first misaligned or damaged block, scanning falls back to Phase 2
+    /// from the exact mismatch offset while continuing to feed the streaming file hasher.
     fn scan_single_file_with_progress<R: VerificationReporter>(
         &self,
         file_path: &Path,
         file_size: FileSize,
+        expected_file_id: Option<FileId>,
+        compute_file_hashes: bool,
         reporter_lock: &Mutex<&R>,
     ) -> (LocalBlockMap, FileScanMetadata) {
-        use crate::checksum::compute_crc32;
         use crate::checksum::rolling_crc::RollingCrcTable;
+        use crate::checksum::{compute_crc32, HashAccumulator};
         use crate::verify::scanner_state::ScannerState;
-        use crate::verify::types::{BlockSize, ScanBuffer};
+        use crate::verify::types::{BlockSize, BufferPosition, BufferSize, ScanBuffer};
         use std::fs::File;
+        use std::io::Read;
 
-        let mut local_block_map = HashMap::default();
+        let block_size = BlockSize::new(self.block_table.block_size() as usize);
+        let block_size_usize = block_size.as_usize();
+        let expected_blocks = if block_size_usize > 0 {
+            file_size.total_blocks(block_size).as_usize().min(65_536)
+        } else {
+            0
+        };
+        let mut local_block_map =
+            HashMap::with_capacity_and_hasher(expected_blocks, Default::default());
 
         let mut file = match File::open(file_path) {
             Ok(f) => f,
@@ -477,12 +578,17 @@ impl GlobalVerificationEngine {
         };
         let actual_file_size = file.metadata().ok().map(|metadata| metadata.len());
 
-        let block_size = BlockSize::new(self.block_table.block_size() as usize);
+        if block_size_usize == 0 {
+            let mut metadata = FileScanMetadata::new();
+            metadata.actual_file_size = actual_file_size;
+            if compute_file_hashes {
+                Self::record_file_hashes(file_path, block_size, false, &mut metadata);
+            }
+            return (local_block_map, metadata);
+        }
+
         let buffer_capacity = block_size.doubled();
         let mut buffer = ScanBuffer::with_capacity(buffer_capacity);
-
-        // Create rolling CRC table for efficient scanning
-        let rolling_table = RollingCrcTable::new(block_size.as_usize());
 
         // Initial fill of the buffer
         let bytes_read = match buffer.read_from(&mut file) {
@@ -492,155 +598,266 @@ impl GlobalVerificationEngine {
 
         log::debug!(
             "Starting scan: block_size={}, buffer_capacity={}, bytes_read={}, file_size={}",
-            block_size.as_usize(),
+            block_size_usize,
             buffer_capacity,
             bytes_read,
             file_size.as_u64()
         );
 
-        // Initialize scanner state (includes scan metadata)
         let mut state = ScannerState::new(bytes_read);
         state.scan_metadata.actual_file_size = actual_file_size;
+        state.scan_metadata.found_blocks.reserve(expected_blocks);
 
-        // PHASE 1 & 1.5: Aligned blocks and short file detection
-        // The type system ensures short files are handled completely here
+        let mut file_hasher = compute_file_hashes.then(HashAccumulator::new);
+        let mut suggested_next =
+            expected_file_id.and_then(|fid| SuggestedBlock::from_file(&self.block_table, fid, 0));
 
-        // PHASE 1: Try aligned blocks at file start (fast path for well-formed files)
-        self.scan_aligned_blocks(&buffer, &mut state, block_size, &mut local_block_map);
+        // PHASE 1: Single-pass aligned block scanning across the entire file.
+        let mut aligned_complete = true;
+        let mut at_eof = bytes_read < buffer_capacity;
+        let mut phase2_initial_crc: Option<Crc32Value> = None;
 
-        // PHASE 1.5: Detect and handle files entirely smaller than one block
-        // This is the ONLY place where short files should be processed
-        // Reference: par2cmdline-turbo handles short files in filechecksummer.cpp
-        if state.is_remainder_at_start() && state.remainder_size(block_size) > 0 {
-            let partial_data = buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
-            self.try_match_and_insert_partial_block(
-                partial_data,
-                block_size.as_usize(),
-                &mut local_block_map,
-                &mut state,
-            );
+        if bytes_read > 0 {
+            loop {
+                let bytes_in_buffer = state.bytes_in_buffer.as_usize();
+                let mut pos = 0usize;
 
-            // Short file is now complete - mark as 100% scanned and compute file hash
-            Self::report_progress(reporter_lock, &state, file_size);
+                while pos + block_size_usize <= bytes_in_buffer {
+                    state.buffer_position = BufferPosition::new(pos);
+                    let block_data = buffer.block_at(state.buffer_position, block_size);
 
-            Self::record_file_hashes(
-                file_path,
-                block_size,
-                self.skip_full_md5,
-                &mut state.scan_metadata,
-            );
-
-            // Return early - file is complete, prevent duplicate detection in Phase 2
-            return (local_block_map, state.scan_metadata);
-        }
-
-        // PHASE 2: Byte-by-byte scanning through entire file
-        // Reference: par2cmdline-turbo/src/par2repairer.cpp:1676-1795 (byte-by-byte scan loop)
-        // Reference: par2cmdline-turbo/src/filechecksummer.h:169-192 (Step function)
-
-        // Initialize rolling CRC for current position if we have a full block
-        if state.can_fit_block(block_size) {
-            let initial_crc = compute_crc32(buffer.block_at(state.buffer_position, block_size));
-            state.set_rolling_crc(Some(initial_crc));
-        }
-
-        // Scan byte-by-byte through the entire file (like par2cmdline-turbo's Step loop)
-        let mut step_count: u64 = 0;
-        let scan_distance =
-            std::cmp::min(self.skip_leeway.saturating_mul(2), block_size.as_usize());
-        let scan_skip = block_size.as_usize().saturating_sub(scan_distance);
-        let mut consecutive_non_matches = 0usize;
-        loop {
-            step_count += 1;
-
-            // Check if we've reached end of file
-            if state.bytes_processed.as_u64() >= file_size.as_u64() {
-                log::debug!(
-                    "Reached EOF after {} steps, found {} blocks",
-                    step_count,
-                    local_block_map.len()
-                );
-                break;
-            }
-
-            // Handle partial block at end of file
-            if !state.can_fit_block(block_size) {
-                if state.remainder_size(block_size) > 0 {
-                    let partial_data =
-                        buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
-                    self.try_match_and_insert_partial_block(
-                        partial_data,
-                        block_size.as_usize(),
+                    let (matched, crc32) = self.try_match_aligned_block(
+                        block_data,
                         &mut local_block_map,
                         &mut state,
+                        &mut suggested_next,
+                        file_hasher.as_mut(),
                     );
+
+                    if !matched.is_match() {
+                        // `try_match_aligned_block` already fed `buffer[pos..pos + block_size]`
+                        // into `file_hasher`. Feed any remaining already-read bytes so
+                        // `file_hasher` stays aligned with the OS file cursor.
+                        if let Some(ref mut acc) = file_hasher {
+                            let hashed_end = pos + block_size_usize;
+                            if hashed_end < bytes_in_buffer {
+                                acc.update_in_place(
+                                    &buffer.as_slice()[hashed_end..bytes_in_buffer],
+                                );
+                            }
+                        }
+                        phase2_initial_crc = Some(crc32);
+                        aligned_complete = false;
+                        break;
+                    }
+
+                    pos += block_size_usize;
                 }
-                log::debug!(
-                    "Cannot fit block, exiting after {} steps, found {} blocks",
-                    step_count,
-                    local_block_map.len()
-                );
-                break;
+
+                if !aligned_complete {
+                    break;
+                }
+
+                // Trailing partial block at EOF (also handles short files < block_size).
+                let remainder = bytes_in_buffer - pos;
+                if remainder > 0 {
+                    state.buffer_position = BufferPosition::new(pos);
+                    let partial_data =
+                        buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
+
+                    if let Some(ref mut acc) = file_hasher {
+                        acc.update_in_place(partial_data);
+                    }
+
+                    self.try_match_partial_block_with_hint(
+                        partial_data,
+                        block_size_usize,
+                        &mut local_block_map,
+                        &mut state,
+                        &mut suggested_next,
+                    );
+
+                    state
+                        .bytes_processed
+                        .advance_by_bytes(bytes_in_buffer as u64);
+                    state.buffer_position = BufferPosition::zero();
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    at_eof = true;
+                    break;
+                }
+
+                // All aligned blocks in this buffer matched; refill directly without copy_within.
+                state.bytes_processed.advance_by_bytes(pos as u64);
+                state.buffer_position = BufferPosition::zero();
+                Self::report_progress(reporter_lock, &state, file_size);
+
+                if at_eof {
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    break;
+                }
+
+                let next_read = match buffer.read_from(&mut file) {
+                    Ok(n) => n,
+                    Err(_) => {
+                        file_hasher = None;
+                        state.bytes_in_buffer = BufferSize::new(0);
+                        break;
+                    }
+                };
+                state.bytes_in_buffer = BufferSize::new(next_read);
+                state.scan_phase.mark_advanced();
+
+                if next_read == 0 {
+                    at_eof = true;
+                    break;
+                }
+                if next_read < buffer_capacity {
+                    at_eof = true;
+                }
+            }
+        }
+
+        // PHASE 2: Byte-by-byte / rolling-CRC scanning on desync or block mismatch.
+        // Reference: par2cmdline-turbo/src/par2repairer.cpp:1676-1795 (byte-by-byte scan loop)
+        // Reference: par2cmdline-turbo/src/filechecksummer.h:169-192 (Step function)
+        if !aligned_complete {
+            let mut rolling_table: Option<RollingCrcTable> = None;
+            let mut slide_ok = true;
+
+            if state.buffer_position.as_usize() >= block_size_usize {
+                match Self::slide_buffer_window_with_hasher(
+                    &mut file,
+                    &mut buffer,
+                    &mut state,
+                    block_size,
+                    file_hasher.as_mut(),
+                ) {
+                    Ok(BufferSlideResult::Success) => {
+                        Self::report_progress(reporter_lock, &state, file_size);
+                    }
+                    Ok(BufferSlideResult::CannotSlide) => {
+                        slide_ok = false;
+                    }
+                    Err(_) => {
+                        file_hasher = None;
+                        slide_ok = false;
+                    }
+                }
             }
 
-            // Try to match block at current position
-            match self.scan_block_position(&buffer, &mut state, block_size, &mut local_block_map) {
-                ScanAction::SkipBlock => {
-                    consecutive_non_matches = 0;
-                    // Found a match - jump forward by block size (like par2cmdline-turbo's Jump)
-                    state.skip_block(block_size);
+            if slide_ok {
+                if state.can_fit_block(block_size) {
+                    let initial_crc = phase2_initial_crc.unwrap_or_else(|| {
+                        compute_crc32(buffer.block_at(state.buffer_position, block_size))
+                    });
+                    state.set_rolling_crc(Some(initial_crc));
+                } else {
+                    state.set_rolling_crc(None);
+                }
 
-                    // Recompute CRC after skip (can't roll forward a full block)
-                    if state.can_fit_block(block_size) {
+                let mut step_count: u64 = 0;
+                let scan_distance =
+                    std::cmp::min(self.skip_leeway.saturating_mul(2), block_size_usize);
+                let scan_skip = block_size_usize.saturating_sub(scan_distance);
+                let mut consecutive_non_matches = 0usize;
+
+                loop {
+                    step_count += 1;
+
+                    // Check if we've reached end of file
+                    if state.bytes_processed.as_u64() >= file_size.as_u64() {
+                        log::debug!(
+                            "Reached EOF after {} steps, found {} blocks",
+                            step_count,
+                            local_block_map.len()
+                        );
+                        break;
+                    }
+
+                    // Handle partial block at end of file
+                    if !state.can_fit_block(block_size) {
+                        if state.remainder_size(block_size) > 0 {
+                            let partial_data =
+                                buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
+                            self.try_match_partial_block_with_hint(
+                                partial_data,
+                                block_size_usize,
+                                &mut local_block_map,
+                                &mut state,
+                                &mut suggested_next,
+                            );
+                        }
+                        log::debug!(
+                            "Cannot fit block, exiting after {} steps, found {} blocks",
+                            step_count,
+                            local_block_map.len()
+                        );
+                        break;
+                    }
+
+                    // Try to match block at current position
+                    match self.scan_block_position_with_hint(
+                        &buffer,
+                        &mut state,
+                        block_size,
+                        &mut local_block_map,
+                        &mut suggested_next,
+                    ) {
+                        ScanAction::SkipBlock => {
+                            consecutive_non_matches = 0;
+                            // Jump forward by block size; CRC will be computed once after slide.
+                            state.skip_block(block_size);
+                            state.clear_rolling_crc();
+                        }
+                        ScanAction::AdvanceOneByte => {
+                            state.advance_one_byte();
+                            let table = rolling_table
+                                .get_or_insert_with(|| RollingCrcTable::new(block_size_usize));
+                            state.slide_crc_one_byte(table, &buffer, block_size);
+                            consecutive_non_matches = consecutive_non_matches.saturating_add(1);
+
+                            if self.data_skipping
+                                && scan_skip > 0
+                                && scan_distance > 0
+                                && consecutive_non_matches >= scan_distance
+                            {
+                                state.advance_by(scan_skip);
+                                consecutive_non_matches = 0;
+                                state.clear_rolling_crc();
+                            }
+                        }
+                    }
+
+                    // Refill the buffer when buffer position reaches block_size
+                    if state.buffer_position.as_usize() >= block_size_usize {
+                        let preserved_crc = state.rolling_crc;
+                        match Self::slide_buffer_window_with_hasher(
+                            &mut file,
+                            &mut buffer,
+                            &mut state,
+                            block_size,
+                            file_hasher.as_mut(),
+                        ) {
+                            Ok(BufferSlideResult::Success) => {
+                                Self::report_progress(reporter_lock, &state, file_size);
+                                if let Some(crc) = preserved_crc {
+                                    state.set_rolling_crc(Some(crc));
+                                }
+                            }
+                            Ok(BufferSlideResult::CannotSlide) => break,
+                            Err(_) => {
+                                file_hasher = None;
+                                break;
+                            }
+                        }
+                    }
+
+                    // Recompute CRC once when not preserved across a skip or slide
+                    if state.rolling_crc.is_none() && state.can_fit_block(block_size) {
                         let new_crc =
                             compute_crc32(buffer.block_at(state.buffer_position, block_size));
                         state.set_rolling_crc(Some(new_crc));
-                    } else {
-                        state.set_rolling_crc(None);
                     }
-                }
-                ScanAction::AdvanceOneByte => {
-                    // No match - advance one byte with rolling CRC (like par2cmdline-turbo's Step)
-                    state.advance_one_byte();
-                    state.slide_crc_one_byte(&rolling_table, &buffer, block_size);
-                    consecutive_non_matches = consecutive_non_matches.saturating_add(1);
-
-                    if self.data_skipping
-                        && scan_skip > 0
-                        && scan_distance > 0
-                        && consecutive_non_matches >= scan_distance
-                    {
-                        state.advance_by(scan_skip);
-                        consecutive_non_matches = 0;
-                        if state.can_fit_block(block_size) {
-                            let new_crc =
-                                compute_crc32(buffer.block_at(state.buffer_position, block_size));
-                            state.set_rolling_crc(Some(new_crc));
-                        } else {
-                            state.set_rolling_crc(None);
-                        }
-                    }
-                }
-            }
-
-            // Check if we need to refill the buffer
-            // When buffer position reaches blocksize, slide the buffer to keep data available
-            if state.buffer_position.as_usize() >= block_size.as_usize() {
-                match Self::slide_buffer_window(&mut file, &mut buffer, &mut state, block_size) {
-                    Ok(BufferSlideResult::Success) => {
-                        Self::report_progress(reporter_lock, &state, file_size);
-
-                        // Recompute CRC at new buffer position
-                        if state.can_fit_block(block_size) {
-                            let new_crc =
-                                compute_crc32(buffer.block_at(state.buffer_position, block_size));
-                            state.set_rolling_crc(Some(new_crc));
-                        } else {
-                            state.set_rolling_crc(None);
-                        }
-                    }
-                    Ok(BufferSlideResult::CannotSlide) => break,
-                    Err(_) => break,
                 }
             }
         }
@@ -648,14 +865,29 @@ impl GlobalVerificationEngine {
         // Mark file as 100% scanned
         Self::report_progress(reporter_lock, &state, file_size);
 
-        // Compute file hashes and store them in metadata using a streaming hasher
-        // (avoid reading entire file into memory for large files).
-        Self::record_file_hashes(
-            file_path,
-            block_size,
-            self.skip_full_md5,
-            &mut state.scan_metadata,
-        );
+        // Finalize single-pass file hashes (draining any unread tail if Phase 2 stopped early).
+        if let Some(mut acc) = file_hasher {
+            let mut drain_ok = true;
+            if !at_eof {
+                loop {
+                    match file.read(buffer.as_mut_slice()) {
+                        Ok(0) => break,
+                        Ok(n) => acc.update_in_place(&buffer.as_slice()[..n]),
+                        Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            drain_ok = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if drain_ok {
+                let (hash_16k, hash_full, total_bytes) = acc.finalize_with_len();
+                state.scan_metadata.actual_file_hash = Some(hash_full);
+                state.scan_metadata.actual_file_hash_16k = Some(hash_16k);
+                state.scan_metadata.actual_file_size = Some(total_bytes);
+            }
+        }
 
         (local_block_map, state.scan_metadata)
     }
@@ -788,10 +1020,9 @@ impl GlobalVerificationEngine {
         use crate::checksum::{compute_block_checksums_padded, compute_crc32, compute_md5_only};
         use std::io::{Read, Seek};
 
-        let file_blocks = self.block_table.get_file_blocks(file_description.file_id);
-        let Some(first_block) = file_blocks
-            .into_iter()
-            .find(|entry| entry.position.block_number == 0)
+        let Some(first_block) = self
+            .block_table
+            .get_file_block_ref(file_description.file_id, 0)
         else {
             return file_description.file_length == 0;
         };
@@ -816,6 +1047,52 @@ impl GlobalVerificationEngine {
         first_block.checksums.md5_hash == md5_hash && first_block.checksums.crc32 == crc32
     }
 
+    #[inline]
+    fn record_single_block_match(
+        file_id: FileId,
+        block_number: u32,
+        md5_hash: Md5Hash,
+        crc32: Crc32Value,
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+    ) {
+        local_block_map
+            .entry((md5_hash, crc32))
+            .or_default()
+            .push((file_id, block_number));
+        state.record_block_found(file_id, block_number);
+    }
+
+    /// Insert all matching blocks from the global table into the local block map,
+    /// returning the first matched `(file_id, block_number)` to seed `suggested_next`.
+    fn insert_matching_blocks_returning_pos(
+        &self,
+        md5_hash: Md5Hash,
+        crc32: Crc32Value,
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+    ) -> Option<(FileId, u32)> {
+        let candidates = self.block_table.find_by_crc32(crc32)?;
+        for candidate in candidates {
+            if candidate.checksums.md5_hash == md5_hash {
+                let first_pos = (candidate.position.file_id, candidate.position.block_number);
+                for duplicate in candidate.iter_duplicates() {
+                    local_block_map
+                        .entry((md5_hash, crc32))
+                        .or_default()
+                        .push((duplicate.position.file_id, duplicate.position.block_number));
+
+                    state.record_block_found(
+                        duplicate.position.file_id,
+                        duplicate.position.block_number,
+                    );
+                }
+                return Some(first_pos);
+            }
+        }
+        None
+    }
+
     /// Insert all matching blocks from the global table into the local block map
     /// Returns whether at least one match was found
     fn insert_matching_blocks(
@@ -825,56 +1102,224 @@ impl GlobalVerificationEngine {
         local_block_map: &mut LocalBlockMap,
         state: &mut ScannerState,
     ) -> BlockMatchResult {
-        if let Some(candidates) = self.block_table.find_by_crc32(crc32) {
-            let mut found_any = false;
+        BlockMatchResult::from_bool(
+            self.insert_matching_blocks_returning_pos(md5_hash, crc32, local_block_map, state)
+                .is_some(),
+        )
+    }
 
-            for candidate in candidates {
-                if candidate.checksums.md5_hash == md5_hash {
-                    for duplicate in candidate.iter_duplicates() {
-                        local_block_map
-                            .entry((md5_hash, crc32))
-                            .or_default()
-                            .push((duplicate.position.file_id, duplicate.position.block_number));
+    /// Record a matched suggested block (handling duplicates) and advance `suggested_next`.
+    #[inline]
+    fn record_suggested_match<'a>(
+        &'a self,
+        mut suggested: SuggestedBlock<'a>,
+        expected_block_num: u32,
+        expected_ref: FileBlockRef,
+        md5_hash: Md5Hash,
+        crc32: Crc32Value,
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+    ) {
+        if expected_ref.has_duplicates {
+            self.insert_matching_blocks(md5_hash, crc32, local_block_map, state);
+        } else {
+            Self::record_single_block_match(
+                suggested.file_id,
+                expected_block_num,
+                md5_hash,
+                crc32,
+                local_block_map,
+                state,
+            );
+        }
+        suggested.advance();
+        *suggested_next = Some(suggested);
+    }
 
-                        // Record block discovery in state metadata
-                        state.record_block_found(
-                            duplicate.position.file_id,
-                            duplicate.position.block_number,
-                        );
-                    }
-                    found_any = true;
-                    break; // Only need to match once per unique checksum
+    /// Match already-computed `(md5_hash, crc32)` against `suggested_next` first,
+    /// falling back to `GlobalBlockTable::find_by_crc32` on miss.
+    #[inline]
+    fn match_checksums_with_hint<'a>(
+        &'a self,
+        md5_hash: Md5Hash,
+        crc32: Crc32Value,
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+    ) -> BlockMatchResult {
+        if let Some(suggested) = *suggested_next {
+            if let Some((expected_block_num, expected_ref)) = suggested.current() {
+                if crc32 == expected_ref.checksums.crc32
+                    && md5_hash == expected_ref.checksums.md5_hash
+                {
+                    self.record_suggested_match(
+                        suggested,
+                        expected_block_num,
+                        expected_ref,
+                        md5_hash,
+                        crc32,
+                        local_block_map,
+                        state,
+                        suggested_next,
+                    );
+                    return BlockMatchResult::Matched;
                 }
             }
+        }
 
-            BlockMatchResult::from_bool(found_any)
+        if let Some((matched_file_id, matched_block_num)) =
+            self.insert_matching_blocks_returning_pos(md5_hash, crc32, local_block_map, state)
+        {
+            *suggested_next = SuggestedBlock::from_file(
+                &self.block_table,
+                matched_file_id,
+                matched_block_num as usize + 1,
+            );
+            BlockMatchResult::Matched
         } else {
+            *suggested_next = None;
             BlockMatchResult::NotMatched
         }
     }
 
+    /// Check `crc32` against `suggested_next` first, then `GlobalBlockTable::find_by_crc32`,
+    /// computing MD5 only when CRC32 matches a candidate.
+    #[inline]
+    fn match_crc_then_md5_with_hint<'a>(
+        &'a self,
+        crc32: Crc32Value,
+        block_data: &[u8],
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+    ) -> BlockMatchResult {
+        use crate::checksum::compute_md5_only;
+
+        if let Some(suggested) = *suggested_next {
+            if let Some((expected_block_num, expected_ref)) = suggested.current() {
+                if crc32 == expected_ref.checksums.crc32 {
+                    let md5_hash = compute_md5_only(block_data);
+                    if md5_hash == expected_ref.checksums.md5_hash {
+                        self.record_suggested_match(
+                            suggested,
+                            expected_block_num,
+                            expected_ref,
+                            md5_hash,
+                            crc32,
+                            local_block_map,
+                            state,
+                            suggested_next,
+                        );
+                        return BlockMatchResult::Matched;
+                    }
+                    return self.match_checksums_with_hint(
+                        md5_hash,
+                        crc32,
+                        local_block_map,
+                        state,
+                        suggested_next,
+                    );
+                }
+            }
+        }
+
+        if self.block_table.find_by_crc32(crc32).is_some() {
+            let md5_hash = compute_md5_only(block_data);
+            if let Some((matched_file_id, matched_block_num)) =
+                self.insert_matching_blocks_returning_pos(md5_hash, crc32, local_block_map, state)
+            {
+                *suggested_next = SuggestedBlock::from_file(
+                    &self.block_table,
+                    matched_file_id,
+                    matched_block_num as usize + 1,
+                );
+                return BlockMatchResult::Matched;
+            }
+        }
+
+        *suggested_next = None;
+        BlockMatchResult::NotMatched
+    }
+
+    /// Match an aligned block in Phase 1, checking `suggested_next` before probing `FxHashMap`
+    /// and updating `file_hasher` in the same pass while data stays hot in L1 cache.
+    fn try_match_aligned_block<'a>(
+        &'a self,
+        block_data: &[u8],
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+        file_hasher: Option<&mut crate::checksum::HashAccumulator>,
+    ) -> (BlockMatchResult, Crc32Value) {
+        use crate::checksum::compute_crc32;
+
+        let has_suggestion = suggested_next.and_then(|s| s.current()).is_some();
+        if let Some(acc) = file_hasher {
+            if has_suggestion {
+                let (md5_hash, crc32) = compute_block_and_file_hashes(block_data, acc);
+                let result = self.match_checksums_with_hint(
+                    md5_hash,
+                    crc32,
+                    local_block_map,
+                    state,
+                    suggested_next,
+                );
+                return (result, crc32);
+            }
+            let crc32 = compute_crc_and_update_file_hasher(block_data, acc);
+            let result = self.match_crc_then_md5_with_hint(
+                crc32,
+                block_data,
+                local_block_map,
+                state,
+                suggested_next,
+            );
+            return (result, crc32);
+        }
+
+        let crc32 = compute_crc32(block_data);
+        let result = self.match_crc_then_md5_with_hint(
+            crc32,
+            block_data,
+            local_block_map,
+            state,
+            suggested_next,
+        );
+        (result, crc32)
+    }
+
     /// Try to match a block of data against the global block table
     /// If found, insert all matching blocks into the local map
+    #[cfg(test)]
     fn try_match_and_insert_block(
         &self,
         block_data: &[u8],
         local_block_map: &mut LocalBlockMap,
         state: &mut ScannerState,
     ) -> BlockMatchResult {
-        use crate::checksum::{compute_crc32, compute_md5_only};
+        let mut suggested = None;
+        self.try_match_aligned_block(block_data, local_block_map, state, &mut suggested, None)
+            .0
+    }
 
-        let crc32 = compute_crc32(block_data);
+    /// Try to match a partial block (with zero-padding) checking `suggested_next` first.
+    fn try_match_partial_block_with_hint<'a>(
+        &'a self,
+        partial_data: &[u8],
+        block_size: usize,
+        local_block_map: &mut LocalBlockMap,
+        state: &mut ScannerState,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+    ) -> BlockMatchResult {
+        use crate::checksum::compute_block_checksums_padded;
 
-        // Fast CRC32 lookup - only compute expensive MD5 if CRC matches
-        if self.block_table.find_by_crc32(crc32).is_some() {
-            let md5_hash = compute_md5_only(block_data);
-            self.insert_matching_blocks(md5_hash, crc32, local_block_map, state)
-        } else {
-            BlockMatchResult::NotMatched
-        }
+        let (md5_hash, crc32) = compute_block_checksums_padded(partial_data, block_size);
+        self.match_checksums_with_hint(md5_hash, crc32, local_block_map, state, suggested_next)
     }
 
     /// Try to match a partial block (with padding) against the global block table
+    #[cfg(test)]
     fn try_match_and_insert_partial_block(
         &self,
         partial_data: &[u8],
@@ -882,18 +1327,24 @@ impl GlobalVerificationEngine {
         local_block_map: &mut LocalBlockMap,
         state: &mut ScannerState,
     ) -> BlockMatchResult {
-        use crate::checksum::compute_block_checksums_padded;
-
-        let (md5_hash, crc32) = compute_block_checksums_padded(partial_data, block_size);
-        self.insert_matching_blocks(md5_hash, crc32, local_block_map, state)
+        let mut suggested = None;
+        self.try_match_partial_block_with_hint(
+            partial_data,
+            block_size,
+            local_block_map,
+            state,
+            &mut suggested,
+        )
     }
 
-    /// Slide the buffer window forward and read more data from the file
-    fn slide_buffer_window<F: std::io::Read>(
+    /// Slide the buffer window forward, read more data from `file`, and optionally
+    /// feed the newly read bytes into `file_hasher`.
+    fn slide_buffer_window_with_hasher<F: std::io::Read>(
         file: &mut F,
         buffer: &mut crate::verify::types::ScanBuffer,
         state: &mut crate::verify::scanner_state::ScannerState,
         block_size: crate::verify::types::BlockSize,
+        file_hasher: Option<&mut crate::checksum::HashAccumulator>,
     ) -> Result<BufferSlideResult, ()> {
         use crate::verify::types::BufferSize;
 
@@ -901,17 +1352,32 @@ impl GlobalVerificationEngine {
             return Ok(BufferSlideResult::CannotSlide);
         }
 
-        // Slide buffer and read more data
+        let bytes_to_keep = state.bytes_in_buffer.bytes_after_slide(block_size);
         let bytes_read = buffer
             .slide_and_read(file, state.bytes_in_buffer, block_size)
             .map_err(|_| ())?;
 
-        // Update state
-        let bytes_to_keep = state.bytes_in_buffer.bytes_after_slide(block_size);
+        if let Some(acc) = file_hasher {
+            if bytes_read > 0 {
+                acc.update_in_place(&buffer.as_slice()[bytes_to_keep..bytes_to_keep + bytes_read]);
+            }
+        }
+
         let new_buffer_size = BufferSize::from_slide(bytes_to_keep, bytes_read);
         state.slide_window(block_size, new_buffer_size);
 
         Ok(BufferSlideResult::Success)
+    }
+
+    /// Slide the buffer window forward and read more data from the file
+    #[cfg(test)]
+    fn slide_buffer_window<F: std::io::Read>(
+        file: &mut F,
+        buffer: &mut crate::verify::types::ScanBuffer,
+        state: &mut crate::verify::scanner_state::ScannerState,
+        block_size: crate::verify::types::BlockSize,
+    ) -> Result<BufferSlideResult, ()> {
+        Self::slide_buffer_window_with_hasher(file, buffer, state, block_size, None)
     }
 
     /// Report scanning progress to the reporter
@@ -926,8 +1392,35 @@ impl GlobalVerificationEngine {
         }
     }
 
+    /// Scan a single block position, checking `suggested_next` before probing `FxHashMap`.
+    fn scan_block_position_with_hint<'a>(
+        &'a self,
+        buffer: &crate::verify::types::ScanBuffer,
+        state: &mut crate::verify::scanner_state::ScannerState,
+        block_size: crate::verify::types::BlockSize,
+        local_block_map: &mut LocalBlockMap,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+    ) -> ScanAction {
+        use crate::checksum::compute_crc32;
+
+        let block_data = buffer.block_at(state.buffer_position, block_size);
+        let crc32 = state
+            .rolling_crc
+            .unwrap_or_else(|| compute_crc32(block_data));
+
+        if self
+            .match_crc_then_md5_with_hint(crc32, block_data, local_block_map, state, suggested_next)
+            .is_match()
+        {
+            ScanAction::SkipBlock
+        } else {
+            ScanAction::AdvanceOneByte
+        }
+    }
+
     /// Scan a single block position and determine action
     /// Returns SkipBlock if match found, AdvanceOneByte if no match
+    #[cfg(test)]
     fn scan_block_position(
         &self,
         buffer: &crate::verify::types::ScanBuffer,
@@ -935,34 +1428,20 @@ impl GlobalVerificationEngine {
         block_size: crate::verify::types::BlockSize,
         local_block_map: &mut LocalBlockMap,
     ) -> ScanAction {
-        use crate::checksum::compute_crc32;
-
-        let block_data = buffer.block_at(state.buffer_position, block_size);
-
-        // Use rolling CRC if we have it, otherwise compute fresh
-        let crc32 = state
-            .rolling_crc
-            .unwrap_or_else(|| compute_crc32(block_data));
-
-        // Fast CRC32 lookup in global table - only compute MD5 if CRC matches
-        let found_match = if self.block_table.find_by_crc32(crc32).is_some() {
-            let md5_hash = crate::checksum::compute_md5_only(block_data);
-            self.insert_matching_blocks(md5_hash, crc32, local_block_map, state)
-        } else {
-            BlockMatchResult::NotMatched
-        };
-
-        if found_match.is_match() {
-            ScanAction::SkipBlock
-        } else {
-            ScanAction::AdvanceOneByte
-        }
+        let mut suggested = None;
+        self.scan_block_position_with_hint(
+            buffer,
+            state,
+            block_size,
+            local_block_map,
+            &mut suggested,
+        )
     }
 
-    /// Scan aligned blocks at the start of a buffer (optimization for well-formed files)
-    /// Reference: par2cmdline-turbo/src/par2repairer.cpp:1702-1720 (checks aligned positions first)
-    /// This function does NOT advance buffer_position - it just tries aligned positions
-    /// The byte-by-byte scan will start from wherever this leaves off
+    /// Scan aligned blocks inside a single buffer, stopping at the first mismatch
+    /// and preserving `state.buffer_position` at the next unscanned offset so
+    /// Phase 2 never re-scans already matched blocks.
+    #[cfg(test)]
     fn scan_aligned_blocks(
         &self,
         buffer: &crate::verify::types::ScanBuffer,
@@ -976,19 +1455,24 @@ impl GlobalVerificationEngine {
 
         let bytes_in_buffer = state.bytes_in_buffer.as_usize();
         let block_size_usize = block_size.as_usize();
+        let mut suggested_next = None;
 
         // Generate aligned block positions (0, block_size, 2*block_size, ...)
         let mut pos = 0;
         while pos + block_size_usize <= bytes_in_buffer {
-            // Temporarily set buffer position for the scan
             state.buffer_position = crate::verify::types::BufferPosition::new(pos);
 
             let block_data =
                 buffer.block_at(crate::verify::types::BufferPosition::new(pos), block_size);
-            let matched = self.try_match_and_insert_block(block_data, local_block_map, state);
+            let (matched, _) = self.try_match_aligned_block(
+                block_data,
+                local_block_map,
+                state,
+                &mut suggested_next,
+                None,
+            );
 
             if !matched.is_match() {
-                // Stop at first non-match - this is where byte-by-byte scanning should start
                 state.buffer_position = crate::verify::types::BufferPosition::new(pos);
                 return;
             }
@@ -996,9 +1480,8 @@ impl GlobalVerificationEngine {
             pos += block_size_usize;
         }
 
-        // If we scanned all aligned positions, start byte-by-byte from position 0
-        // (we'll revisit these positions but with rolling CRC this time)
-        state.buffer_position = crate::verify::types::BufferPosition::zero();
+        // Preserve `pos` so fallback never re-scans aligned blocks that already matched.
+        state.buffer_position = crate::verify::types::BufferPosition::new(pos);
     }
 
     /// Scan byte-by-byte through the buffer using rolling CRC
@@ -1086,10 +1569,14 @@ impl GlobalVerificationEngine {
         let total_blocks = self.calculate_total_blocks(file_size);
         let mut blocks_available = BlockCount::zero();
         let mut damaged_blocks = Vec::new();
-        let file_blocks = self.block_table.get_file_blocks(file_id);
+        let file_blocks = self.block_table.file_block_slots(file_id);
 
         for block_number in total_blocks.iter_block_numbers() {
-            if let Some(expected_block) = file_blocks.get(block_number.as_usize()) {
+            if let Some(expected_block) = file_blocks
+                .and_then(|slots| slots.get(block_number.as_usize()))
+                .copied()
+                .flatten()
+            {
                 let checksum_key = (
                     expected_block.checksums.md5_hash,
                     expected_block.checksums.crc32,
@@ -1214,14 +1701,16 @@ impl GlobalVerificationEngine {
             // checksum is available in any location
             let mut blocks_available = BlockCount::zero();
             let mut damaged_blocks = Vec::new();
-            let file_blocks = self.block_table.get_file_blocks(file_description.file_id);
+            let file_blocks = self.block_table.file_block_slots(file_description.file_id);
 
             for block_num in 0..total_blocks.as_usize() {
                 let block_number = BlockNumber::new(block_num);
 
                 // Look for this block's checksum in our available blocks map
                 let is_available = file_blocks
-                    .get(block_num)
+                    .and_then(|slots| slots.get(block_num))
+                    .copied()
+                    .flatten()
                     .and_then(|expected_block| {
                         let checksum_key = (
                             expected_block.checksums.md5_hash,
@@ -3646,5 +4135,184 @@ mod tests {
         assert_eq!(results.files[0].status, FileStatus::Missing);
         assert_eq!(results.files[0].matched_path, None);
         assert_eq!(results.renamed_file_count, 0);
+    }
+
+    #[test]
+    fn test_scan_aligned_blocks_preserves_buffer_position_when_all_match() {
+        use crate::verify::global_table::GlobalBlockTableBuilder;
+        use crate::verify::scanner_state::ScannerState;
+        use crate::verify::types::{BlockSize, BufferPosition, ScanBuffer};
+
+        let block_size = BlockSize::new(1024);
+        let mut buffer = ScanBuffer::with_capacity(2048);
+        buffer.slice_mut(0..1024).fill(0x11);
+        buffer.slice_mut(1024..2048).fill(0x22);
+
+        let (md5_0, crc_0) = crate::checksum::compute_block_checksums(buffer.slice(0..1024));
+        let (md5_1, crc_1) = crate::checksum::compute_block_checksums(buffer.slice(1024..2048));
+
+        let mut builder = GlobalBlockTableBuilder::new(1024);
+        let file_id = FileId::new([9; 16]);
+        builder.add_file_blocks(file_id, &[(md5_0, crc_0), (md5_1, crc_1)]);
+        let block_table = builder.build();
+
+        let engine = GlobalVerificationEngine {
+            recovery_block_count: 0,
+            skip_full_md5: false,
+            data_skipping: false,
+            skip_leeway: 0,
+            block_table,
+            file_descriptions: HashMap::default(),
+            base_dir: std::path::PathBuf::from("."),
+            file_order: Vec::new(),
+            rename_only: false,
+        };
+
+        let mut state = ScannerState::new(2048);
+        let mut local_map = HashMap::default();
+        engine.scan_aligned_blocks(&buffer, &mut state, block_size, &mut local_map);
+
+        // Must stay at 2048 (not reset to 0) so Phase 2 never re-scans the first buffer.
+        assert_eq!(state.buffer_position, BufferPosition::new(2048));
+        assert_eq!(local_map.len(), 2);
+    }
+
+    #[test]
+    fn test_single_pass_verify_hashes_intact_partial_and_damaged_files() {
+        use crate::checksum::{
+            compute_block_checksums, compute_block_checksums_padded, FileCheckSummer,
+        };
+        use crate::reporters::SilentVerificationReporter;
+        use std::fs::File;
+        use std::io::Write;
+
+        let block_size = 4096usize;
+        // 5 distinct full blocks + 1234-byte partial final block (> 16 KiB to exercise both 16k and full MD5)
+        let data: Vec<u8> = (0..(5 * block_size + 1234))
+            .map(|i| ((i * 31 + (i / block_size) * 97 + 17) % 256) as u8)
+            .collect();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("single_pass.bin");
+        File::create(&file_path).unwrap().write_all(&data).unwrap();
+
+        let expected_hashes =
+            FileCheckSummer::new(file_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        let mut checksums = Vec::new();
+        for chunk in data.chunks(block_size) {
+            if chunk.len() == block_size {
+                checksums.push(compute_block_checksums(chunk));
+            } else {
+                checksums.push(compute_block_checksums_padded(chunk, block_size));
+            }
+        }
+
+        let file_id = FileId::new([11; 16]);
+        let mut file_desc = create_test_file_desc(file_id, data.len() as u64);
+        file_desc.file_name = b"single_pass.bin".to_vec();
+        file_desc.md5_hash = expected_hashes.hash_full;
+        file_desc.md5_16k = expected_hashes.hash_16k;
+
+        let packets = vec![
+            crate::Packet::Main(crate::packets::MainPacket {
+                length: 92,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([1; 16]),
+                slice_size: block_size as u64,
+                file_count: 1,
+                file_ids: vec![file_id],
+                non_recovery_file_ids: vec![],
+            }),
+            crate::Packet::FileDescription(file_desc),
+            crate::Packet::InputFileSliceChecksum(crate::packets::InputFileSliceChecksumPacket {
+                length: 64 + 16 + (checksums.len() * 20) as u64,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([1; 16]),
+                file_id,
+                slice_checksums: checksums,
+            }),
+        ];
+
+        let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
+        let reporter = SilentVerificationReporter;
+        let reporter_lock = Mutex::new(&reporter);
+
+        // 1. Intact file with trailing partial block
+        let (local_map, metadata) = engine.scan_single_file_with_progress(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            true,
+            &reporter_lock,
+        );
+        assert_eq!(local_map.len(), 6);
+        assert_eq!(metadata.actual_file_hash, Some(expected_hashes.hash_full));
+        assert_eq!(
+            metadata.actual_file_hash_16k,
+            Some(expected_hashes.hash_16k)
+        );
+        assert_eq!(metadata.actual_file_size, Some(data.len() as u64));
+
+        // 2. Skip-full-MD5 mode leaves file hashes unset
+        let (_, skipped_meta) = engine.scan_single_file_with_progress(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            false,
+            &reporter_lock,
+        );
+        assert_eq!(skipped_meta.actual_file_hash, None);
+        assert_eq!(skipped_meta.actual_file_hash_16k, None);
+
+        // 3. Mid-file corruption (block 1 corrupted -> Phase 1 falls back to Phase 2 at offset 4096)
+        //    plus trailing appended garbage bytes beyond expected file_length
+        let mut damaged = data.clone();
+        damaged[block_size + 100] ^= 0xFF;
+        damaged.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF, 0x42]);
+        File::create(&file_path)
+            .unwrap()
+            .write_all(&damaged)
+            .unwrap();
+
+        let expected_damaged =
+            FileCheckSummer::new(file_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        let (damaged_map, damaged_meta) = engine.scan_single_file_with_progress(
+            &file_path,
+            FileSize::new(data.len() as u64),
+            Some(file_id),
+            true,
+            &reporter_lock,
+        );
+        // Blocks 0, 2, 3, 4 should all be found without duplicating block 0
+        assert!(damaged_map.len() >= 4);
+        assert_eq!(
+            damaged_meta
+                .found_blocks
+                .iter()
+                .filter(|&&(off, _, blk)| off == 0 && blk == 0)
+                .count(),
+            1,
+            "Block 0 must not be re-scanned on Phase 1 -> Phase 2 fallback"
+        );
+        assert_eq!(
+            damaged_meta.actual_file_hash,
+            Some(expected_damaged.hash_full)
+        );
+        assert_eq!(
+            damaged_meta.actual_file_hash_16k,
+            Some(expected_damaged.hash_16k)
+        );
+        assert_eq!(damaged_meta.actual_file_size, Some(damaged.len() as u64));
+
+        let full_results = engine.verify_recovery_set(&reporter, false);
+        assert_eq!(full_results.files[0].status, FileStatus::Corrupted);
     }
 }

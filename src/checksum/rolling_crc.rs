@@ -68,9 +68,10 @@ const CRC_POLYNOMIAL: u32 = 0xEDB88320;
 
 /// GF(2^32) multiplication for CRC polynomial field
 /// This matches par2cmdline-turbo's GF32Multiply function exactly
-fn gf32_multiply(mut a: u32, mut b: u32, polynomial: u32) -> u32 {
+const fn gf32_multiply(mut a: u32, mut b: u32, polynomial: u32) -> u32 {
     let mut product = 0u32;
-    for _ in 0..31 {
+    let mut i = 0;
+    while i < 31 {
         // NEGATE32(b >> 31) - if high bit set, all 1s, else all 0s
         let mask = (b as i32 >> 31) as u32; // Sign extension
         product ^= mask & a;
@@ -80,6 +81,7 @@ fn gf32_multiply(mut a: u32, mut b: u32, polynomial: u32) -> u32 {
         a = (a >> 1) ^ (polynomial & low_bit_mask);
 
         b <<= 1;
+        i += 1;
     }
     // Final iteration
     let mask = (b as i32 >> 31) as u32;
@@ -87,28 +89,55 @@ fn gf32_multiply(mut a: u32, mut b: u32, polynomial: u32) -> u32 {
     product
 }
 
+const fn generate_exp8_powers() -> [u32; 32] {
+    let mut power = [0u32; 32];
+    let mut k = 0x80000000u32 >> 1;
+    let mut i = 0u32;
+    while i < 32 {
+        power[((i.wrapping_sub(3)) & 31) as usize] = k;
+        k = gf32_multiply(k, k, CRC_POLYNOMIAL);
+        i += 1;
+    }
+    power
+}
+
+const CRC_EXP8_POWERS: [u32; 32] = generate_exp8_powers();
+
 /// Compute 2^(8n) in CRC's Galois Field
 /// This matches par2cmdline-turbo's CRCExp8 function
 fn crc_exp8(mut n: u64) -> u32 {
-    // Build power table (matching crc32table::power[] generation)
-    let mut power = [0u32; 32];
-    let mut k = 0x80000000u32 >> 1;
-    for i in 0u32..32 {
-        power[((i.wrapping_sub(3)) & 31) as usize] = k;
-        k = gf32_multiply(k, k, CRC_POLYNOMIAL);
-    }
-
     let mut result = 0x80000000u32;
     let mut power_idx = 0;
     n %= 0xffffffff;
     while n != 0 {
         if n & 1 != 0 {
-            result = gf32_multiply(result, power[power_idx], CRC_POLYNOMIAL);
+            result = gf32_multiply(result, CRC_EXP8_POWERS[power_idx], CRC_POLYNOMIAL);
         }
         n >>= 1;
         power_idx = (power_idx + 1) & 31;
     }
     result
+}
+
+/// Extend a standard IEEE CRC32 checksum by `zero_pad` trailing zero bytes
+/// using O(log zero_pad) GF(2^32) exponentiation with zero heap allocation.
+#[inline]
+pub fn crc_zero_pad(crc: u32, zero_pad: usize) -> u32 {
+    if zero_pad == 0 {
+        return crc;
+    }
+
+    let mut raw = crc ^ 0xFFFF_FFFF;
+    let mut n = (zero_pad as u64) % 0xFFFF_FFFF;
+    let mut power_idx = 0usize;
+    while n != 0 {
+        if n & 1 != 0 {
+            raw = gf32_multiply(raw, CRC_EXP8_POWERS[power_idx], CRC_POLYNOMIAL);
+        }
+        n >>= 1;
+        power_idx = (power_idx + 1) & 31;
+    }
+    raw ^ 0xFFFF_FFFF
 }
 
 /// Precomputed table for rolling CRC32 window
@@ -136,10 +165,13 @@ impl RollingCrcTable {
     /// 2. Multiply by x^(8*(window_size-1)) in the CRC polynomial field
     ///    This simulates shifting the byte from the end to the beginning of the window
     pub fn new(window_size: usize) -> Self {
+        let coeff = crc_exp8(window_size as u64);
+        let mask = compute_window_base_mask(coeff);
         let mut table = [0u32; 256];
 
         for byte_value in 0..=255u8 {
-            table[byte_value as usize] = compute_window_mask(window_size, byte_value);
+            table[byte_value as usize] =
+                gf32_multiply(CRC_TABLE[byte_value as usize], coeff, CRC_POLYNOMIAL) ^ mask;
         }
 
         RollingCrcTable { table, window_size }
@@ -219,38 +251,19 @@ impl RollingCrcTable {
     }
 }
 
-/// Compute the window mask for a single byte value
+/// Compute the window base mask shared across all 256 byte values.
 ///
-/// This matches par2cmdline-turbo's GenerateWindowTable exactly:
+/// Matches par2cmdline-turbo's GenerateWindowTable:
 /// ```cpp
-/// void GenerateWindowTable(u64 window, u32 (&target)[256])
-/// {
-///   u32 coeff = CRCExp8(window);
-///   u32 mask = GF32Multiply(~0, coeff, ccitttable.polynom);
-///   mask = GF32Multiply(mask, 0x80800000, ccitttable.polynom);
-///   mask ^= ~0;
-///   
-///   for (i16 i=0; i<=255; i++)
-///   {
-///     target[i] = GF32Multiply(ccitttable.table[i], coeff, ccitttable.polynom) ^ mask;
-///   }
-/// }
+/// u32 coeff = CRCExp8(window);
+/// u32 mask = GF32Multiply(~0, coeff, ccitttable.polynom);
+/// mask = GF32Multiply(mask, 0x80800000, ccitttable.polynom);
+/// mask ^= ~0;
 /// ```
-fn compute_window_mask(window_size: usize, byte_value: u8) -> u32 {
-    // Window coefficient: x^(8*window_size) in GF(2^32)
-    let coeff = crc_exp8(window_size as u64);
-
-    // Extend initial CRC (~0) by window_size bytes
+fn compute_window_base_mask(coeff: u32) -> u32 {
     let mut mask = gf32_multiply(0xFFFFFFFF, coeff, CRC_POLYNOMIAL);
-
-    // Multiply by magic constant
     mask = gf32_multiply(mask, 0x80800000, CRC_POLYNOMIAL);
-
-    // Invert to save doing it later
-    mask ^= 0xFFFFFFFF;
-
-    // Compute table entry for this byte value
-    gf32_multiply(CRC_TABLE[byte_value as usize], coeff, CRC_POLYNOMIAL) ^ mask
+    mask ^ 0xFFFFFFFF
 }
 
 #[cfg(test)]
@@ -336,5 +349,48 @@ mod tests {
                 assert_eq!(crc, expected, "Size {}, step {}", size, i + 1);
             }
         }
+    }
+
+    #[test]
+    fn test_crc_zero_pad_matches_naive_crc32fast() {
+        let payloads: &[&[u8]] = &[
+            b"",
+            b"a",
+            b"hello world",
+            &[0x00; 17],
+            &[0xFF; 64],
+            &[0xA5; 1000],
+        ];
+        let pad_lengths = [
+            0usize, 1, 2, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 255, 256, 1023, 1024,
+            4095, 4096, 4097, 16384, 134220,
+        ];
+
+        for &payload in payloads {
+            let base_crc = compute_crc_standard(payload);
+            for &pad in &pad_lengths {
+                let mut padded = Vec::with_capacity(payload.len() + pad);
+                padded.extend_from_slice(payload);
+                padded.resize(payload.len() + pad, 0u8);
+
+                let expected = compute_crc_standard(&padded);
+                let actual = crc_zero_pad(base_crc, pad);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "crc_zero_pad mismatch for payload len {} and pad {}",
+                    payload.len(),
+                    pad
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_crc_zero_pad_is_additive() {
+        let base_crc = compute_crc_standard(b"additive zero padding check");
+        let split = crc_zero_pad(crc_zero_pad(base_crc, 123_456), 987_654);
+        let combined = crc_zero_pad(base_crc, 123_456 + 987_654);
+        assert_eq!(split, combined);
     }
 }

@@ -176,28 +176,13 @@ impl RecoverySlicePacket {
     /// // assert!(packet.verify(), "MD5 verification failed for RecoverySlicePacket");
     /// ```
     pub fn verify(&self) -> bool {
-        if self.length < 64 {
+        use md5::Digest;
+
+        if self.length < 68 {
             println!("Invalid packet length: {}", self.length);
             return false;
         }
-        let mut data = Vec::new();
-        data.extend_from_slice(self.set_id.as_bytes());
-        data.extend_from_slice(TYPE_OF_PACKET);
-        data.extend_from_slice(&self.exponent.to_le_bytes());
-        data.extend_from_slice(&self.recovery_data);
-        let computed_md5 = crate::checksum::compute_md5_bytes(&data);
-        if computed_md5 != *self.md5.as_bytes() {
-            return false;
-        }
-
-        // Check that BinWrite output matches the packet length
-        let mut buffer = std::io::Cursor::new(Vec::new());
-        if self.write_le(&mut buffer).is_err() {
-            println!("Failed to serialize packet");
-            return false;
-        }
-
-        let serialized_length = buffer.get_ref().len() as u64;
+        let serialized_length = 68u64.saturating_add(self.recovery_data.len() as u64);
         if serialized_length != self.length {
             println!(
                 "Serialized length mismatch: expected {}, got {}",
@@ -206,7 +191,13 @@ impl RecoverySlicePacket {
             return false;
         }
 
-        true
+        let mut hasher = crate::checksum::new_md5_hasher();
+        hasher.update(self.set_id.as_bytes());
+        hasher.update(TYPE_OF_PACKET);
+        hasher.update(self.exponent.to_le_bytes());
+        hasher.update(&self.recovery_data);
+        let computed_md5: [u8; 16] = hasher.finalize().into();
+        computed_md5 == *self.md5.as_bytes()
     }
 }
 
