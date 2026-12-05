@@ -1086,4 +1086,64 @@ mod tests {
             assert_eq!(actual, expected, "batch mul_add mismatch for len={len}");
         }
     }
+
+    #[test]
+    fn bitsliced_m4ri_mul_add_matches_reference_across_batch_lens() {
+        let isa = BitSliceIsa::detect();
+        let output_count = M4RI_MIN_OUTPUTS + 4; // 12 outputs -> exercises M4RI fast path
+        let tile_len = TILE_BYTES;
+
+        for batch_len in [1usize, 2, 6, 7, 8, 9, 12, 15, 16] {
+            let inputs: Vec<Vec<u8>> = (0..batch_len)
+                .map(|slot| {
+                    (0..tile_len)
+                        .map(|i| ((i * 31 + slot * 53 + 11) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+
+            let mut slab = vec![0u64; TILE_PLANE_WORDS * SLAB_PLANES];
+            for (slot, src) in inputs.iter().enumerate() {
+                prepare_input_slot(src, &mut slab, slot, isa);
+            }
+
+            let mut schedules = Vec::with_capacity(output_count);
+            let mut expected_outputs = Vec::with_capacity(output_count);
+            for out_idx in 0..output_count {
+                let coeffs: Vec<u16> = (0..batch_len)
+                    .map(|slot| match (out_idx + slot) % 7 {
+                        0 => 0,
+                        1 => 1,
+                        _ => (((out_idx * 97 + slot * 251 + 17) & 0xFFFF) as u16).max(2),
+                    })
+                    .collect();
+                schedules.push(BatchXorSchedule::from_coeffs(&coeffs));
+
+                let mut expected = vec![0u8; tile_len];
+                for (input, &coeff) in inputs.iter().zip(&coeffs) {
+                    let tbl = build_split_mul_table(Galois16::new(coeff));
+                    process_slice_multiply_add(input, &mut expected, &tbl);
+                }
+                expected_outputs.push(expected);
+            }
+
+            let mut out_tiles = vec![0u64; output_count * TILE_TOTAL_WORDS];
+            mul_add_tile_all_outputs(&schedules, &slab, TILE_PLANE_WORDS, &mut out_tiles, isa);
+
+            for (out_idx, expected) in expected_outputs.iter().enumerate() {
+                let start = out_idx * TILE_TOTAL_WORDS;
+                let mut actual = vec![0u8; tile_len];
+                finish_tile_bitsliced(
+                    &out_tiles[start..start + TILE_TOTAL_WORDS],
+                    &mut actual,
+                    TILE_PLANE_WORDS,
+                    isa,
+                );
+                assert_eq!(
+                    actual, *expected,
+                    "M4RI mismatch for batch_len={batch_len}, out_idx={out_idx}"
+                );
+            }
+        }
+    }
 }

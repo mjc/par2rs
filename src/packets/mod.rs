@@ -394,8 +394,7 @@ fn find_next_magic_in_file(
     let mut carry = 0usize;
 
     while offset < file_len {
-        let remaining = (file_len - offset) as usize;
-        let to_read = remaining.min(SCAN_CHUNK - carry);
+        let to_read = (file_len - offset).min((SCAN_CHUNK - carry) as u64) as usize;
         if to_read == 0 {
             break;
         }
@@ -429,24 +428,24 @@ fn validate_pending_recovery_packet_unix(
     hasher.update(pending.hashed_header);
 
     let mut offset = pending.header_offset + MIN_PACKET_SIZE;
-    let mut remaining = (pending.length - MIN_PACKET_SIZE) as usize;
+    let mut remaining = pending.length - MIN_PACKET_SIZE;
     while remaining > 0 {
-        let to_read = remaining.min(scratch.len());
+        let to_read = remaining.min(scratch.len() as u64) as usize;
         if file.read_exact_at(&mut scratch[..to_read], offset).is_err() {
             return false;
         }
         hasher.update(&scratch[..to_read]);
         offset += to_read as u64;
-        remaining -= to_read;
+        remaining -= to_read as u64;
     }
 
     let computed_md5: [u8; 16] = hasher.finalize().into();
     computed_md5 == pending.expected_md5
 }
 
-#[cfg(not(unix))]
-fn validate_pending_recovery_packet_seek(
-    file: &mut std::fs::File,
+#[cfg(not(any(unix, windows)))]
+fn validate_pending_recovery_packet_seek<R: Read + Seek>(
+    file: &mut R,
     pending: &PendingRecoveryPacket,
     scratch: &mut [u8],
 ) -> bool {
@@ -462,14 +461,14 @@ fn validate_pending_recovery_packet_seek(
     let mut hasher = crate::checksum::new_md5_hasher();
     hasher.update(pending.hashed_header);
 
-    let mut remaining = (pending.length - MIN_PACKET_SIZE) as usize;
+    let mut remaining = pending.length - MIN_PACKET_SIZE;
     while remaining > 0 {
-        let to_read = remaining.min(scratch.len());
+        let to_read = remaining.min(scratch.len() as u64) as usize;
         if file.read_exact(&mut scratch[..to_read]).is_err() {
             return false;
         }
         hasher.update(&scratch[..to_read]);
-        remaining -= to_read;
+        remaining -= to_read as u64;
     }
 
     let computed_md5: [u8; 16] = hasher.finalize().into();
@@ -493,14 +492,69 @@ fn validate_pending_recovery_packets_parallel(
         .sum()
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn validate_pending_recovery_packet_windows(
+    file: &std::fs::File,
+    pending: &PendingRecoveryPacket,
+    scratch: &mut [u8],
+) -> bool {
+    use md5::Digest;
+    use std::os::windows::fs::FileExt;
+
+    let mut hasher = crate::checksum::new_md5_hasher();
+    hasher.update(pending.hashed_header);
+
+    let mut offset = pending.header_offset + MIN_PACKET_SIZE;
+    let mut remaining = pending.length - MIN_PACKET_SIZE;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len() as u64) as usize;
+        let mut filled = 0usize;
+        while filled < to_read {
+            match file.seek_read(&mut scratch[filled..to_read], offset + filled as u64) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => filled += n,
+            }
+        }
+        hasher.update(&scratch[..to_read]);
+        offset += to_read as u64;
+        remaining -= to_read as u64;
+    }
+
+    let computed_md5: [u8; 16] = hasher.finalize().into();
+    computed_md5 == pending.expected_md5
+}
+
+#[cfg(windows)]
 fn validate_pending_recovery_packets_parallel(
-    path: &std::path::Path,
-    _file: &std::fs::File,
+    _path: &std::path::Path,
+    file: &std::fs::File,
     pending: &[PendingRecoveryPacket],
 ) -> usize {
     use rayon::prelude::*;
 
+    pending
+        .par_iter()
+        .map_init(
+            || vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE],
+            |scratch, item| {
+                usize::from(validate_pending_recovery_packet_windows(
+                    file, item, scratch,
+                ))
+            },
+        )
+        .sum()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn validate_pending_recovery_packets_parallel(
+    path: &std::path::Path,
+    file: &std::fs::File,
+    pending: &[PendingRecoveryPacket],
+) -> usize {
+    use rayon::prelude::*;
+    use std::sync::Mutex;
+
+    let fallback_file = Mutex::new(file);
     pending
         .par_iter()
         .map_init(
@@ -511,10 +565,22 @@ fn validate_pending_recovery_packets_parallel(
                 )
             },
             |(file_opt, scratch), item| {
-                let Some(file) = file_opt.as_mut() else {
-                    return 0;
-                };
-                usize::from(validate_pending_recovery_packet_seek(file, item, scratch))
+                if let Some(worker_file) = file_opt.as_mut() {
+                    return usize::from(validate_pending_recovery_packet_seek(
+                        worker_file,
+                        item,
+                        scratch,
+                    ));
+                }
+                let mut shared = fallback_file
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut file_ref = &**shared;
+                usize::from(validate_pending_recovery_packet_seek(
+                    &mut file_ref,
+                    item,
+                    scratch,
+                ))
             },
         )
         .sum()

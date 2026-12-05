@@ -61,7 +61,11 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
 
     #[inline]
-    fn contains_key(&self, key: &K) -> bool {
+    fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         self.map.contains_key(key)
     }
 
@@ -105,7 +109,11 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     }
 
     #[inline]
-    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+    fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
         let &idx = self.map.get(key)?;
         self.move_to_front(idx);
         Some(&mut self.nodes[idx].value)
@@ -331,11 +339,10 @@ impl ChunkedSliceProvider {
         file_handles: &'a mut LruCache<PathBuf, CachedReader>,
         path: &Path,
     ) -> Result<&'a mut CachedReader> {
-        let key = path.to_path_buf();
-        if !file_handles.contains_key(&key) {
+        if !file_handles.contains_key(path) {
             let file = slice_provider_open(path)?;
             file_handles.insert(
-                key.clone(),
+                path.to_path_buf(),
                 CachedReader {
                     reader: BufReader::new(file),
                     pos: Some(0),
@@ -343,7 +350,7 @@ impl ChunkedSliceProvider {
             );
         }
         Ok(file_handles
-            .get_mut(&key)
+            .get_mut(path)
             .expect("inserted reader must exist in cache"))
     }
 
@@ -389,8 +396,13 @@ impl ChunkedSliceProvider {
         let logical_size = location.logical_size.as_usize();
         let actual_size = location.actual_size.as_usize();
 
-        for i in 0..prefetch_count {
-            let offset = start_offset + (i * chunk_size);
+        for i in 0usize..prefetch_count {
+            let Some(offset) = i
+                .checked_mul(chunk_size)
+                .and_then(|delta| start_offset.checked_add(delta))
+            else {
+                break;
+            };
             if offset >= actual_size || chunk_cache.contains_key(&(slice_index, offset)) {
                 continue;
             }
@@ -460,15 +472,17 @@ impl SliceProvider for ChunkedSliceProvider {
 
         if !single_chunk_mode {
             self.chunk_cache.insert(cache_key, buffer.clone());
-            Self::prefetch_chunks(
-                &mut self.chunk_cache,
-                &mut self.file_handles,
-                self.max_cache_size,
-                slice_index,
-                chunk_offset + chunk_size,
-                chunk_size,
-                location,
-            )?;
+            if let Some(next_offset) = chunk_offset.checked_add(chunk_size) {
+                Self::prefetch_chunks(
+                    &mut self.chunk_cache,
+                    &mut self.file_handles,
+                    self.max_cache_size,
+                    slice_index,
+                    next_offset,
+                    chunk_size,
+                    location,
+                )?;
+            }
         }
 
         Ok(ChunkData::new(buffer))
@@ -598,6 +612,8 @@ impl SliceProvider for ChunkedSliceProvider {
 pub struct RecoverySliceProvider {
     /// Map of recovery slice index to metadata (lazy loading)
     recovery_metadata: HashMap<usize, RecoverySliceMetadata>,
+    /// Session-scoped bounded handle cache so open `.par2` handles close on drop
+    handle_cache: crate::repair::recovery_loader::FileHandleCache,
 }
 
 impl RecoverySliceProvider {
@@ -605,12 +621,50 @@ impl RecoverySliceProvider {
     pub fn new(_slice_size: usize) -> Self {
         RecoverySliceProvider {
             recovery_metadata: HashMap::default(),
+            handle_cache: crate::repair::recovery_loader::FileHandleCache::new(),
         }
     }
 
     /// Add recovery slice metadata for lazy loading
     pub fn add_recovery_metadata(&mut self, exponent: usize, metadata: RecoverySliceMetadata) {
         self.recovery_metadata.insert(exponent, metadata);
+    }
+
+    /// Read recovery slice data for a specific chunk directly into a caller-provided buffer.
+    pub fn read_recovery_chunk_into(
+        &self,
+        exponent: usize,
+        chunk_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<usize> {
+        let metadata = self
+            .recovery_metadata
+            .get(&exponent)
+            .ok_or(SliceProviderError::RecoverySliceNotFound { exponent })?;
+
+        let data_size = metadata.data_size();
+        if chunk_offset >= data_size {
+            return Ok(0);
+        }
+
+        let bytes_to_read = (data_size - chunk_offset).min(dst.len());
+        if let Some((path, data_offset)) = metadata.file_source() {
+            let absolute_offset = data_offset + chunk_offset as u64;
+            self.handle_cache
+                .read_exact(path, absolute_offset, &mut dst[..bytes_to_read])
+                .map_err(|e| SliceProviderError::RecoveryChunkLoadError {
+                    offset: chunk_offset,
+                    source: e,
+                })?;
+            Ok(bytes_to_read)
+        } else {
+            metadata
+                .load_chunk_into(chunk_offset, &mut dst[..bytes_to_read])
+                .map_err(|e| SliceProviderError::RecoveryChunkLoadError {
+                    offset: chunk_offset,
+                    source: e,
+                })
+        }
     }
 
     /// Get recovery slice data for a specific chunk (loads from disk on-demand)
@@ -620,19 +674,20 @@ impl RecoverySliceProvider {
         chunk_offset: usize,
         chunk_size: usize,
     ) -> Result<ChunkData> {
-        // Load only the requested chunk from disk (memory-efficient!)
         let metadata = self
             .recovery_metadata
             .get(&exponent)
             .ok_or(SliceProviderError::RecoverySliceNotFound { exponent })?;
 
-        let chunk = metadata.load_chunk(chunk_offset, chunk_size).map_err(|e| {
-            SliceProviderError::RecoveryChunkLoadError {
-                offset: chunk_offset,
-                source: e,
-            }
-        })?;
+        let data_size = metadata.data_size();
+        if chunk_offset >= data_size {
+            return Ok(ChunkData::new(Vec::new()));
+        }
 
+        let bytes_to_read = (data_size - chunk_offset).min(chunk_size);
+        let mut chunk = crate::reed_solomon::alloc_aligned_vec(bytes_to_read);
+        let read = self.read_recovery_chunk_into(exponent, chunk_offset, &mut chunk)?;
+        chunk.truncate(read);
         Ok(ChunkData::new(chunk))
     }
 

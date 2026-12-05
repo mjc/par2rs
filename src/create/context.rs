@@ -168,19 +168,27 @@ fn encode_and_hash_files(
             chunk_size,
         );
         let mut recovery_blocks = backend.recovery_blocks(block_size as usize);
-        let batch_cap = backend.batch_capacity().max(1);
+        let batch_cap = backend
+            .batch_capacity()
+            .min(source_block_count as usize)
+            .max(1);
+        let needs_double_buffer = (source_block_count as usize) > batch_cap;
         let mut cur_batch: Vec<BatchInputSlot> = (0..batch_cap)
             .map(|_| BatchInputSlot {
                 source_idx: 0,
                 data: AlignedVec::new_zeroed(chunk_size),
             })
             .collect();
-        let mut next_batch: Vec<BatchInputSlot> = (0..batch_cap)
-            .map(|_| BatchInputSlot {
-                source_idx: 0,
-                data: AlignedVec::new_zeroed(chunk_size),
-            })
-            .collect();
+        let mut next_batch: Vec<BatchInputSlot> = if needs_double_buffer {
+            (0..batch_cap)
+                .map(|_| BatchInputSlot {
+                    source_idx: 0,
+                    data: AlignedVec::new_zeroed(chunk_size),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // Main chunk loop
         let mut block_offset = 0u64;
@@ -269,27 +277,45 @@ fn encode_and_hash_files(
                 let active_slots = &cur_batch[..cur_len];
                 let md5_slice = &mut block_md5_states[base_idx..base_idx + cur_len];
                 let crc_slice = &mut block_crc32_states[base_idx..base_idx + cur_len];
-                let (next_res, ((), ())) = rayon::join(
-                    || fill_batch(&mut next_batch),
-                    || {
-                        rayon::join(
-                            || {
-                                md5_slice
-                                    .par_iter_mut()
-                                    .zip(crc_slice.par_iter_mut())
-                                    .zip(active_slots.par_iter())
-                                    .for_each(|((md5, crc), slot)| {
-                                        let data = &slot.data[..chunk_len];
-                                        md5.update(data);
-                                        crc.update(data);
-                                    });
-                            },
-                            || backend.process_batch_slots(active_slots),
-                        )
-                    },
-                );
-                cur_len = next_res?;
-                std::mem::swap(&mut cur_batch, &mut next_batch);
+                if needs_double_buffer {
+                    let (next_res, ((), ())) = rayon::join(
+                        || fill_batch(&mut next_batch),
+                        || {
+                            rayon::join(
+                                || {
+                                    md5_slice
+                                        .par_iter_mut()
+                                        .zip(crc_slice.par_iter_mut())
+                                        .zip(active_slots.par_iter())
+                                        .for_each(|((md5, crc), slot)| {
+                                            let data = &slot.data[..chunk_len];
+                                            md5.update(data);
+                                            crc.update(data);
+                                        });
+                                },
+                                || backend.process_batch_slots(active_slots),
+                            )
+                        },
+                    );
+                    cur_len = next_res?;
+                    std::mem::swap(&mut cur_batch, &mut next_batch);
+                } else {
+                    rayon::join(
+                        || {
+                            md5_slice
+                                .par_iter_mut()
+                                .zip(crc_slice.par_iter_mut())
+                                .zip(active_slots.par_iter())
+                                .for_each(|((md5, crc), slot)| {
+                                    let data = &slot.data[..chunk_len];
+                                    md5.update(data);
+                                    crc.update(data);
+                                });
+                        },
+                        || backend.process_batch_slots(active_slots),
+                    );
+                    cur_len = 0;
+                }
             }
 
             backend.finish_chunk(&mut recovery_blocks, block_size as usize);

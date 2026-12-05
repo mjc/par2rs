@@ -69,6 +69,16 @@ impl RecoverySliceMetadata {
         self.loader.load_chunk(chunk_offset, chunk_size)
     }
 
+    /// Read a chunk of recovery data directly into a caller-provided buffer.
+    pub fn load_chunk_into(&self, chunk_offset: usize, dst: &mut [u8]) -> std::io::Result<usize> {
+        self.loader.load_chunk_into(chunk_offset, dst)
+    }
+
+    /// Return the underlying `(file_path, data_offset)` when backed by a filesystem loader.
+    pub(crate) fn file_source(&self) -> Option<(&std::path::Path, u64)> {
+        self.loader.file_source()
+    }
+
     /// Get the size of the recovery data
     pub fn data_size(&self) -> usize {
         self.loader.data_size()

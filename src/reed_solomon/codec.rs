@@ -1779,12 +1779,13 @@ impl ReconstructionEngine {
                     if !prepared.source_nonzero[eq_idx] {
                         continue;
                     }
-                    let recovery_chunk = match recovery_provider.get_recovery_chunk(
+                    let dst = &mut scratch[..current_chunk_size];
+                    let valid_bytes = match recovery_provider.read_recovery_chunk_into(
                         recovery_slice.exponent as usize,
                         chunk_offset,
-                        current_chunk_size,
+                        dst,
                     ) {
-                        Ok(chunk) => chunk,
+                        Ok(bytes) => bytes,
                         Err(e) => {
                             return ReconstructionResult {
                                 success: false,
@@ -1797,14 +1798,10 @@ impl ReconstructionEngine {
                         }
                     };
 
-                    if recovery_chunk.data.len() == current_chunk_size {
-                        backend.add_input(eq_idx, &recovery_chunk.data);
-                    } else {
-                        let copy_len = recovery_chunk.data.len().min(current_chunk_size);
-                        scratch[..copy_len].copy_from_slice(&recovery_chunk.data[..copy_len]);
-                        scratch[copy_len..current_chunk_size].fill(0);
-                        backend.add_input(eq_idx, &scratch[..current_chunk_size]);
+                    if valid_bytes < current_chunk_size {
+                        dst[valid_bytes..current_chunk_size].fill(0);
                     }
+                    backend.add_input(eq_idx, &dst[..current_chunk_size]);
                 }
 
                 // Feed present input slices directly via reusable scratch buffer

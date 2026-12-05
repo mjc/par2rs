@@ -5,12 +5,10 @@
 
 use rustc_hash::FxHashMap as HashMap;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
-#[cfg(not(unix))]
-use std::io::{Read, Seek, SeekFrom};
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
 
@@ -21,12 +19,12 @@ type CachedFile = Arc<File>;
 #[cfg(not(unix))]
 type CachedFile = Arc<Mutex<File>>;
 
-struct FileHandleCache {
+struct FileHandleCacheInner {
     entries: HashMap<PathBuf, (CachedFile, u64)>,
     access_counter: u64,
 }
 
-impl FileHandleCache {
+impl FileHandleCacheInner {
     fn new() -> Self {
         Self {
             entries: HashMap::default(),
@@ -61,32 +59,62 @@ impl FileHandleCache {
     }
 }
 
-fn handle_cache() -> &'static Mutex<FileHandleCache> {
-    static CACHE: OnceLock<Mutex<FileHandleCache>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(FileHandleCache::new()))
+/// Scoped, bounded file-handle cache for reading recovery chunks during a
+/// single repair session. All handles close deterministically on drop.
+pub(crate) struct FileHandleCache {
+    inner: Mutex<FileHandleCacheInner>,
 }
 
-fn open_cached_handle(path: &Path) -> io::Result<CachedFile> {
-    {
-        let mut cache = handle_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(handle) = cache.get(path) {
-            return Ok(handle);
+impl FileHandleCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: Mutex::new(FileHandleCacheInner::new()),
         }
     }
 
-    let file = File::open(path)?;
-    #[cfg(unix)]
-    let handle = Arc::new(file);
-    #[cfg(not(unix))]
-    let handle = Arc::new(Mutex::new(file));
+    fn open_handle(&self, path: &Path) -> io::Result<CachedFile> {
+        {
+            let mut cache = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(handle) = cache.get(path) {
+                return Ok(handle);
+            }
+        }
 
-    let mut cache = handle_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    cache.insert(path.to_path_buf(), Arc::clone(&handle));
-    Ok(handle)
+        let file = File::open(path)?;
+        #[cfg(unix)]
+        let handle = Arc::new(file);
+        #[cfg(not(unix))]
+        let handle = Arc::new(Mutex::new(file));
+
+        let mut cache = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cache.insert(path.to_path_buf(), Arc::clone(&handle));
+        Ok(handle)
+    }
+
+    pub(crate) fn read_exact(&self, path: &Path, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        let handle = self.open_handle(path)?;
+        if let Err(_err) = read_exact_with_handle(&handle, offset, dst) {
+            {
+                let mut cache = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                cache.remove(path);
+            }
+            let fresh = self.open_handle(path)?;
+            return read_exact_with_handle(&fresh, offset, dst);
+        }
+        Ok(())
+    }
 }
 
 fn read_exact_with_handle(handle: &CachedFile, offset: u64, dst: &mut [u8]) -> io::Result<()> {
@@ -109,20 +137,13 @@ fn read_exact_with_handle(handle: &CachedFile, offset: u64, dst: &mut [u8]) -> i
     }
 }
 
-fn read_exact_cached(path: &Path, offset: u64, dst: &mut [u8]) -> io::Result<()> {
-    let handle = open_cached_handle(path)?;
-    if let Err(_err) = read_exact_with_handle(&handle, offset, dst) {
-        // Reopen once in case the underlying path was replaced after caching.
-        {
-            let mut cache = handle_cache()
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cache.remove(path);
-        }
-        let fresh = open_cached_handle(path)?;
-        return read_exact_with_handle(&fresh, offset, dst);
+fn read_exact_direct(path: &Path, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+    if dst.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    let mut file = File::open(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(dst)
 }
 
 /// Trait for loading recovery data from various sources
@@ -155,12 +176,19 @@ pub trait RecoveryDataLoader: Send + Sync {
         Ok(len)
     }
 
+    /// Return `(file_path, data_offset)` when backed by a regular filesystem file,
+    /// enabling a scoped provider cache to reuse open handles without pinning them globally.
+    #[doc(hidden)]
+    fn file_source(&self) -> Option<(&Path, u64)> {
+        None
+    }
+
     /// Get the size of the recovery data
     fn data_size(&self) -> usize;
 }
 
 /// Standard filesystem-based loader
-/// Reads recovery data from files on demand using a bounded file-handle cache.
+/// Reads recovery data from files on demand.
 #[derive(Debug, Clone)]
 pub struct FileSystemLoader {
     pub file_path: PathBuf,
@@ -171,7 +199,7 @@ pub struct FileSystemLoader {
 impl RecoveryDataLoader for FileSystemLoader {
     fn load_data(&self) -> io::Result<Vec<u8>> {
         let mut data = vec![0u8; self.data_size];
-        read_exact_cached(&self.file_path, self.data_offset, &mut data)?;
+        read_exact_direct(&self.file_path, self.data_offset, &mut data)?;
         Ok(data)
     }
 
@@ -185,7 +213,7 @@ impl RecoveryDataLoader for FileSystemLoader {
         let bytes_to_read = (self.data_size - chunk_offset).min(chunk_size);
         let mut chunk = crate::reed_solomon::alloc_aligned_vec(bytes_to_read);
         let absolute_offset = self.data_offset + chunk_offset as u64;
-        read_exact_cached(&self.file_path, absolute_offset, &mut chunk)?;
+        read_exact_direct(&self.file_path, absolute_offset, &mut chunk)?;
         Ok(chunk)
     }
 
@@ -196,8 +224,12 @@ impl RecoveryDataLoader for FileSystemLoader {
 
         let bytes_to_read = (self.data_size - chunk_offset).min(dst.len());
         let absolute_offset = self.data_offset + chunk_offset as u64;
-        read_exact_cached(&self.file_path, absolute_offset, &mut dst[..bytes_to_read])?;
+        read_exact_direct(&self.file_path, absolute_offset, &mut dst[..bytes_to_read])?;
         Ok(bytes_to_read)
+    }
+
+    fn file_source(&self) -> Option<(&Path, u64)> {
+        Some((&self.file_path, self.data_offset))
     }
 
     fn data_size(&self) -> usize {
@@ -249,9 +281,19 @@ mod tests {
             paths.push((path, payload));
         }
 
-        // First pass populates and cycles past MAX_CACHED_HANDLES; second pass verifies reuse after eviction.
+        // First pass populates and cycles past MAX_CACHED_HANDLES in a scoped cache;
+        // second pass verifies reuse after eviction.
+        let cache = FileHandleCache::new();
         for _pass in 0..2 {
             for (idx, (path, payload)) in paths.iter().enumerate() {
+                let mut cached_buf = [0u8; 48];
+                cache.read_exact(path, 24, &mut cached_buf).unwrap();
+                assert_eq!(
+                    &cached_buf[..],
+                    &payload[24..72],
+                    "cached mismatch on {idx}"
+                );
+
                 let loader = FileSystemLoader {
                     file_path: path.clone(),
                     data_offset: 16,
@@ -268,5 +310,29 @@ mod tests {
                 assert_eq!(&tail[..16], &payload[96..112]);
             }
         }
+    }
+
+    #[test]
+    fn scoped_cache_releases_handles_and_reads_replaced_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("replaced.par2");
+        let tmp = dir.path().join("replaced.par2.tmp");
+
+        std::fs::write(&path, vec![0xAAu8; 64]).unwrap();
+        {
+            let cache = FileHandleCache::new();
+            let mut buf = [0u8; 16];
+            cache.read_exact(&path, 8, &mut buf).unwrap();
+            assert_eq!(buf, [0xAAu8; 16]);
+        }
+
+        // Atomically replace with a same-size file containing different bytes.
+        std::fs::write(&tmp, vec![0x55u8; 64]).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let fresh_cache = FileHandleCache::new();
+        let mut buf = [0u8; 16];
+        fresh_cache.read_exact(&path, 8, &mut buf).unwrap();
+        assert_eq!(buf, [0x55u8; 16]);
     }
 }
