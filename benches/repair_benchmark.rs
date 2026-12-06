@@ -1,7 +1,8 @@
 use criterion::{criterion_group, criterion_main, BenchmarkId, Criterion};
 use par2rs::reed_solomon::codec::{build_split_mul_table, ReconstructionEngine, SplitMulTable};
 use par2rs::reed_solomon::galois::Galois16;
-use par2rs::reed_solomon::simd::process_slice_multiply_add_portable_simd;
+#[cfg(target_arch = "aarch64")]
+use par2rs::reed_solomon::simd::process_slice_multiply_add_neon;
 #[cfg(target_arch = "x86_64")]
 use par2rs::reed_solomon::simd::{process_slice_multiply_add_simd, SimdLevel};
 use par2rs::reed_solomon::Matrix;
@@ -91,11 +92,12 @@ fn bench_simd_comparison(c: &mut Criterion) {
         });
     });
 
-    // Benchmark with portable_simd (cross-platform SIMD)
-    group.bench_function("portable_simd", |b| {
+    // Benchmark with ARM64 NEON
+    #[cfg(target_arch = "aarch64")]
+    group.bench_function("with_neon", |b| {
         let mut output = vec![0x55u8; size];
-        b.iter(|| unsafe {
-            process_slice_multiply_add_portable_simd(
+        b.iter(|| {
+            process_slice_multiply_add_neon(
                 black_box(&input),
                 black_box(&mut output),
                 black_box(&tables),
@@ -144,21 +146,18 @@ fn bench_simd_variants_by_size(c: &mut Criterion) {
             },
         );
 
-        // portable_simd
-        group.bench_with_input(
-            BenchmarkId::new("portable_simd", &size_label),
-            &size,
-            |b, &size| {
-                let mut output = vec![0x55u8; size];
-                b.iter(|| unsafe {
-                    process_slice_multiply_add_portable_simd(
-                        black_box(&input),
-                        black_box(&mut output),
-                        black_box(&tables),
-                    );
-                });
-            },
-        );
+        // ARM64 NEON
+        #[cfg(target_arch = "aarch64")]
+        group.bench_with_input(BenchmarkId::new("neon", &size_label), &size, |b, &size| {
+            let mut output = vec![0x55u8; size];
+            b.iter(|| {
+                process_slice_multiply_add_neon(
+                    black_box(&input),
+                    black_box(&mut output),
+                    black_box(&tables),
+                );
+            });
+        });
 
         // x86_64 PSHUFB (for comparison on x86 systems)
         #[cfg(target_arch = "x86_64")]

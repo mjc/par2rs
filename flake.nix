@@ -31,13 +31,13 @@
           default = self.packages.${system}.par2rs;
 
           par2rs = let
-            rustNightly = pkgs.rust-bin.nightly.latest.default.override {
+            rustStable = pkgs.rust-bin.stable.latest.default.override {
               extensions = ["rust-src"];
             };
           in
             (pkgs.makeRustPlatform {
-              cargo = rustNightly;
-              rustc = rustNightly;
+              cargo = rustStable;
+              rustc = rustStable;
             })
             .buildRustPackage {
               pname = "par2rs";

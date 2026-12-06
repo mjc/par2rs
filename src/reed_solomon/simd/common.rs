@@ -7,7 +7,7 @@ use super::super::codec::SplitMulTable;
 /// Nibble lookup tables for SIMD operations
 ///
 /// Stores the 4 16-byte tables needed for nibble-based GF(2^16) multiplication.
-/// This is the core data structure for PSHUFB, NEON vtbl, and portable_simd table lookups.
+/// This is the core data structure for PSHUFB and NEON `vqtbl1q_u8` table lookups.
 ///
 /// # Memory Layout
 /// Each table maps a 4-bit nibble (0-15) to the result bytes of GF(2^16) multiplication.
@@ -39,10 +39,9 @@ pub struct NibbleTables {
 /// - Split each 16-bit result into low/high bytes
 ///
 /// # Usage
-/// Used by all SIMD implementations:
-/// - PSHUFB (x86_64): Load into __m128i/_m256i registers
-/// - NEON (ARM64): Load into uint8x16_t registers  
-/// - portable_simd: Load into u8x16 vectors
+/// Used by SIMD implementations:
+/// - PSHUFB (x86_64): Load into `__m128i`/`__m256i` registers
+/// - NEON (ARM64): Load into `uint8x16_t` registers
 ///
 /// # Example
 /// ```rust

@@ -1,9 +1,9 @@
 //! SIMD-optimized Galois Field multiplication for Reed-Solomon operations
 //!
 //! Provides platform-specific SIMD implementations with correct dispatch:
-//! - x86_64: PSHUFB (AVX2/SSSE3) → scalar (portable_simd is slower!)
-//! - ARM64: portable_simd → scalar
-//! - Other: portable_simd → scalar
+//! - x86_64: PSHUFB (AVX2/SSSE3) → scalar
+//! - ARM64: NEON (`vqtbl1q_u8`) → scalar
+//! - Other: scalar fallback
 //!
 //! Based on the "Screaming Fast Galois Field Arithmetic" paper.
 //!
@@ -17,7 +17,8 @@ pub mod common;
 pub mod fearless;
 #[cfg(target_arch = "x86_64")]
 pub mod gfni;
-pub mod portable;
+#[cfg(target_arch = "aarch64")]
+pub mod neon;
 pub mod pshufb;
 pub mod tiled;
 
@@ -26,10 +27,9 @@ use super::codec::SplitMulTable;
 // These are used in tests/benchmarks
 #[doc(hidden)]
 pub use common::process_slice_multiply_add_coeff_scalar;
+#[cfg(target_arch = "aarch64")]
 #[doc(hidden)]
-pub use portable::{
-    process_slice_multiply_add_coeff_portable_simd, process_slice_multiply_add_portable_simd,
-};
+pub use neon::{process_slice_multiply_add_coeff_neon, process_slice_multiply_add_neon};
 
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
@@ -49,46 +49,46 @@ pub enum SimdLevel {
     Ssse3,
     /// x86_64 AVX2 (256-bit PSHUFB)
     Avx2,
-    /// Cross-platform portable SIMD (std::simd)
-    /// Note: Slower than scalar on x86_64, only use on ARM or other platforms
-    PortableSimd,
+    /// ARM64 NEON (128-bit `vqtbl1q_u8` nibble lookups)
+    Neon,
 }
 
 /// Detect best available SIMD implementation for current platform
 ///
 /// Returns the optimal implementation based on:
 /// - Platform architecture (x86_64, aarch64, etc.)
-/// - Available CPU features (AVX2, SSSE3)
+/// - Available CPU features (AVX2, SSSE3, NEON)
 /// - Known performance characteristics
 ///
 /// # Platform-specific behavior:
-/// - **x86_64**: PSHUFB only - portable_simd is slower than scalar!
-/// - **ARM64**: portable_simd (compiles to NEON)
-/// - **Other**: portable_simd if available
+/// - **x86_64**: PSHUFB (AVX2/SSSE3) or scalar fallback
+/// - **ARM64**: NEON (`vqtbl1q_u8`)
+/// - **Other**: Scalar fallback (`SimdLevel::None`)
 pub fn detect_simd_support() -> SimdLevel {
     #[cfg(target_arch = "x86_64")]
     {
-        // On x86_64, ONLY use PSHUFB - portable_simd is slower than scalar!
         if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
             return SimdLevel::Avx2;
         }
         if is_x86_feature_detected!("ssse3") {
             return SimdLevel::Ssse3;
         }
-        // No PSHUFB available - use scalar (do NOT use portable_simd on x86_64)
         SimdLevel::None
     }
 
     #[cfg(target_arch = "aarch64")]
     {
-        // portable_simd compiles to NEON on ARM64 and provides ~2.2-2.4x speedup
-        SimdLevel::PortableSimd
+        if std::arch::is_aarch64_feature_detected!("neon") {
+            SimdLevel::Neon
+        } else {
+            SimdLevel::None
+        }
     }
 
-    // Other platforms: Try portable_simd (performance unknown, may be slower than scalar)
+    // Other platforms: use scalar fallback
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
-        SimdLevel::PortableSimd
+        SimdLevel::None
     }
 }
 
@@ -137,8 +137,8 @@ pub unsafe fn process_slice_multiply_add_scalar(
 ///
 /// Automatically selects the fastest implementation for the current platform:
 /// - x86_64: PSHUFB (AVX2/SSSE3) or scalar fallback
-/// - ARM64: portable_simd (compiles to NEON) or scalar fallback
-/// - Other: portable_simd or scalar fallback
+/// - ARM64: NEON (`vqtbl1q_u8`) or scalar fallback
+/// - Other: scalar fallback
 ///
 /// # Safety
 /// Uses unsafe SIMD operations internally but provides safe wrapper
@@ -164,16 +164,15 @@ pub fn process_slice_multiply_add_simd(
                 process_slice_multiply_add_scalar(input, output, tables);
             }
         }
-        SimdLevel::PortableSimd => {
-            // Used on ARM64 (compiles to NEON) or non-x86_64/non-aarch64 platforms
-            // NOT used on x86_64 (slower than scalar!)
-            unsafe {
-                process_slice_multiply_add_portable_simd(input, output, tables);
+        SimdLevel::Neon => {
+            #[cfg(target_arch = "aarch64")]
+            {
+                process_slice_multiply_add_neon(input, output, tables);
             }
         }
         SimdLevel::None => {
             // Caller should use scalar fallback
-            // This is the correct path for x86_64 without PSHUFB
+            // This is the correct path for platforms without an accelerated backend
         }
     }
 }
@@ -190,7 +189,7 @@ mod tests {
 
         // Should return one of the valid enum values
         match level {
-            SimdLevel::None | SimdLevel::Ssse3 | SimdLevel::Avx2 | SimdLevel::PortableSimd => {
+            SimdLevel::None | SimdLevel::Ssse3 | SimdLevel::Avx2 | SimdLevel::Neon => {
                 // Valid
             }
         }
@@ -198,16 +197,21 @@ mod tests {
         // Platform-specific expectations
         #[cfg(target_arch = "x86_64")]
         {
-            // On x86_64, should NEVER return PortableSimd
-            assert_ne!(level, SimdLevel::PortableSimd);
+            // On x86_64, should NEVER return Neon
+            assert_ne!(level, SimdLevel::Neon);
             println!("x86_64 SIMD level: {:?}", level);
         }
 
         #[cfg(target_arch = "aarch64")]
         {
-            // On ARM64, should return PortableSimd (which compiles to NEON)
-            assert_eq!(level, SimdLevel::PortableSimd);
+            // On ARM64, NEON is standard
+            assert_eq!(level, SimdLevel::Neon);
             println!("ARM64 SIMD level: {:?}", level);
+        }
+
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            assert_eq!(level, SimdLevel::None);
         }
     }
 
@@ -216,11 +220,11 @@ mod tests {
         assert_eq!(SimdLevel::None, SimdLevel::None);
         assert_eq!(SimdLevel::Ssse3, SimdLevel::Ssse3);
         assert_eq!(SimdLevel::Avx2, SimdLevel::Avx2);
-        assert_eq!(SimdLevel::PortableSimd, SimdLevel::PortableSimd);
+        assert_eq!(SimdLevel::Neon, SimdLevel::Neon);
 
         assert_ne!(SimdLevel::None, SimdLevel::Ssse3);
         assert_ne!(SimdLevel::Ssse3, SimdLevel::Avx2);
-        assert_ne!(SimdLevel::Avx2, SimdLevel::PortableSimd);
+        assert_ne!(SimdLevel::Avx2, SimdLevel::Neon);
     }
 
     #[test]
@@ -272,6 +276,23 @@ mod tests {
 
         // Output should be modified
         assert_ne!(output, original_output);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn process_slice_multiply_add_simd_neon_matches_scalar() {
+        let input: Vec<u8> = (0..67).map(|i| (i * 13 + 7) as u8).collect();
+        let tables = build_split_mul_table(Galois16::new(7));
+
+        let mut expected = vec![0xA5u8; input.len()];
+        unsafe {
+            process_slice_multiply_add_scalar(&input, &mut expected, &tables);
+        }
+
+        let mut actual = vec![0xA5u8; input.len()];
+        process_slice_multiply_add_simd(&input, &mut actual, &tables, SimdLevel::Neon);
+
+        assert_eq!(actual, expected);
     }
 
     #[test]

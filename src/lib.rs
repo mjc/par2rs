@@ -5,12 +5,12 @@
 //!
 //! ## Performance
 //!
-//! Parallel Reed-Solomon reconstruction and SIMD-optimized operations (PSHUFB on x86_64,
-//! NEON on ARM64, portable_simd cross-platform) achieve significant speedups over par2cmdline.
+//! Parallel Reed-Solomon reconstruction and SIMD-optimized operations (GFNI/AVX2 on x86_64,
+//! NEON on ARM64, with scalar fallback on other architectures) achieve significant speedups over
+//! par2cmdline.
 //!
 //! See `docs/BENCHMARK_RESULTS.md` and `docs/SIMD_OPTIMIZATION.md` for details.
 
-#![feature(portable_simd)]
 #![allow(clippy::double_parens)] // binrw macro generates double parens
 
 // Core modules used by binaries

@@ -15,8 +15,9 @@
 //!
 //! ## Performance
 //!
-//! Parallel reconstruction with SIMD-optimized multiply-add operations (PSHUFB on x86_64,
-//! NEON on ARM64, portable_simd cross-platform) achieves significant speedups over par2cmdline.
+//! Parallel reconstruction with SIMD-optimized multiply-add operations (GFNI/AVX2 on x86_64,
+//! NEON on ARM64, with scalar fallback on other architectures) achieves significant speedups over
+//! par2cmdline.
 //!
 //! See `docs/SIMD_OPTIMIZATION.md` for detailed benchmarks and implementation notes.
 //!

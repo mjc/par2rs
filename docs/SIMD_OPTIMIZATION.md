@@ -48,18 +48,17 @@ Platform-specific implementation for x86_64 CPUs with AVX2 or SSSE3 support.
 
 **Performance:** 2.76x faster than scalar (54.7ns vs 150.9ns for 528B blocks)
 
-### 2. portable_simd (ARM64 and cross-platform)
+### 2. NEON (ARM64 / AArch64)
 
-Cross-platform implementation using `std::simd` that compiles to optimal SIMD instructions:
-- **ARM64**: Compiles to NEON instructions (vqtbl1q_u8, vuzpq_u8, vzipq_u8)
-- **Other platforms**: Falls back to available SIMD or scalar
+Platform-specific implementation using stable `std::arch::aarch64` NEON intrinsics, processing 32 bytes (16 GF(2^16) words) per iteration with a 16-byte tail and scalar remainder fallback.
 
 **Instructions Used (ARM64):**
-- `swizzle_dyn()` compiles to `vqtbl1q_u8` - Table lookup
-- `simd_swizzle!()` for de-interleaving and re-interleaving bytes
-- XOR operations via `^` operator
+- `vqtbl1q_u8` - 16-byte nibble table lookup across all 16 lanes
+- `vuzp1q_u8` / `vuzp2q_u8` - De-interleave low/high bytes of 16-bit words
+- `vzip1q_u8` / `vzip2q_u8` - Re-interleave result low/high bytes
+- `veorq_u8` - XOR accumulation
 
-**Performance:** 2.2-2.4x faster than scalar on ARM64 (identical to hand-written NEON)
+**Performance:** 2.2-2.4x+ faster than scalar on ARM64
 
 ## Implementation Details
 
@@ -137,9 +136,9 @@ Result = LOW_TABLE[low_nibble] ^ HIGH_TABLE[high_nibble]
 - **`src/reed_solomon/simd/pshufb.rs`**: PSHUFB implementation (x86_64)
   - `process_slice_multiply_add_pshufb()`: Main AVX2 SIMD loop (32 bytes/iteration)
 
-- **`src/reed_solomon/simd/portable.rs`**: portable_simd implementation
-  - `process_slice_multiply_add_portable_simd()`: Cross-platform SIMD using swizzle_dyn
-  - Compiles to NEON on ARM64, optimal instructions on other platforms
+- **`src/reed_solomon/simd/neon.rs`**: ARM64 NEON implementation
+  - `process_slice_multiply_add_neon()`: 32-byte/iteration NEON `vqtbl1q_u8` multiply-add
+  - `process_slice_multiply_add_coeff_neon()`: Zero-allocation coefficient-direct NEON multiply-add
 
 - **`src/reed_solomon/simd/common.rs`**: Shared utilities and scalar fallback
   - `build_nibble_tables()`: Convert 256-entry tables to nibble tables
@@ -155,7 +154,7 @@ Result = LOW_TABLE[low_nibble] ^ HIGH_TABLE[high_nibble]
   - `reconstruct_missing_slices_global()`: Main reconstruction function
 
 - **`benches/repair_benchmark.rs`**: Performance benchmarks
-  - Comparison benchmarks: PSHUFB/portable_simd vs scalar
+  - Comparison benchmarks: PSHUFB (x86_64) / NEON (ARM64) vs scalar
   - Reed-Solomon reconstruction benchmarks
   - Multiple data sizes (528B, 4KB, 64KB, 1MB)
   - See results in [BENCHMARK_RESULTS.md](BENCHMARK_RESULTS.md)
@@ -166,9 +165,9 @@ Result = LOW_TABLE[low_nibble] ^ HIGH_TABLE[high_nibble]
 
 The codebase supports SIMD optimizations across multiple architectures:
 
-- **x86_64 (Linux/macOS)**: Full AVX2/SSSE3 SIMD optimizations with PSHUFB
-- **ARM64/AArch64 (Apple Silicon)**: ARM NEON + portable_simd (both provide 2.2-2.4x speedup)
-- **Other architectures**: portable_simd provides cross-platform SIMD
+- **x86_64 (Linux/macOS)**: Full AVX-512 GFNI and AVX2/SSSE3 PSHUFB SIMD optimizations
+- **ARM64/AArch64 (Apple Silicon / Linux)**: Native ARM NEON (`std::arch::aarch64`) + bit-sliced SHA3/NEON kernels
+- **Other architectures**: Clean scalar fallback (`SimdLevel::None`)
 
 ### Architecture-Specific Implementation
 
@@ -177,61 +176,48 @@ The SIMD code uses conditional compilation to provide platform-specific implemen
 ```rust
 // x86_64: PSHUFB implementation
 #[cfg(target_arch = "x86_64")]
-pub fn process_slice_multiply_add_simd(...) {
-    match simd_level {
-        SimdLevel::Avx2 => { /* AVX2 PSHUFB */ },
-        SimdLevel::Ssse3 => { /* SSSE3 fallback */ },
-        SimdLevel::None => { /* Scalar */ }
-    }
+pub unsafe fn process_slice_multiply_add_pshufb(...) {
+    // AVX2 _mm256_shuffle_epi8 nibble lookups
 }
 
 // ARM64: NEON implementation
 #[cfg(target_arch = "aarch64")]
-pub unsafe fn process_slice_multiply_add_neon(...) {
-    // vtbl-based table lookups
-}
-
-// All platforms: portable_simd
-pub unsafe fn process_slice_multiply_add_portable_simd(...) {
-    // swizzle_dyn for cross-platform SIMD
+pub fn process_slice_multiply_add_neon(...) {
+    // vqtbl1q_u8 + vuzp1q_u8/vuzp2q_u8 + vzip1q_u8/vzip2q_u8 nibble lookups
 }
 ```
 
 **Benefits:**
-- No warnings on non-x86_64 platforms
+- Compiles on stable Rust (MSRV 1.89) with no unstable features
+- No warnings on non-x86_64 / non-ARM64 platforms
 ### Cross-Platform SIMD Status
 
-✅ **x86_64 (PSHUFB)**: Fully implemented and tested (2.76x speedup)  
-✅ **ARM64 (portable_simd → NEON)**: Compiles to NEON instructions (2.2-2.4x speedup)  
-✅ **Cross-platform (portable_simd)**: Works on all platforms with std::simd support  
+✅ **x86_64 (PSHUFB / GFNI)**: Fully implemented and tested (2.76x+ speedup)  
+✅ **ARM64 (NEON)**: Native `std::arch::aarch64` `vqtbl1q_u8` intrinsics (2.2-2.4x+ speedup)  
+✅ **Other platforms**: Clean scalar fallback (`SimdLevel::None`)  
 ✅ **Conditional compilation**: Correct cfg guards for platform-specific code  
 ✅ **Runtime dispatch**: Automatically selects best SIMD level at runtime
 
 ### Platform-Specific Notes
 
 **x86_64:**
-- Prefers PSHUFB (AVX2) when available (detected at runtime)
-- Falls back to SSSE3 PSHUFB if no AVX2
-- Falls back to scalar if no SIMD support (portable_simd is slower than scalar on x86_64)
+- Prefers AVX-512 GFNI / AVX2 PSHUFB when available (detected at runtime)
+- Falls back to SSSE3 / scalar if AVX2 is unavailable
 
 **ARM64:**
-- Uses portable_simd which compiles to NEON instructions
-- NEON is always available on ARM64, provides 2.2-2.4x speedup
-- No need for separate hand-written NEON implementation
+- Uses native `std::arch::aarch64` NEON intrinsics (`vqtbl1q_u8`)
+- NEON is part of baseline AArch64 and verified via `is_aarch64_feature_detected!("neon")`
 
-**Other platforms (via portable_simd):**
-- RISC-V with vector extensions
-- WebAssembly with SIMD
-- Future x86 platforms
-- Performance depends on backend SIMD support
+**Other platforms:**
+- Falls back to scalar implementation (`SimdLevel::None`), relying on LLVM auto-vectorization
 
 ### Future Improvements
 
 1. **Profile-guided optimization for dispatch**
    - Benchmark at startup to choose fastest implementation
    - Cache results across runs
-   - ARM64: NEON → portable_simd → scalar
-   - Currently uses compile-time selection
+   - ARM64: NEON → scalar
+   - Currently uses runtime feature detection
 
 2. **AVX-512 support**
    - 64-byte processing (vs 32-byte AVX2)
@@ -256,7 +242,7 @@ pub unsafe fn process_slice_multiply_add_portable_simd(...) {
 ## Building and Testing
 
 ### Requirements
-- **Rust**: nightly toolchain (for portable_simd feature)
+- **Rust**: stable toolchain (MSRV 1.89)
 - **Platform**: x86_64 (with AVX2/SSSE3) or ARM64
 - **OS**: Linux, macOS, or Windows
 - **Optional**: par2cmdline (for comparison benchmarks)
@@ -325,7 +311,7 @@ Potential areas for improvement:
 
 1. **Runtime SIMD dispatch**
    - Auto-detect and select best available SIMD implementation
-   - Priority: PSHUFB (x86_64) → NEON (ARM64) → portable_simd → scalar
+   - Priority: GFNI/PSHUFB (x86_64) → NEON (ARM64) → scalar
    - Currently uses compile-time selection
 
 2. **AVX-512 support (investigate)**

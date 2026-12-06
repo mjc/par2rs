@@ -6,8 +6,9 @@
 //!
 //! ## Performance
 //!
-//! Parallel Reed-Solomon reconstruction with SIMD optimizations (PSHUFB on x86_64, NEON on ARM64,
-//! portable_simd cross-platform) achieve significant speedups over par2cmdline.
+//! Parallel Reed-Solomon reconstruction with SIMD optimizations (GFNI/AVX2 on x86_64, NEON on
+//! ARM64, with scalar fallback on other architectures) achieves significant speedups over
+//! par2cmdline.
 //!
 //! See `docs/SIMD_OPTIMIZATION.md` and `docs/BENCHMARK_RESULTS.md` for detailed analysis.
 

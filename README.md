@@ -13,7 +13,7 @@ A Rust implementation of PAR2 (Parity Archive) for data recovery and verificatio
 par2rs achieves **1.1-2.9x speedup** over par2cmdline for verification and repair through:
 - **Optimized I/O patterns** using full slice-size chunks instead of 64KB blocks (eliminates redundant reads)
 - **Parallel Reed-Solomon reconstruction** using Rayon for multi-threaded chunk processing
-- **SIMD-accelerated operations** (PSHUFB on x86_64, NEON on ARM64, portable_simd cross-platform)
+- **SIMD-accelerated operations** (GFNI/AVX2 on x86_64, NEON on ARM64, scalar fallback on other architectures)
 - **Smart validation skipping** for files with matching MD5 checksums
 - **Memory-efficient lazy loading** with LRU caching
 
@@ -173,7 +173,7 @@ let results = file_verification::verify_files_and_collect_results(&file_info, tr
 
 ### Prerequisites
 
-- **Rust**: 1.70+ (see `rust-toolchain.toml` for exact version)
+- **Rust**: 1.89+ stable (see `rust-toolchain.toml`)
 - **Optional Tools**:
   - `cargo-llvm-cov`: `cargo install cargo-llvm-cov` (for code coverage)
   - `cargo-tarpaulin`: `cargo install cargo-tarpaulin` (optional comparison coverage)
@@ -400,7 +400,7 @@ This keeps the common case efficient while matching `par2cmdline` behavior for t
 - [x] **Phase 1**: Complete packet parsing and verification
 - [x] **Phase 2**: PAR2 file creation (`par2create`)
 - [x] **Phase 3**: File repair functionality (`par2repair`)
-- [x] **Phase 4**: SIMD optimizations (PSHUFB, NEON, portable_simd)
+- [x] **Phase 4**: SIMD optimizations (GFNI/AVX2, NEON)
 - [ ] **Phase 5**: Runtime SIMD dispatch
 - [ ] **Phase 6**: Advanced features (progress callbacks, custom block sizes)
 - [ ] **Performance**: Investigate the Linux x86_64 verification/repair regression and restore prior benchmark speedups

@@ -8,8 +8,8 @@
 //!
 //! ## Performance
 //!
-//! Parallel reconstruction with SIMD-optimized operations (PSHUFB on x86_64, NEON on ARM64,
-//! portable_simd cross-platform) achieve significant speedups over par2cmdline.
+//! Parallel reconstruction with SIMD-optimized operations (GFNI/AVX2 on x86_64, NEON on ARM64,
+//! with scalar fallback on other architectures) achieves significant speedups over par2cmdline.
 //!
 //! See `docs/SIMD_OPTIMIZATION.md` for detailed benchmarks and analysis.
 //!
@@ -30,7 +30,8 @@ use crate::reed_solomon::simd::common::process_slice_xor;
 use crate::reed_solomon::simd::common::{
     process_slice_multiply_add_coeff_scalar, process_slice_multiply_mode, WriteOp,
 };
-use crate::reed_solomon::simd::portable::process_slice_multiply_add_coeff_portable_simd;
+#[cfg(target_arch = "aarch64")]
+use crate::reed_solomon::simd::neon::process_slice_multiply_add_coeff_neon;
 use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::simd::{detect_simd_support, process_slice_multiply_add_simd, SimdLevel};
 use crate::reed_solomon::AlignedVec;
@@ -1850,19 +1851,18 @@ impl ReconstructionEngine {
                                 }
                             }
                         }
-                        SimdLevel::PortableSimd => {
+                        #[cfg(target_arch = "aarch64")]
+                        SimdLevel::Neon => {
                             for eq_idx in 0..num_missing {
                                 let factor = matrix_inv[out_idx][eq_idx].value();
                                 if factor == 0 {
                                     continue;
                                 }
-                                unsafe {
-                                    process_slice_multiply_add_coeff_portable_simd(
-                                        bytemuck::cast_slice(&slice_coefficients[eq_idx]),
-                                        dst_bytes,
-                                        factor,
-                                    );
-                                }
+                                process_slice_multiply_add_coeff_neon(
+                                    bytemuck::cast_slice(&slice_coefficients[eq_idx]),
+                                    dst_bytes,
+                                    factor,
+                                );
                             }
                         }
                         SimdLevel::Ssse3 | SimdLevel::None => {
@@ -1880,6 +1880,8 @@ impl ReconstructionEngine {
                         }
                         #[cfg(not(target_arch = "x86_64"))]
                         SimdLevel::Avx2 => {}
+                        #[cfg(not(target_arch = "aarch64"))]
+                        SimdLevel::Neon => {}
                     }
                 }
 

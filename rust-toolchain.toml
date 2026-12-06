@@ -1,4 +1,3 @@
 [toolchain]
-# portable_simd (std::simd) is still unstable; required for cross-platform SIMD
-channel = "nightly"
+channel = "stable"
 components = ["clippy", "rustfmt", "rustc", "cargo", "llvm-tools-preview"]
