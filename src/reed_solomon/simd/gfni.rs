@@ -115,6 +115,7 @@ pub const fn gfni_padded_bytes(byte_len: usize) -> usize {
 /// # Safety
 /// Requires AVX-512F and AVX-512BW CPU support. `dst.len()` must be a
 /// multiple of `GFNI_PAIR_BYTES` and `>= src.len()`.
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn prepare_gfni_avx512(src: &[u8], dst: &mut [u8]) {
     let total_bytes = dst.len();
@@ -194,6 +195,7 @@ pub unsafe fn prepare_gfni_avx512(src: &[u8], dst: &mut [u8]) {
 /// # Safety
 /// Requires AVX-512F and AVX-512BW CPU support. `src.len()` must be a multiple of
 /// `GFNI_PAIR_BYTES` and `>= dst.len()`.
+#[inline]
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn finish_gfni_avx512(src: &[u8], dst: &mut [u8]) {
     let total_bytes = src.len();
@@ -250,6 +252,7 @@ pub unsafe fn finish_gfni_avx512(src: &[u8], dst: &mut [u8]) {
 /// Requires AVX-512F, AVX-512BW, and GFNI CPU support. `out_tile.len()` must be a
 /// multiple of `GFNI_TILE_BYTES`, `slab_tile.len() >= batch_len * GFNI_TILE_BYTES`,
 /// and `batch_tables.len() >= output_count * slab_stride` with `batch_len <= slab_stride`.
+#[inline]
 #[doc(hidden)]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
 pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
@@ -261,7 +264,9 @@ pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
 ) {
     let output_count = out_tile.len() / GFNI_TILE_BYTES;
     debug_assert_eq!(out_tile.len(), output_count * GFNI_TILE_BYTES);
+    debug_assert!(batch_len <= slab_stride);
     debug_assert!(slab_tile.len() >= batch_len * GFNI_TILE_BYTES);
+    debug_assert!(batch_tables.len() >= output_count * slab_stride);
 
     let half = GFNI_TILE_BYTES / 2;
     let slab_ptr = slab_tile.as_ptr();
@@ -579,15 +584,28 @@ pub unsafe fn flush_gfni_tile_slots(
         );
     }
 
-    batch_tables[..output_count * GFNI_BATCH_CAP]
-        .par_chunks_exact_mut(GFNI_BATCH_CAP)
-        .enumerate()
-        .for_each(|(out_idx, table_row)| {
+    let use_parallel = rayon::current_num_threads() > 1;
+    if use_parallel && output_count >= 16 {
+        batch_tables[..output_count * GFNI_BATCH_CAP]
+            .par_chunks_exact_mut(GFNI_BATCH_CAP)
+            .enumerate()
+            .for_each(|(out_idx, table_row)| {
+                let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
+                for (slot, &source_idx) in source_indices.iter().enumerate() {
+                    table_row[slot] = GfniTable::from_coeff(coeff_row[source_idx]);
+                }
+            });
+    } else {
+        for (out_idx, table_row) in batch_tables[..output_count * GFNI_BATCH_CAP]
+            .chunks_exact_mut(GFNI_BATCH_CAP)
+            .enumerate()
+        {
             let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
             for (slot, &source_idx) in source_indices.iter().enumerate() {
                 table_row[slot] = GfniTable::from_coeff(coeff_row[source_idx]);
             }
-        });
+        }
+    }
 
     let batch_tables_ref = &*batch_tables;
     let full_tiles = padded_bytes / GFNI_TILE_BYTES;
@@ -601,63 +619,151 @@ pub unsafe fn flush_gfni_tile_slots(
         output_tiles[..output_count * padded_bytes].split_at_mut(full_out_total);
 
     #[repr(C, align(64))]
-    struct AlignedGfniTileSlab([u8; GFNI_BATCH_CAP * GFNI_TILE_BYTES]);
+    struct AlignedGfniTileSlab([std::mem::MaybeUninit<u8>; GFNI_BATCH_CAP * GFNI_TILE_BYTES]);
+
+    #[target_feature(enable = "avx512f,avx512bw,gfni")]
+    unsafe fn prepare_and_mul_add_full_tile(
+        slots: &[&[u8]],
+        tile_idx: usize,
+        chunk_len: usize,
+        batch_tables: &[GfniTable],
+        out_tile: &mut [u8],
+    ) {
+        let batch_len = slots.len();
+        let byte_start = tile_idx * GFNI_TILE_BYTES;
+        let byte_end = (byte_start + GFNI_TILE_BYTES).min(chunk_len);
+        let mut local_slab = AlignedGfniTileSlab(
+            [const { std::mem::MaybeUninit::uninit() }; GFNI_BATCH_CAP * GFNI_TILE_BYTES],
+        );
+        let slab_base = local_slab.0.as_mut_ptr() as *mut u8;
+        let mask_lo = _mm512_set1_epi16(0x00FF);
+
+        if byte_end - byte_start == GFNI_TILE_BYTES {
+            for (slot_idx, slot_data) in slots.iter().enumerate() {
+                let s = slot_data.as_ptr().add(byte_start);
+                let lo_ptr = slab_base.add(slot_idx * GFNI_TILE_BYTES);
+                let hi_ptr = lo_ptr.add(GFNI_TILE_BYTES / 2);
+
+                let v0 = _mm512_loadu_si512(s as *const __m512i);
+                let v1 = _mm512_loadu_si512(s.add(64) as *const __m512i);
+                let v2 = _mm512_loadu_si512(s.add(128) as *const __m512i);
+                let v3 = _mm512_loadu_si512(s.add(192) as *const __m512i);
+
+                let lo0 = _mm512_and_si512(v0, mask_lo);
+                let lo1 = _mm512_and_si512(v1, mask_lo);
+                let lo2 = _mm512_and_si512(v2, mask_lo);
+                let lo3 = _mm512_and_si512(v3, mask_lo);
+
+                let hi0 = _mm512_srli_epi16::<8>(v0);
+                let hi1 = _mm512_srli_epi16::<8>(v1);
+                let hi2 = _mm512_srli_epi16::<8>(v2);
+                let hi3 = _mm512_srli_epi16::<8>(v3);
+
+                _mm512_storeu_si512(lo_ptr as *mut __m512i, _mm512_packus_epi16(lo0, lo1));
+                _mm512_storeu_si512(lo_ptr.add(64) as *mut __m512i, _mm512_packus_epi16(lo2, lo3));
+                _mm512_storeu_si512(hi_ptr as *mut __m512i, _mm512_packus_epi16(hi0, hi1));
+                _mm512_storeu_si512(hi_ptr.add(64) as *mut __m512i, _mm512_packus_epi16(hi2, hi3));
+            }
+        } else {
+            for (slot_idx, slot_data) in slots.iter().enumerate() {
+                let dst_slice = std::slice::from_raw_parts_mut(
+                    slab_base.add(slot_idx * GFNI_TILE_BYTES),
+                    GFNI_TILE_BYTES,
+                );
+                prepare_gfni_avx512(&slot_data[byte_start..byte_end], dst_slice);
+            }
+        }
+
+        let initialized_slab =
+            std::slice::from_raw_parts(slab_base, batch_len * GFNI_TILE_BYTES);
+        mul_add_gfni_full_tile_all_outputs_avx512(
+            initialized_slab,
+            batch_len,
+            GFNI_BATCH_CAP,
+            batch_tables,
+            out_tile,
+        );
+    }
 
     let mut run_full = || {
         if full_tiles == 0 {
             return;
         }
         if let Some(slots) = direct_slots {
-            full_outputs
-                .par_chunks_exact_mut(full_out_tile_bytes)
-                .enumerate()
-                .for_each(|(tile_idx, out_tile)| {
-                    let byte_start = tile_idx * GFNI_TILE_BYTES;
-                    let byte_end = (byte_start + GFNI_TILE_BYTES).min(chunk_len);
-                    let mut local_slab =
-                        AlignedGfniTileSlab([0u8; GFNI_BATCH_CAP * GFNI_TILE_BYTES]);
-                    for (slot_idx, slot_data) in slots.iter().enumerate() {
-                        let dst_start = slot_idx * GFNI_TILE_BYTES;
-                        unsafe {
-                            prepare_gfni_avx512(
-                                &slot_data[byte_start..byte_end],
-                                &mut local_slab.0[dst_start..dst_start + GFNI_TILE_BYTES],
-                            );
-                        }
+            if use_parallel {
+                full_outputs
+                    .par_chunks_exact_mut(full_out_tile_bytes)
+                    .enumerate()
+                    .for_each(|(tile_idx, out_tile)| unsafe {
+                        prepare_and_mul_add_full_tile(
+                            slots,
+                            tile_idx,
+                            chunk_len,
+                            batch_tables_ref,
+                            out_tile,
+                        );
+                    });
+            } else {
+                for (tile_idx, out_tile) in full_outputs
+                    .chunks_exact_mut(full_out_tile_bytes)
+                    .enumerate()
+                {
+                    unsafe {
+                        prepare_and_mul_add_full_tile(
+                            slots,
+                            tile_idx,
+                            chunk_len,
+                            batch_tables_ref,
+                            out_tile,
+                        );
                     }
+                }
+            }
+        } else {
+            let full_slabs = &pre_staged_slab[..full_slab_total];
+            if use_parallel {
+                full_outputs
+                    .par_chunks_exact_mut(full_out_tile_bytes)
+                    .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
+                    .for_each(|(out_tile, slab_tile)| unsafe {
+                        mul_add_gfni_full_tile_all_outputs_avx512(
+                            slab_tile,
+                            batch_len,
+                            GFNI_BATCH_CAP,
+                            batch_tables_ref,
+                            out_tile,
+                        );
+                    });
+            } else {
+                for (out_tile, slab_tile) in full_outputs
+                    .chunks_exact_mut(full_out_tile_bytes)
+                    .zip(full_slabs.chunks_exact(full_slab_tile_bytes))
+                {
                     unsafe {
                         mul_add_gfni_full_tile_all_outputs_avx512(
-                            &local_slab.0[..batch_len * GFNI_TILE_BYTES],
+                            slab_tile,
                             batch_len,
                             GFNI_BATCH_CAP,
                             batch_tables_ref,
                             out_tile,
                         );
                     }
-                });
-        } else {
-            let full_slabs = &pre_staged_slab[..full_slab_total];
-            full_outputs
-                .par_chunks_exact_mut(full_out_tile_bytes)
-                .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
-                .for_each(|(out_tile, slab_tile)| unsafe {
-                    mul_add_gfni_full_tile_all_outputs_avx512(
-                        slab_tile,
-                        batch_len,
-                        GFNI_BATCH_CAP,
-                        batch_tables_ref,
-                        out_tile,
-                    );
-                });
+                }
+            }
         }
     };
 
     if tail_bytes > 0 {
         if let Some(slots) = direct_slots {
-            rayon::join(run_full, || unsafe {
+            let mut run_tail = || unsafe {
                 let tail_byte_start = full_tiles * GFNI_TILE_BYTES;
-                let mut tail_slab = AlignedGfniTileSlab([0u8; GFNI_BATCH_CAP * GFNI_TILE_BYTES]);
-                let active_tail = &mut tail_slab.0[..batch_len * tail_bytes];
+                let mut tail_slab = AlignedGfniTileSlab(
+                    [const { std::mem::MaybeUninit::uninit() }; GFNI_BATCH_CAP * GFNI_TILE_BYTES],
+                );
+                let active_tail = std::slice::from_raw_parts_mut(
+                    tail_slab.0.as_mut_ptr() as *mut u8,
+                    batch_len * tail_bytes,
+                );
                 for (slot_idx, slot_data) in slots.iter().enumerate() {
                     let dst_start = slot_idx * tail_bytes;
                     prepare_gfni_avx512(
@@ -673,10 +779,16 @@ pub unsafe fn flush_gfni_tile_slots(
                     batch_tables_ref,
                     tail_outputs,
                 );
-            });
+            };
+            if use_parallel {
+                rayon::join(run_full, run_tail);
+            } else {
+                run_full();
+                run_tail();
+            }
         } else {
             let tail_slab = &pre_staged_slab[full_slab_total..GFNI_BATCH_CAP * padded_bytes];
-            rayon::join(run_full, || unsafe {
+            let mut run_tail = || unsafe {
                 mul_add_gfni_tail_tile_all_outputs_avx512(
                     tail_slab,
                     tail_bytes,
@@ -685,7 +797,13 @@ pub unsafe fn flush_gfni_tile_slots(
                     batch_tables_ref,
                     tail_outputs,
                 );
-            });
+            };
+            if use_parallel {
+                rayon::join(run_full, run_tail);
+            } else {
+                run_full();
+                run_tail();
+            }
         }
     } else {
         run_full();
