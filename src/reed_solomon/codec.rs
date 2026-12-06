@@ -806,6 +806,7 @@ impl ReedSolomon {
 enum TiledReconState {
     BitSliced {
         max_plane_words: usize,
+        max_slab_words: usize,
         current_plane_words: usize,
         output_tiles: Vec<u64>,
         input_slab: Vec<u64>,
@@ -856,7 +857,7 @@ impl TiledReconstructionBackend {
                 max_padded_bytes,
                 current_padded_bytes: 0,
                 output_tiles: vec![0u8; output_count * max_padded_bytes],
-                input_slab: vec![0u8; SHUFFLE2X_BATCH_CAP * max_padded_bytes],
+                input_slab: Vec::new(),
                 batch_tables: vec![Shuffle2xTable::zeroed(); output_count * SHUFFLE2X_BATCH_CAP],
                 batch_source_indices: [0; SHUFFLE2X_BATCH_CAP],
             }
@@ -884,9 +885,10 @@ impl TiledReconstructionBackend {
         let max_slab_words = engine.batch_slab_words(max_chunk_len);
         TiledReconState::BitSliced {
             max_plane_words,
+            max_slab_words,
             current_plane_words: 0,
             output_tiles: vec![0u64; max_output_words],
-            input_slab: vec![0u64; max_slab_words],
+            input_slab: Vec::new(),
             schedules: vec![BatchXorSchedule::default(); output_count],
             batch_source_indices: [0; BATCH_CAP],
             engine,
@@ -936,12 +938,16 @@ impl TiledReconstructionBackend {
         let slot = self.batch_len;
         let full = match &mut self.state {
             TiledReconState::BitSliced {
+                max_slab_words,
                 current_plane_words,
                 input_slab,
                 batch_source_indices,
                 engine,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(*max_slab_words, 0);
+                }
                 let slab_words = (*current_plane_words) * SLAB_PLANES;
                 engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
                 batch_source_indices[slot] = source_idx;
@@ -949,11 +955,15 @@ impl TiledReconstructionBackend {
             }
             #[cfg(target_arch = "x86_64")]
             TiledReconState::Shuffle2xAvx2 {
+                max_padded_bytes,
                 current_padded_bytes,
                 input_slab,
                 batch_source_indices,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(SHUFFLE2X_BATCH_CAP * (*max_padded_bytes), 0);
+                }
                 Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == SHUFFLE2X_BATCH_CAP

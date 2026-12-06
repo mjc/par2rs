@@ -30,6 +30,7 @@ enum TiledBackendState {
     #[cfg(not(feature = "fearless-simd"))]
     BitSliced {
         max_plane_words: usize,
+        max_slab_words: usize,
         current_plane_words: usize,
         output_tiles: Vec<u64>,
         input_slab: Vec<u64>,
@@ -69,6 +70,7 @@ pub struct CreateRecoveryBackend {
     pub source_count: usize,
     pub chunk_len: usize,
     pub coeffs: Vec<u16>,
+    max_chunk_len: usize,
     recovery_count: usize,
     transfer_buffers: Vec<AlignedVec>,
     batch_len: usize,
@@ -102,7 +104,7 @@ impl CreateRecoveryBackend {
                 max_padded_bytes,
                 current_padded_bytes: 0,
                 output_tiles: vec![0u8; recovery_count * max_padded_bytes],
-                input_slab: vec![0u8; SHUFFLE2X_BATCH_CAP * max_padded_bytes],
+                input_slab: Vec::new(),
                 batch_tables: vec![Shuffle2xTable::zeroed(); recovery_count * SHUFFLE2X_BATCH_CAP],
                 batch_source_indices: [0; SHUFFLE2X_BATCH_CAP],
             }
@@ -122,10 +124,9 @@ impl CreateRecoveryBackend {
             source_count,
             chunk_len: 0,
             coeffs,
+            max_chunk_len,
             recovery_count,
-            transfer_buffers: (0..TRANSFER_BUFFER_COUNT)
-                .map(|_| AlignedVec::new_zeroed(max_chunk_len))
-                .collect(),
+            transfer_buffers: Vec::new(),
             batch_len: 0,
             state,
         }
@@ -139,9 +140,10 @@ impl CreateRecoveryBackend {
         let max_slab_words = engine.batch_slab_words(max_chunk_len);
         TiledBackendState::BitSliced {
             max_plane_words,
+            max_slab_words,
             current_plane_words: 0,
             output_tiles: vec![0u64; max_output_words],
-            input_slab: vec![0u64; max_slab_words],
+            input_slab: Vec::new(),
             schedules: vec![BatchXorSchedule::default(); recovery_count],
             batch_source_indices: [0; BATCH_CAP],
             engine,
@@ -278,7 +280,18 @@ impl CreateRecoveryBackend {
     }
 
     #[inline]
+    fn ensure_transfer_buffers(&mut self) {
+        if self.transfer_buffers.is_empty() {
+            let max_chunk_len = self.max_chunk_len;
+            self.transfer_buffers = (0..TRANSFER_BUFFER_COUNT)
+                .map(|_| AlignedVec::new_zeroed(max_chunk_len))
+                .collect();
+        }
+    }
+
+    #[inline]
     pub fn prepare_transfer_buffer(&mut self, ring_index: usize) -> &mut [u8] {
+        self.ensure_transfer_buffers();
         let idx = ring_index % self.transfer_buffers.len();
         let chunk = &mut self.transfer_buffers[idx][..self.chunk_len];
         chunk.fill(0);
@@ -296,12 +309,16 @@ impl CreateRecoveryBackend {
             TiledBackendState::FearlessSimd(state) => state.stage(input_chunk, source_idx, slot),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
+                max_slab_words,
                 current_plane_words,
                 input_slab,
                 batch_source_indices,
                 engine,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(*max_slab_words, 0);
+                }
                 let slab_words = (*current_plane_words) * SLAB_PLANES;
                 engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
                 batch_source_indices[slot] = source_idx;
@@ -309,11 +326,15 @@ impl CreateRecoveryBackend {
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
+                max_padded_bytes,
                 current_padded_bytes,
                 input_slab,
                 batch_source_indices,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(SHUFFLE2X_BATCH_CAP * (*max_padded_bytes), 0);
+                }
                 Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == SHUFFLE2X_BATCH_CAP
@@ -328,6 +349,7 @@ impl CreateRecoveryBackend {
 
     #[inline]
     pub fn add_transfer_input(&mut self, source_idx: usize, ring_index: usize) {
+        self.ensure_transfer_buffers();
         let idx = ring_index % self.transfer_buffers.len();
         debug_assert!(self.chunk_len <= self.transfer_buffers[idx].len());
 
@@ -338,12 +360,16 @@ impl CreateRecoveryBackend {
             TiledBackendState::FearlessSimd(state) => state.stage(input_chunk, source_idx, slot),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
+                max_slab_words,
                 current_plane_words,
                 input_slab,
                 batch_source_indices,
                 engine,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(*max_slab_words, 0);
+                }
                 let slab_words = (*current_plane_words) * SLAB_PLANES;
                 engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
                 batch_source_indices[slot] = source_idx;
@@ -351,11 +377,15 @@ impl CreateRecoveryBackend {
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
+                max_padded_bytes,
                 current_padded_bytes,
                 input_slab,
                 batch_source_indices,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(SHUFFLE2X_BATCH_CAP * (*max_padded_bytes), 0);
+                }
                 Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == SHUFFLE2X_BATCH_CAP
