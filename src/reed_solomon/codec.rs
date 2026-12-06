@@ -1431,6 +1431,32 @@ fn active_recon_batch_capacity() -> usize {
 }
 
 #[inline]
+fn choose_global_transform_chunk_size(
+    num_missing: usize,
+    short_count: usize,
+    slice_size: usize,
+    max_working_bytes: usize,
+) -> Option<usize> {
+    if slice_size == 0 || !slice_size.is_multiple_of(2) {
+        return None;
+    }
+    let live_slots = num_missing
+        .saturating_mul(3)
+        .saturating_add(short_count)
+        .max(1);
+    let raw_budget = max_working_bytes / live_slots;
+    let budget_chunk = if raw_budget >= 8192 {
+        (raw_budget / 8192) * 8192
+    } else {
+        raw_budget & !1
+    };
+    if budget_chunk < 2 {
+        return None;
+    }
+    Some(budget_chunk.min(slice_size))
+}
+
+#[inline]
 fn chunked_reconstruction_chunk_size(
     slice_size: usize,
     num_missing: usize,
@@ -1804,7 +1830,7 @@ impl ReconstructionEngine {
         } else {
             Vec::new()
         };
-        let eval_plan = if all_u16_exp && self.slice_size > 0 {
+        let eval_plan = if all_u16_exp && self.slice_size > 0 && self.slice_size.is_multiple_of(2) {
             choose_eval_plan(valid_available.len(), &exp_u16)
         } else {
             EvalPlan::Dense
@@ -1822,109 +1848,137 @@ impl ReconstructionEngine {
             };
         }
 
+        const MAX_GLOBAL_TRANSFORM_WORKING_BYTES: usize = 128 * 1024 * 1024;
         if eval_plan != EvalPlan::Dense {
-            let matrix_inv_flat = match self.invert_missing_matrix_flat(global_missing_indices) {
-                Ok(m) => m,
-                Err(e) => {
-                    return ReconstructionResult {
-                        success: false,
-                        reconstructed_slices: HashMap::default(),
-                        error_message: Some(e),
-                    };
-                }
-            };
-
-            let mut padded_short: Vec<(usize, Vec<u8>)> = Vec::new();
+            let mut short_slot_for_pos: Vec<Option<usize>> = vec![None; valid_available.len()];
+            let mut short_count = 0usize;
             for (pos, &global_idx) in valid_available.iter().enumerate() {
-                let d = &all_slices[&global_idx];
-                if d.len() < self.slice_size {
-                    let mut buf = vec![0u8; self.slice_size];
-                    buf[..d.len()].copy_from_slice(d);
-                    padded_short.push((pos, buf));
+                if all_slices[&global_idx].len() < self.slice_size {
+                    short_slot_for_pos[pos] = Some(short_count);
+                    short_count += 1;
                 }
             }
-            let mut short_iter = padded_short.iter().peekable();
-            let mut avail_refs: Vec<&[u8]> = Vec::with_capacity(valid_available.len());
-            for (pos, &global_idx) in valid_available.iter().enumerate() {
-                if short_iter.peek().is_some_and(|&&(p, _)| p == pos) {
-                    let (_, buf) = short_iter.next().expect("peeked");
-                    avail_refs.push(&buf[..self.slice_size]);
+
+            if let Some(t_chunk_size) = choose_global_transform_chunk_size(
+                num_missing,
+                short_count,
+                self.slice_size,
+                MAX_GLOBAL_TRANSFORM_WORKING_BYTES,
+            ) {
+                let matrix_inv_flat = match self.invert_missing_matrix_flat(global_missing_indices)
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return ReconstructionResult {
+                            success: false,
+                            reconstructed_slices: HashMap::default(),
+                            error_message: Some(e),
+                        };
+                    }
+                };
+
+                let mut short_bufs: Vec<Vec<u8>> =
+                    (0..short_count).map(|_| vec![0u8; t_chunk_size]).collect();
+                let mut syndromes: Vec<Vec<u8>> =
+                    (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect();
+                let mut solve_backend = TiledReconstructionBackend::new(
+                    num_missing,
+                    num_missing,
+                    matrix_inv_flat,
+                    t_chunk_size,
+                );
+                let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
+                    .map(|_| vec![0u8; self.slice_size])
+                    .collect();
+                let mut chunk_outputs: Vec<Vec<u8>> = if t_chunk_size < self.slice_size {
+                    (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect()
                 } else {
-                    avail_refs.push(&all_slices[&global_idx][..self.slice_size]);
-                }
-            }
+                    Vec::new()
+                };
 
-            let mut syndromes: Vec<Vec<u8>> = (0..num_missing)
-                .map(|_| vec![0u8; self.slice_size])
-                .collect();
-            let mut syn_refs: Vec<&mut [u8]> =
-                syndromes.iter_mut().map(|v| v.as_mut_slice()).collect();
-            eval_vandermonde_transform(
-                &self.base_values,
-                &valid_available,
-                &avail_refs,
-                &exp_u16,
-                &mut syn_refs,
-                eval_plan,
-            );
-            drop(syn_refs);
+                let mut offset = 0usize;
+                while offset < self.slice_size {
+                    let chunk_len = (self.slice_size - offset).min(t_chunk_size);
+                    for (pos, &global_idx) in valid_available.iter().enumerate() {
+                        if let Some(slot) = short_slot_for_pos[pos] {
+                            let d = &all_slices[&global_idx];
+                            if d.len() < offset + chunk_len {
+                                let buf = &mut short_bufs[slot][..chunk_len];
+                                if d.len() <= offset {
+                                    buf.fill(0);
+                                } else {
+                                    let avail = d.len() - offset;
+                                    buf[..avail].copy_from_slice(&d[offset..]);
+                                    buf[avail..].fill(0);
+                                }
+                            }
+                        }
+                    }
 
-            for (r, pkt) in self.recovery_slices.iter().take(num_missing).enumerate() {
-                let copy_len = pkt.recovery_data.len().min(self.slice_size);
-                if copy_len > 0 {
-                    process_slice_xor(
-                        &pkt.recovery_data[..copy_len],
-                        &mut syndromes[r][..copy_len],
+                    let mut avail_refs: Vec<&[u8]> = Vec::with_capacity(valid_available.len());
+                    for (pos, &global_idx) in valid_available.iter().enumerate() {
+                        let d = &all_slices[&global_idx];
+                        if d.len() >= offset + chunk_len {
+                            avail_refs.push(&d[offset..offset + chunk_len]);
+                        } else {
+                            let slot =
+                                short_slot_for_pos[pos].expect("short slice has scratch slot");
+                            avail_refs.push(&short_bufs[slot][..chunk_len]);
+                        }
+                    }
+
+                    let mut syn_refs: Vec<&mut [u8]> =
+                        syndromes.iter_mut().map(|v| &mut v[..chunk_len]).collect();
+                    eval_vandermonde_transform(
+                        &self.base_values,
+                        &valid_available,
+                        &avail_refs,
+                        &exp_u16,
+                        &mut syn_refs,
+                        eval_plan,
                     );
-                }
-            }
+                    drop(syn_refs);
 
-            let chunk_size =
-                chunked_reconstruction_chunk_size(self.slice_size, num_missing, self.slice_size);
-            let mut solve_backend = TiledReconstructionBackend::new(
-                num_missing,
-                num_missing,
-                matrix_inv_flat,
-                chunk_size,
-            );
-            let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
-                .map(|_| vec![0u8; self.slice_size])
-                .collect();
-            let mut chunk_outputs: Vec<Vec<u8>> = if chunk_size < self.slice_size {
-                (0..num_missing).map(|_| vec![0u8; chunk_size]).collect()
-            } else {
-                Vec::new()
-            };
-
-            let mut offset = 0usize;
-            while offset < self.slice_size {
-                let chunk_len = (self.slice_size - offset).min(chunk_size);
-                solve_backend.begin_chunk(chunk_len);
-                for (r, syn) in syndromes.iter().enumerate() {
-                    solve_backend.add_input(r, &syn[offset..offset + chunk_len]);
-                }
-                if chunk_size >= self.slice_size {
-                    solve_backend.finish_chunk_into(&mut output_buffers);
-                } else {
-                    for buf in &mut chunk_outputs {
-                        buf.resize(chunk_len, 0);
+                    for (r, pkt) in self.recovery_slices.iter().take(num_missing).enumerate() {
+                        let src_len = pkt.recovery_data.len();
+                        if offset < src_len {
+                            let copy_len = (src_len - offset).min(chunk_len);
+                            process_slice_xor(
+                                &pkt.recovery_data[offset..offset + copy_len],
+                                &mut syndromes[r][..copy_len],
+                            );
+                        }
                     }
-                    solve_backend.finish_chunk_into(&mut chunk_outputs);
-                    for (dst, src) in output_buffers.iter_mut().zip(chunk_outputs.iter()) {
-                        dst[offset..offset + chunk_len].copy_from_slice(&src[..chunk_len]);
-                    }
-                }
-                offset += chunk_len;
-            }
 
-            for (&missing_global_idx, buffer) in global_missing_indices.iter().zip(output_buffers) {
-                reconstructed_slices.insert(missing_global_idx, buffer);
+                    solve_backend.begin_chunk(chunk_len);
+                    let syn_ro_refs: Vec<&[u8]> =
+                        syndromes.iter().map(|s| &s[..chunk_len]).collect();
+                    solve_backend.process_direct_refs(0, &syn_ro_refs);
+                    if t_chunk_size >= self.slice_size {
+                        solve_backend.finish_chunk_into(&mut output_buffers);
+                    } else {
+                        for buf in &mut chunk_outputs {
+                            buf.resize(chunk_len, 0);
+                        }
+                        solve_backend.finish_chunk_into(&mut chunk_outputs);
+                        for (dst, src) in output_buffers.iter_mut().zip(chunk_outputs.iter()) {
+                            dst[offset..offset + chunk_len].copy_from_slice(&src[..chunk_len]);
+                        }
+                    }
+                    offset += chunk_len;
+                }
+
+                for (&missing_global_idx, buffer) in
+                    global_missing_indices.iter().zip(output_buffers)
+                {
+                    reconstructed_slices.insert(missing_global_idx, buffer);
+                }
+                return ReconstructionResult {
+                    success: true,
+                    reconstructed_slices,
+                    error_message: None,
+                };
             }
-            return ReconstructionResult {
-                success: true,
-                reconstructed_slices,
-                error_message: None,
-            };
         }
 
         let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
@@ -2286,8 +2340,10 @@ impl ReconstructionEngine {
         } else {
             Vec::new()
         };
+        const MAX_CHUNKED_TRANSFORM_WORKING_BYTES: usize = 256 * 1024 * 1024;
         let eval_plan = if all_u16_exp
             && self.slice_size > 0
+            && self.slice_size.is_multiple_of(2)
             && (requested_chunk_size >= 8192 || self.slice_size <= requested_chunk_size)
         {
             choose_eval_plan(valid_available.len(), &exp_u16)
@@ -2296,149 +2352,158 @@ impl ReconstructionEngine {
         };
 
         if eval_plan != EvalPlan::Dense {
-            let matrix_inv_flat = match self.invert_missing_matrix_flat(global_missing_indices) {
-                Ok(m) => m,
-                Err(e) => {
-                    return ReconstructionResult {
-                        success: false,
-                        reconstructed_slices: HashMap::default(),
-                        error_message: Some(e),
-                    };
-                }
-            };
-            let (mut syn_acc, t_chunk_size) = TransformSyndromeAcc::new(
+            let use_parallel = rayon::current_num_threads() > 1;
+            let solver_live_slots = num_missing
+                .saturating_mul(if use_parallel { 3 } else { 2 })
+                .saturating_add(1);
+            if let Some((mut syn_acc, t_chunk_size)) = TransformSyndromeAcc::try_new(
                 &self.base_values,
                 &valid_available,
                 &exp_u16,
                 requested_chunk_size,
                 self.slice_size,
                 eval_plan,
-            );
-            let num_chunks = self.slice_size.div_ceil(t_chunk_size);
-            print!("\rRepairing: 0.0%");
-            std::io::Write::flush(&mut std::io::stdout()).ok();
-
-            let use_parallel = rayon::current_num_threads() > 1;
-            let mut syndromes: Vec<Vec<u8>> =
-                (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect();
-            let mut rec_scratch = vec![0u8; t_chunk_size];
-            let mut solve_backend = TiledReconstructionBackend::new(
-                num_missing,
-                num_missing,
-                matrix_inv_flat,
-                t_chunk_size,
-            );
-            let mut output_buffers: Vec<Vec<u8>> = if use_parallel {
-                (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect()
-            } else {
-                Vec::new()
-            };
-            let mut single_output_scratch: Vec<u8> = if use_parallel {
-                Vec::new()
-            } else {
-                vec![0u8; t_chunk_size]
-            };
-
-            for chunk_idx in 0..num_chunks {
-                let chunk_offset = chunk_idx * t_chunk_size;
-                let current_chunk_size = (self.slice_size - chunk_offset).min(t_chunk_size);
-                let percentage = (chunk_idx as f64 / num_chunks as f64) * 100.0;
-                print!("\rRepairing: {:.1}%", percentage);
+                solver_live_slots,
+                MAX_CHUNKED_TRANSFORM_WORKING_BYTES,
+            ) {
+                let matrix_inv_flat = match self.invert_missing_matrix_flat(global_missing_indices)
+                {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return ReconstructionResult {
+                            success: false,
+                            reconstructed_slices: HashMap::default(),
+                            error_message: Some(e),
+                        };
+                    }
+                };
+                let num_chunks = self.slice_size.div_ceil(t_chunk_size);
+                print!("\rRepairing: 0.0%");
                 std::io::Write::flush(&mut std::io::stdout()).ok();
 
-                if let Err(error_message) = syn_acc.compute_chunk_syndromes(
-                    &valid_available,
-                    chunk_offset,
-                    current_chunk_size,
-                    input_provider,
-                    &mut syndromes,
-                ) {
-                    return ReconstructionResult {
-                        success: false,
-                        reconstructed_slices: HashMap::default(),
-                        error_message: Some(error_message),
-                    };
-                }
-
-                for (r, pkt) in self.recovery_slices.iter().take(num_missing).enumerate() {
-                    let valid_bytes = match recovery_provider.read_recovery_chunk_into(
-                        pkt.exponent as usize,
-                        chunk_offset,
-                        &mut rec_scratch[..current_chunk_size],
-                    ) {
-                        Ok(n) => n,
-                        Err(e) => {
-                            return ReconstructionResult {
-                                success: false,
-                                reconstructed_slices: HashMap::default(),
-                                error_message: Some(format!(
-                                    "Failed to read recovery chunk: {}",
-                                    e
-                                )),
-                            };
-                        }
-                    };
-                    if valid_bytes > 0 {
-                        process_slice_xor(
-                            &rec_scratch[..valid_bytes],
-                            &mut syndromes[r][..valid_bytes],
-                        );
-                    }
-                }
-
-                solve_backend.begin_chunk(current_chunk_size);
-                for (r, syn) in syndromes.iter().enumerate() {
-                    solve_backend.add_input(r, &syn[..current_chunk_size]);
-                }
-
-                if use_parallel {
-                    solve_backend.finish_chunk_into(&mut output_buffers);
-                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate()
-                    {
-                        if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
-                            let out_chunk = &output_buffers[out_idx][..current_chunk_size];
-                            if let Err(e) = writer.write_all(out_chunk) {
-                                return ReconstructionResult {
-                                    success: false,
-                                    reconstructed_slices: HashMap::default(),
-                                    error_message: Some(format!(
-                                        "Failed to write output chunk: {}",
-                                        e
-                                    )),
-                                };
-                            }
-                        }
-                    }
+                let mut syndromes: Vec<Vec<u8>> =
+                    (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect();
+                let mut rec_scratch = vec![0u8; t_chunk_size];
+                let mut solve_backend = TiledReconstructionBackend::new(
+                    num_missing,
+                    num_missing,
+                    matrix_inv_flat,
+                    t_chunk_size,
+                );
+                let mut output_buffers: Vec<Vec<u8>> = if use_parallel {
+                    (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect()
                 } else {
-                    solve_backend.flush_and_begin_finish();
-                    let out_scratch = &mut single_output_scratch[..current_chunk_size];
-                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate()
-                    {
-                        if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
-                            solve_backend.finish_output_into(out_idx, out_scratch);
-                            if let Err(e) = writer.write_all(out_scratch) {
+                    Vec::new()
+                };
+                let mut single_output_scratch: Vec<u8> = if use_parallel {
+                    Vec::new()
+                } else {
+                    vec![0u8; t_chunk_size]
+                };
+
+                for chunk_idx in 0..num_chunks {
+                    let chunk_offset = chunk_idx * t_chunk_size;
+                    let current_chunk_size = (self.slice_size - chunk_offset).min(t_chunk_size);
+                    let percentage = (chunk_idx as f64 / num_chunks as f64) * 100.0;
+                    print!("\rRepairing: {:.1}%", percentage);
+                    std::io::Write::flush(&mut std::io::stdout()).ok();
+
+                    if let Err(error_message) = syn_acc.compute_chunk_syndromes(
+                        &valid_available,
+                        chunk_offset,
+                        current_chunk_size,
+                        input_provider,
+                        &mut syndromes,
+                    ) {
+                        return ReconstructionResult {
+                            success: false,
+                            reconstructed_slices: HashMap::default(),
+                            error_message: Some(error_message),
+                        };
+                    }
+
+                    for (r, pkt) in self.recovery_slices.iter().take(num_missing).enumerate() {
+                        let valid_bytes = match recovery_provider.read_recovery_chunk_into(
+                            pkt.exponent as usize,
+                            chunk_offset,
+                            &mut rec_scratch[..current_chunk_size],
+                        ) {
+                            Ok(n) => n,
+                            Err(e) => {
                                 return ReconstructionResult {
                                     success: false,
                                     reconstructed_slices: HashMap::default(),
                                     error_message: Some(format!(
-                                        "Failed to write output chunk: {}",
+                                        "Failed to read recovery chunk: {}",
                                         e
                                     )),
                                 };
                             }
+                        };
+                        if valid_bytes > 0 {
+                            process_slice_xor(
+                                &rec_scratch[..valid_bytes],
+                                &mut syndromes[r][..valid_bytes],
+                            );
+                        }
+                    }
+
+                    solve_backend.begin_chunk(current_chunk_size);
+                    let syn_refs: Vec<&[u8]> =
+                        syndromes.iter().map(|s| &s[..current_chunk_size]).collect();
+                    solve_backend.process_direct_refs(0, &syn_refs);
+
+                    if use_parallel {
+                        solve_backend.finish_chunk_into(&mut output_buffers);
+                        for (out_idx, &missing_global_idx) in
+                            global_missing_indices.iter().enumerate()
+                        {
+                            if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
+                                let out_chunk = &output_buffers[out_idx][..current_chunk_size];
+                                if let Err(e) = writer.write_all(out_chunk) {
+                                    return ReconstructionResult {
+                                        success: false,
+                                        reconstructed_slices: HashMap::default(),
+                                        error_message: Some(format!(
+                                            "Failed to write output chunk: {}",
+                                            e
+                                        )),
+                                    };
+                                }
+                            }
+                        }
+                    } else {
+                        solve_backend.flush_and_begin_finish();
+                        let out_scratch = &mut single_output_scratch[..current_chunk_size];
+                        for (out_idx, &missing_global_idx) in
+                            global_missing_indices.iter().enumerate()
+                        {
+                            if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
+                                solve_backend.finish_output_into(out_idx, out_scratch);
+                                if let Err(e) = writer.write_all(out_scratch) {
+                                    return ReconstructionResult {
+                                        success: false,
+                                        reconstructed_slices: HashMap::default(),
+                                        error_message: Some(format!(
+                                            "Failed to write output chunk: {}",
+                                            e
+                                        )),
+                                    };
+                                }
+                            }
                         }
                     }
                 }
-            }
 
-            print!("\rRepairing: 100.0%");
-            println!();
-            std::io::Write::flush(&mut std::io::stdout()).ok();
-            return ReconstructionResult {
-                success: true,
-                reconstructed_slices: HashMap::default(),
-                error_message: None,
-            };
+                print!("\rRepairing: 100.0%");
+                println!();
+                std::io::Write::flush(&mut std::io::stdout()).ok();
+                return ReconstructionResult {
+                    success: true,
+                    reconstructed_slices: HashMap::default(),
+                    error_message: None,
+                };
+            }
         }
 
         let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
@@ -4712,60 +4777,64 @@ mod tests {
         assert_eq!(res_max.reconstructed_slices[&2], all_slices[2]);
     }
 
-    #[test]
-    fn transform_chunked_repair_rounds_down_odd_chunk_cap_to_word_boundary() {
+    struct TransformTestMemProvider {
+        slices: Vec<Vec<u8>>,
+        available: Vec<usize>,
+        slice_size: usize,
+    }
+
+    impl crate::repair::slice_provider::SliceProvider for TransformTestMemProvider {
+        fn read_chunk(
+            &mut self,
+            slice_index: usize,
+            offset: usize,
+            size: usize,
+        ) -> crate::repair::slice_provider::Result<crate::repair::slice_provider::ChunkData>
+        {
+            let end = (offset + size).min(self.slice_size);
+            Ok(crate::repair::slice_provider::ChunkData::new(
+                self.slices[slice_index][offset..end].to_vec(),
+            ))
+        }
+        fn is_slice_available(&self, slice_index: usize) -> bool {
+            self.available.contains(&slice_index)
+        }
+        fn available_slices(&self) -> Vec<usize> {
+            self.available.clone()
+        }
+        fn get_slice_size(&self, _slice_index: usize) -> Option<usize> {
+            Some(self.slice_size)
+        }
+        fn verify_slice(
+            &mut self,
+            _slice_index: usize,
+        ) -> crate::repair::slice_provider::Result<Option<bool>> {
+            Ok(None)
+        }
+    }
+
+    fn build_transform_codec_fixture(
+        total_slices: usize,
+        num_missing: usize,
+        slice_size: usize,
+    ) -> (
+        Vec<Vec<u8>>,
+        Vec<u16>,
+        tempfile::TempDir,
+        crate::repair::slice_provider::RecoverySliceProvider,
+        ReconstructionEngine,
+    ) {
         use crate::reed_solomon::encoder::RecoveryBlockEncoder;
-        use crate::reed_solomon::transform::{choose_eval_plan, EvalPlan, TransformSyndromeAcc};
-        use crate::repair::slice_provider::{
-            ChunkData, RecoverySliceProvider, Result as SliceProviderResult, SliceProvider,
-        };
-
-        struct MemProvider {
-            slices: Vec<Vec<u8>>,
-            available: Vec<usize>,
-            slice_size: usize,
-        }
-        impl SliceProvider for MemProvider {
-            fn read_chunk(
-                &mut self,
-                slice_index: usize,
-                offset: usize,
-                size: usize,
-            ) -> SliceProviderResult<ChunkData> {
-                let end = (offset + size).min(self.slice_size);
-                Ok(ChunkData::new(
-                    self.slices[slice_index][offset..end].to_vec(),
-                ))
-            }
-            fn is_slice_available(&self, slice_index: usize) -> bool {
-                self.available.contains(&slice_index)
-            }
-            fn available_slices(&self) -> Vec<usize> {
-                self.available.clone()
-            }
-            fn get_slice_size(&self, _slice_index: usize) -> Option<usize> {
-                Some(self.slice_size)
-            }
-            fn verify_slice(&mut self, _slice_index: usize) -> SliceProviderResult<Option<bool>> {
-                Ok(None)
-            }
-        }
-
-        // Transform-eligible (N, M) pair with a 16,384-byte slice and an odd
-        // 8,193-byte requested chunk cap that must round down to an even word boundary.
-        let total_slices = 2_304usize;
-        let num_missing = 256usize;
-        let slice_size = 16_384usize;
-        let odd_cap = 8_193usize;
+        use crate::repair::slice_provider::RecoverySliceProvider;
 
         let exponents: Vec<u16> = (0..num_missing as u16).collect();
-        let plan = choose_eval_plan(total_slices - num_missing, &exponents);
-        assert_ne!(plan, EvalPlan::Dense, "test expects transform path");
-
         let all_slices: Vec<Vec<u8>> = (0..total_slices)
             .map(|s| {
                 (0..slice_size)
-                    .map(|i| ((i.wrapping_mul(29) ^ s.wrapping_mul(17) ^ (i >> 5)) & 0xFF) as u8)
+                    .map(|i| {
+                        ((i.wrapping_mul(29) ^ s.wrapping_mul(17) ^ (i >> 5) ^ (i >> 13)) & 0xFF)
+                            as u8
+                    })
                     .collect()
             })
             .collect();
@@ -4802,6 +4871,25 @@ mod tests {
         }
 
         let engine = ReconstructionEngine::new(slice_size, total_slices, packets);
+        (all_slices, exponents, dir, recovery_provider, engine)
+    }
+
+    #[test]
+    fn transform_chunked_repair_rounds_down_odd_chunk_cap_to_word_boundary() {
+        use crate::reed_solomon::transform::{choose_eval_plan, EvalPlan, TransformSyndromeAcc};
+
+        // Transform-eligible (N, M) pair with a 16,384-byte slice and an odd
+        // 8,193-byte requested chunk cap that must round down to an even word boundary.
+        let total_slices = 2_304usize;
+        let num_missing = 256usize;
+        let slice_size = 16_384usize;
+        let odd_cap = 8_193usize;
+
+        let (all_slices, exponents, _dir, recovery_provider, engine) =
+            build_transform_codec_fixture(total_slices, num_missing, slice_size);
+        let plan = choose_eval_plan(total_slices - num_missing, &exponents);
+        assert_ne!(plan, EvalPlan::Dense, "test expects transform path");
+
         let missing: Vec<usize> = (0..num_missing).map(|i| i * 8 + 1).collect();
         let available: Vec<usize> = (0..total_slices).filter(|i| !missing.contains(i)).collect();
 
@@ -4817,7 +4905,7 @@ mod tests {
         assert_eq!(chosen_chunk % 2, 0);
         assert!(chosen_chunk <= odd_cap);
 
-        let mut provider = MemProvider {
+        let mut provider = TransformTestMemProvider {
             slices: all_slices.clone(),
             available,
             slice_size,
@@ -4842,5 +4930,87 @@ mod tests {
         for &m in &missing {
             assert_eq!(writers[&m], all_slices[m]);
         }
+    }
+
+    #[test]
+    fn transform_crossover_odd_slice_size_falls_back_cleanly() {
+        use crate::reed_solomon::transform::{choose_eval_plan, EvalPlan};
+
+        let total_slices = 2_304usize;
+        let num_missing = 256usize;
+        let slice_size = 131usize;
+
+        let (all_slices, exponents, _dir, recovery_provider, engine) =
+            build_transform_codec_fixture(total_slices, num_missing, slice_size);
+        let plan = choose_eval_plan(total_slices - num_missing, &exponents);
+        assert_ne!(
+            plan,
+            EvalPlan::Dense,
+            "(N=2304, M=256) should cross over above Dense so odd slice fallback is exercised"
+        );
+
+        let missing: Vec<usize> = (0..num_missing).map(|i| i * 8 + 1).collect();
+        let available: Vec<usize> = (0..total_slices).filter(|i| !missing.contains(i)).collect();
+
+        let available_map: HashMap<usize, Vec<u8>> = available
+            .iter()
+            .map(|&idx| (idx, all_slices[idx].clone()))
+            .collect();
+        let global_res =
+            engine.reconstruct_missing_slices_global(&available_map, &missing, total_slices);
+        assert!(
+            global_res.success,
+            "odd slice global fallback failed: {:?}",
+            global_res.error_message
+        );
+        for &m in &missing {
+            // In GF(2^16), full 2-byte words reconstruct bit-identically; a truncated
+            // odd trailing byte has no high byte stored in 131-byte recovery blocks.
+            assert_eq!(
+                global_res.reconstructed_slices[&m][..slice_size - 1],
+                all_slices[m][..slice_size - 1]
+            );
+        }
+
+        let mut provider = TransformTestMemProvider {
+            slices: all_slices.clone(),
+            available,
+            slice_size,
+        };
+        let mut writers: HashMap<usize, Vec<u8>> = missing
+            .iter()
+            .map(|&idx| (idx, Vec::with_capacity(slice_size)))
+            .collect();
+        let chunked_res = engine.reconstruct_missing_slices_chunked(
+            &mut provider,
+            &recovery_provider,
+            &missing,
+            &mut writers,
+            slice_size,
+        );
+        assert!(
+            chunked_res.success,
+            "odd slice chunked fallback failed: {:?}",
+            chunked_res.error_message
+        );
+        for &m in &missing {
+            assert_eq!(writers[&m], global_res.reconstructed_slices[&m]);
+        }
+    }
+
+    #[test]
+    fn global_transform_chunk_budget_bounds_chunk_size_and_falls_back_on_tiny_budget() {
+        assert_eq!(
+            choose_global_transform_chunk_size(256, 0, 131, 128 * 1024 * 1024),
+            None
+        );
+        assert_eq!(
+            choose_global_transform_chunk_size(256, 0, 16_384, 512),
+            None
+        );
+        let bounded = choose_global_transform_chunk_size(256, 4, 1_048_576, 128 * 1024 * 1024)
+            .expect("should fit multiple chunks");
+        assert!(bounded < 1_048_576);
+        assert_eq!(bounded % 8192, 0);
     }
 }

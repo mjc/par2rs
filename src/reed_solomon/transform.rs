@@ -1149,8 +1149,48 @@ pub(crate) fn choose_eval_plan(source_count: usize, exponents: &[u16]) -> EvalPl
     }
 }
 
+/// Execute `num_strips` transform evaluations in bounded waves (~48 MiB retained wave cap)
+/// so multi-core chunking never duplicates the full output set in memory.
+fn run_strip_waves<F>(
+    num_strips: usize,
+    slice_len: usize,
+    output_slices: &mut [&mut [u8]],
+    eval_strip: F,
+) where
+    F: Fn(usize, usize, usize) -> Vec<Vec<u8>> + Sync,
+{
+    let m = output_slices.len();
+    let per_strip_out_bytes = m.saturating_mul(STRIP_BYTES).max(1);
+    let max_wave_bytes = 48 * 1024 * 1024usize;
+    let wave_strips = (max_wave_bytes / per_strip_out_bytes)
+        .max(1)
+        .min(num_strips);
+
+    let mut wave_start = 0usize;
+    while wave_start < num_strips {
+        let wave_end = (wave_start + wave_strips).min(num_strips);
+        let mut wave_outputs: Vec<Vec<Vec<u8>>> = (wave_start..wave_end)
+            .into_par_iter()
+            .map(|strip_idx| {
+                let strip_off = strip_idx * STRIP_BYTES;
+                let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                eval_strip(strip_idx, strip_off, strip_len)
+            })
+            .collect();
+
+        for (offset_idx, strip_res) in wave_outputs.drain(..).enumerate() {
+            let strip_off = (wave_start + offset_idx) * STRIP_BYTES;
+            let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+            for (out_slice, raw) in output_slices.iter_mut().zip(strip_res.iter()) {
+                out_slice[strip_off..strip_off + strip_len].copy_from_slice(raw);
+            }
+        }
+        wave_start = wave_end;
+    }
+}
+
 /// Compute `out[r] = sum_{s in source_indices} base_values[s]^exponents[r] * input_slices[idx]`
-/// using the selected transform plan, parallelized across cache-resident strips when enabled.
+/// using the selected transform plan, parallelized across bounded waves of cache-resident strips.
 pub(crate) fn eval_vandermonde_transform(
     base_values: &[u16],
     source_indices: &[usize],
@@ -1186,11 +1226,11 @@ pub(crate) fn eval_vandermonde_transform(
             debug_assert_eq!(count, exponents.len());
             let pre = precompute_power_sum(&active_bases, first_exp, count);
             if num_strips > 1 && rayon::current_num_threads() > 1 {
-                let mut strip_outputs: Vec<Vec<Vec<u8>>> = (0..num_strips)
-                    .into_par_iter()
-                    .map(|strip_idx| {
-                        let strip_off = strip_idx * STRIP_BYTES;
-                        let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                run_strip_waves(
+                    num_strips,
+                    slice_len,
+                    output_slices,
+                    |_strip_idx, strip_off, strip_len| {
                         let band_padded = ops.padded_bytes(strip_len);
                         let out_bands = eval_strip_power_sum_tree(
                             &pre,
@@ -1204,16 +1244,8 @@ pub(crate) fn eval_vandermonde_transform(
                             gf_table,
                         );
                         finish_strip_outputs(ops, &out_bands, count, strip_len)
-                    })
-                    .collect();
-
-                for (strip_idx, strip_res) in strip_outputs.drain(..).enumerate() {
-                    let strip_off = strip_idx * STRIP_BYTES;
-                    let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
-                    for (out_slice, raw) in output_slices.iter_mut().zip(strip_res.iter()) {
-                        out_slice[strip_off..strip_off + strip_len].copy_from_slice(raw);
-                    }
-                }
+                    },
+                );
             } else {
                 for strip_idx in 0..num_strips {
                     let strip_off = strip_idx * STRIP_BYTES;
@@ -1242,11 +1274,11 @@ pub(crate) fn eval_vandermonde_transform(
         EvalPlan::Crt255x257 => {
             let pre_crt = CrtPrecompute::new(&active_bases, exponents, gf_table);
             if num_strips > 1 && rayon::current_num_threads() > 1 {
-                let mut strip_outputs: Vec<Vec<Vec<u8>>> = (0..num_strips)
-                    .into_par_iter()
-                    .map(|strip_idx| {
-                        let strip_off = strip_idx * STRIP_BYTES;
-                        let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                run_strip_waves(
+                    num_strips,
+                    slice_len,
+                    output_slices,
+                    |_strip_idx, strip_off, strip_len| {
                         let band_padded = ops.padded_bytes(strip_len);
                         let out_bands = eval_strip_crt_255x257(
                             &pre_crt,
@@ -1260,16 +1292,8 @@ pub(crate) fn eval_vandermonde_transform(
                             gf_table,
                         );
                         finish_strip_outputs(ops, &out_bands, exponents.len(), strip_len)
-                    })
-                    .collect();
-
-                for (strip_idx, strip_res) in strip_outputs.drain(..).enumerate() {
-                    let strip_off = strip_idx * STRIP_BYTES;
-                    let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
-                    for (out_slice, raw) in output_slices.iter_mut().zip(strip_res.iter()) {
-                        out_slice[strip_off..strip_off + strip_len].copy_from_slice(raw);
-                    }
-                }
+                    },
+                );
             } else {
                 for strip_idx in 0..num_strips {
                     let strip_off = strip_idx * STRIP_BYTES;
@@ -1891,17 +1915,21 @@ pub(crate) struct CrtBucket {
 }
 
 impl TransformSyndromeAcc {
-    /// Plan a chunked transform accumulator and choose a memory-safe chunk size.
+    /// Plan a chunked transform accumulator within `max_working_bytes`, accounting for
+    /// `extra_live_slots` (syndromes, solver tiles, output buffers) held alongside it.
     ///
-    /// Returns `(accumulator, chosen_chunk_size)`.
-    pub(crate) fn new(
+    /// Returns `None` if even a minimal transform chunk does not fit within the budget.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_new(
         base_values: &[u16],
         valid_available: &[usize],
         exponents: &[u16],
         requested_chunk_size: usize,
         slice_size: usize,
         plan: EvalPlan,
-    ) -> (Self, usize) {
+        extra_live_slots: usize,
+        max_working_bytes: usize,
+    ) -> Option<(Self, usize)> {
         let ops = BandSimd::detect();
         let gf_table = Galois16::table();
         let m = exponents.len();
@@ -1916,14 +1944,22 @@ impl TransformSyndromeAcc {
         } else {
             slice_size.max(1)
         };
+        if requested_chunk_size < 2 && slice_size > 1 {
+            return None;
+        }
 
-        // When M is large or memory budget for tree stack exceeds ~96 MiB at >= 32 KiB chunks,
-        // prefer streaming CRT buckets whose working buffer is independent of N and M.
+        let read_batch_slots = 64usize.min(active_bases.len().max(1));
+
+        // Account for tree stacks + read batch + caller solver buffers under shared working budget.
         let use_tree = match plan {
             EvalPlan::PowerSumTree { .. } => {
                 let depth = (active_bases.len().max(2)).ilog2() as usize + 1;
-                let per_strip_stack_bytes = depth.saturating_mul(m).saturating_mul(STRIP_BYTES);
-                per_strip_stack_bytes.saturating_mul(4) <= 96 * 1024 * 1024
+                let tree_slots = depth.saturating_mul(m);
+                let total_slots = tree_slots
+                    .saturating_add(read_batch_slots)
+                    .saturating_add(extra_live_slots)
+                    .max(1);
+                max_working_bytes / total_slots >= STRIP_BYTES.min(caller_cap)
             }
             _ => false,
         };
@@ -1931,12 +1967,23 @@ impl TransformSyndromeAcc {
         if use_tree {
             if let EvalPlan::PowerSumTree { first_exp, count } = plan {
                 let depth = (active_bases.len().max(2)).ilog2() as usize + 1;
-                let per_strip = depth.saturating_mul(m).saturating_mul(STRIP_BYTES).max(1);
-                let max_strips = (96 * 1024 * 1024 / per_strip).max(1);
-                let budget_chunk = max_strips.saturating_mul(STRIP_BYTES);
-                let chosen = caller_cap.min(budget_chunk);
+                let total_slots = depth
+                    .saturating_mul(m)
+                    .saturating_add(read_batch_slots)
+                    .saturating_add(extra_live_slots)
+                    .max(1);
+                let raw_budget = max_working_bytes / total_slots;
+                let budget_chunk = if raw_budget >= STRIP_BYTES {
+                    (raw_budget / STRIP_BYTES) * STRIP_BYTES
+                } else {
+                    raw_budget & !1
+                };
+                if budget_chunk < 2 && slice_size > 1 {
+                    return None;
+                }
+                let chosen = caller_cap.min(budget_chunk.max(1));
                 let pre = precompute_power_sum(&active_bases, first_exp, count);
-                return (
+                return Some((
                     Self {
                         ops,
                         mode: SyndromeAccMode::Tree {
@@ -1950,7 +1997,7 @@ impl TransformSyndromeAcc {
                         exponents: exponents.to_vec(),
                     },
                     chosen,
-                );
+                ));
             }
         }
 
@@ -1960,10 +2007,22 @@ impl TransformSyndromeAcc {
         } else {
             255usize
         };
-        let budget = 64 * 1024 * 1024usize;
-        let max_crt_chunk =
-            ((budget / (slots_needed + m).max(1)) / STRIP_BYTES).max(4) * STRIP_BYTES;
-        let chosen = caller_cap.min(max_crt_chunk);
+        // Simultaneously live buffers: CRT input strips + CRT output accumulators + read batch + solver.
+        let total_crt_slots = slots_needed
+            .saturating_add(m)
+            .saturating_add(read_batch_slots)
+            .saturating_add(extra_live_slots)
+            .max(1);
+        let raw_crt_budget = max_working_bytes / total_crt_slots;
+        let max_crt_chunk = if raw_crt_budget >= STRIP_BYTES {
+            (raw_crt_budget / STRIP_BYTES).max(1) * STRIP_BYTES
+        } else {
+            raw_crt_budget & !1
+        };
+        if max_crt_chunk < 2 && slice_size > 1 {
+            return None;
+        }
+        let chosen = caller_cap.min(max_crt_chunk.max(1));
 
         let mut buckets = Vec::new();
         if pre.prefer_u_outer {
@@ -1986,14 +2045,36 @@ impl TransformSyndromeAcc {
             }
         }
 
-        (
+        Some((
             Self {
                 ops,
                 mode: SyndromeAccMode::Crt { pre, buckets },
                 exponents: exponents.to_vec(),
             },
             chosen,
+        ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new(
+        base_values: &[u16],
+        valid_available: &[usize],
+        exponents: &[u16],
+        requested_chunk_size: usize,
+        slice_size: usize,
+        plan: EvalPlan,
+    ) -> (Self, usize) {
+        Self::try_new(
+            base_values,
+            valid_available,
+            exponents,
+            requested_chunk_size,
+            slice_size,
+            plan,
+            0,
+            64 * 1024 * 1024,
         )
+        .expect("default 64 MiB transform budget should accommodate small test inputs")
     }
 
     /// Evaluate all `exponents` for the chunk `[chunk_offset .. chunk_offset + chunk_len]`
@@ -2762,12 +2843,13 @@ mod tests {
             for &m in &uniq_missing {
                 writers.insert(m, Vec::with_capacity(slice_len));
             }
+            let chunk_cap = if n >= 4096 { slice_len } else { 64 };
             let chunked_res = engine.reconstruct_missing_slices_chunked(
                 &mut provider,
                 &rec_provider,
                 &uniq_missing,
                 &mut writers,
-                64,
+                chunk_cap,
             );
             assert!(
                 chunked_res.success,
@@ -2781,6 +2863,44 @@ mod tests {
                 );
             }
         }
+
+        // Verify the 4,096-source noncontiguous case uses EvalPlan::Crt255x257 on chunked repair
+        // when chunk_cap >= slice_len and falls back to Dense cleanly under extreme memory limits.
+        let crt_exps: Vec<u16> = (0..320u16).map(|k| k * 3 + 1).collect();
+        let crt_avail_count = 4096 - 300;
+        assert_eq!(
+            choose_eval_plan(crt_avail_count, &crt_exps[..300]),
+            EvalPlan::Crt255x257
+        );
+        let tiny_bases = RecoveryBlockEncoder::new(16_384, 4096)
+            .base_values()
+            .to_vec();
+        let crt_avail: Vec<usize> = (0..crt_avail_count).collect();
+        assert!(TransformSyndromeAcc::try_new(
+            &tiny_bases,
+            &crt_avail,
+            &crt_exps[..300],
+            16_384,
+            16_384,
+            EvalPlan::Crt255x257,
+            2000,
+            1024, // smaller than minimum 2-byte transform chunk
+        )
+        .is_none());
+        // Verify 1-strip budget allows 8192 bytes cleanly even when M = 4096.
+        let big_exps: Vec<u16> = (0..4096u16).collect();
+        let (_, one_strip_chunk) = TransformSyndromeAcc::try_new(
+            &tiny_bases,
+            &(0..2048).collect::<Vec<_>>(),
+            &big_exps,
+            65_536,
+            65_536,
+            EvalPlan::Crt255x257,
+            2 * 4096,
+            128 * 1024 * 1024,
+        )
+        .expect("1-strip CRT fits within 128 MiB");
+        assert!((STRIP_BYTES..=65_536).contains(&one_strip_chunk));
 
         // Verify TransformSyndromeAcc never raises chunk size above caller's requested limit.
         let avail_bases = RecoveryBlockEncoder::new(16_384, 2048)

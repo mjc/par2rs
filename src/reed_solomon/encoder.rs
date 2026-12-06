@@ -183,7 +183,11 @@ impl RecoveryBlockEncoder {
                 .collect());
         }
 
-        let plan = choose_eval_plan(self.total_input_blocks, exponents);
+        let plan = if self.block_size.is_multiple_of(2) {
+            choose_eval_plan(self.total_input_blocks, exponents)
+        } else {
+            EvalPlan::Dense
+        };
         if plan != EvalPlan::Dense {
             let source_indices: Vec<usize> = (0..self.total_input_blocks).collect();
             let mut outputs: Vec<Vec<u8>> = (0..exponents.len())

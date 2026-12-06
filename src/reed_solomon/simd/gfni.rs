@@ -274,6 +274,9 @@ pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
         (output_count - 1) * slab_stride + batch_len
     };
     debug_assert!(batch_tables.len() >= min_tables_len);
+    if output_count == 0 || batch_len == 0 {
+        return;
+    }
 
     let half = GFNI_TILE_BYTES / 2;
     let slab_ptr = slab_tile.as_ptr();
