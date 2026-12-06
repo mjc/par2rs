@@ -781,20 +781,26 @@ impl OutputFileCache {
 
         let mut guard = self.inner.lock().expect("output cache mutex poisoned");
         rollback.armed = false;
-        guard.reserved = guard.reserved.saturating_sub(1);
         guard.stamp = guard.stamp.wrapping_add(1);
         let stamp = guard.stamp;
 
         if let Some(existing) = guard.entries.get_mut(&target_idx) {
             existing.stamp = stamp;
             existing.in_use += 1;
+            let handle = Arc::clone(&existing.file);
+            // Close the duplicate descriptor before releasing the reserved slot
+            // so live open output handles never exceed `self.cap`.
+            drop(shared);
+            guard.reserved = guard.reserved.saturating_sub(1);
+            self.cvar.notify_all();
             return Ok(OutputHandleGuard {
                 cache: self,
                 target_idx,
-                file: Some(Arc::clone(&existing.file)),
+                file: Some(handle),
             });
         }
 
+        guard.reserved = guard.reserved.saturating_sub(1);
         guard.entries.insert(
             target_idx,
             CachedOutputSlot {
@@ -2576,7 +2582,8 @@ fn writeback_single_pass(
     budget: usize,
 ) -> Result<Vec<FileRepairOutcome>> {
     let slice_size = recovery_set.slice_size.as_usize();
-    let (verify_chunk_cap, _) = compute_verify_budget_params(budget, threads, slice_size);
+    let (verify_chunk_cap, verify_threads) =
+        compute_verify_budget_params(budget, threads, slice_size);
 
     // Group `missing_targets` indices by `target_idx`.
     let mut per_file_missing: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
@@ -2594,7 +2601,7 @@ fn writeback_single_pass(
             missing_targets,
             reconstructed,
             slice_size,
-            threads,
+            verify_threads,
             verify_chunk_cap,
         );
         FileRepairOutcome {
@@ -2603,7 +2610,7 @@ fn writeback_single_pass(
         }
     };
 
-    let outcomes = run_in_pool(threads, || {
+    let outcomes = run_in_pool(verify_threads, || {
         if targets.len() > 1 {
             targets
                 .par_iter()
