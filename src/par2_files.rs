@@ -9,7 +9,7 @@ use crate::Packet;
 use rayon::prelude::*;
 use rustc_hash::FxHashSet as HashSet;
 use std::fs;
-use std::io::{BufReader, Read, Seek};
+use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -70,8 +70,8 @@ impl PacketSet {
 /// Type alias for I/O results in this module
 type IoResult<T> = std::io::Result<T>;
 
-/// Buffer size for reading PAR2 files (1MB - recovery slices can be 100KB+ each)
-const BUFFER_SIZE: usize = 1024 * 1024;
+/// Small header buffer for metadata-only recovery scans (avoids over-reading skipped payloads)
+const METADATA_HEADER_BUFFER_SIZE: usize = 4096;
 
 /// PAR2 packet header size in bytes
 const PACKET_HEADER_SIZE: usize = 64;
@@ -350,11 +350,8 @@ fn parse_par2_file_impl(
     seen_packet_hashes: &mut HashSet<Md5Hash>,
     include_recovery_slices: bool,
 ) -> IoResult<Vec<Packet>> {
-    let file = fs::File::open(par2_file)?;
-    // Use 1MB buffer - recovery slices can be 100KB+ each
-    let mut buffered = BufReader::with_capacity(BUFFER_SIZE, file);
     let (all_packets, _recovery_count) =
-        crate::packets::parse_packets_with_options(&mut buffered, include_recovery_slices);
+        crate::packets::parse_packets_from_file_with_options(par2_file, include_recovery_slices)?;
 
     // Filter out packets we've already seen (based on packet MD5)
     Ok(all_packets
@@ -391,10 +388,8 @@ fn parse_single_file(
     }
 
     // Parse without deduplication - that happens at the global level
-    let file = fs::File::open(par2_file)?;
-    let mut buffered = BufReader::with_capacity(BUFFER_SIZE, file);
     let (packets, recovery_block_count) =
-        crate::packets::parse_packets_with_options(&mut buffered, include_recovery_slices);
+        crate::packets::parse_packets_from_file_with_options(par2_file, include_recovery_slices)?;
 
     let result = ParseResult {
         packets,
@@ -626,7 +621,9 @@ fn parse_recovery_metadata_from_file(
     }
 
     let file = File::open(par2_file)?;
-    let mut reader = BufReader::with_capacity(BUFFER_SIZE, file);
+    // Use a small header buffer so seeking past large recovery slice bodies does
+    // not over-read megabytes of discarded payload into userspace.
+    let mut reader = BufReader::with_capacity(METADATA_HEADER_BUFFER_SIZE, file);
 
     let metadata_list: Vec<_> =
         std::iter::from_fn(|| parse_next_recovery_metadata(&mut reader, par2_file).transpose())

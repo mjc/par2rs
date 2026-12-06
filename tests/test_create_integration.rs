@@ -240,6 +240,91 @@ fn forced_chunked_create_verifies_with_par2cmdline() {
 }
 
 #[test]
+fn forced_chunked_create_hashes_verify_and_repair_with_par2rs() {
+    let temp = tempdir().unwrap();
+    let file_a = temp.path().join("chunked_a.dat");
+    let file_b = temp.path().join("chunked_b.dat");
+    let par2_file = temp.path().join("chunked.par2");
+
+    // Multi-file input with distinct varied bytes, partial last block, and >16 source blocks
+    // so both single-batch and double-buffered chunked loops are exercised.
+    let data_a = create_varied_test_file(&file_a, 4096).unwrap();
+    let mut data_b = create_varied_test_file(&file_b, 18 * 1024 + 333).unwrap();
+    for (idx, byte) in data_b.iter_mut().enumerate() {
+        *byte ^= 0xA5u8.wrapping_add((idx >> 8) as u8);
+    }
+    fs::write(&file_b, &data_b).unwrap();
+
+    let reporter = Box::new(par2rs::create::ConsoleCreateReporter::new(true));
+    let mut context = par2rs::create::CreateContextBuilder::new()
+        .output_name(par2_file.to_str().unwrap())
+        .source_files(vec![file_a.clone(), file_b.clone()])
+        .block_size(1024)
+        .recovery_block_count(3)
+        .memory_limit(64)
+        .reporter(reporter)
+        .build()
+        .unwrap();
+
+    context.create().unwrap();
+
+    // Check FileDescriptionPacket full-file MD5s directly against ground truth.
+    let par2_files = par2rs::par2_files::collect_par2_files(&par2_file);
+    let packet_set = par2rs::par2_files::load_par2_packets(&par2_files, true, false);
+    let expected_a = par2rs::checksum::compute_md5(&data_a);
+    let expected_b = par2rs::checksum::compute_md5(&data_b);
+    let mut saw_a = false;
+    let mut saw_b = false;
+    for packet in &packet_set.packets {
+        if let par2rs::Packet::FileDescription(fd) = packet {
+            let name = String::from_utf8_lossy(&fd.file_name)
+                .trim_end_matches('\0')
+                .to_string();
+            if name == "chunked_a.dat" {
+                assert_eq!(fd.md5_hash, expected_a, "chunked_a.dat full MD5 mismatch");
+                saw_a = true;
+            } else if name == "chunked_b.dat" {
+                assert_eq!(fd.md5_hash, expected_b, "chunked_b.dat full MD5 mismatch");
+                saw_b = true;
+            }
+        }
+    }
+    assert!(saw_a && saw_b, "missing file description packets");
+
+    // Verify intact set with par2rs.
+    let verify_results = par2rs::verify::comprehensive_verify_files(
+        packet_set,
+        &par2rs::verify::VerificationConfig::default(),
+        &par2rs::reporters::SilentVerificationReporter,
+        temp.path(),
+    );
+    assert_eq!(verify_results.missing_block_count, 0);
+    assert_eq!(verify_results.corrupted_file_count, 0);
+
+    // Corrupt two blocks across both files and verify full repair restores exact bytes.
+    let mut corrupt_a = data_a.clone();
+    corrupt_a[512] ^= 0xFF;
+    fs::write(&file_a, &corrupt_a).unwrap();
+
+    let mut corrupt_b = data_b.clone();
+    corrupt_b[17 * 1024 + 10] ^= 0x5A;
+    fs::write(&file_b, &corrupt_b).unwrap();
+
+    let (_ctx, repair_result) = par2rs::repair::repair_files(
+        par2_file.to_str().unwrap(),
+        Box::new(par2rs::repair::SilentReporter),
+        &par2rs::verify::VerificationConfig::default(),
+    )
+    .unwrap();
+    assert!(
+        matches!(repair_result, par2rs::repair::RepairResult::Success { .. }),
+        "expected repair success, got {repair_result:?}"
+    );
+    assert_eq!(fs::read(&file_a).unwrap(), data_a);
+    assert_eq!(fs::read(&file_b).unwrap(), data_b);
+}
+
+#[test]
 fn test_create_with_explicit_block_size() {
     if !par2_available() {
         eprintln!("Skipping test: par2cmdline-turbo not available");

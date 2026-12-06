@@ -336,6 +336,406 @@ pub fn parse_packets_with_options<R: Read + Seek>(
     (packets, recovery_block_count)
 }
 
+/// Parse packets from a filesystem file, validating skipped recovery packets
+/// in parallel via Rayon when `include_recovery_slices` is false.
+///
+/// Preserves the packet ordering and corruption-recovery semantics of
+/// [`parse_packets_with_options`], while advancing past recovery slice payloads
+/// in O(1) during the header scan and hashing recovery bodies across worker
+/// threads.
+pub fn parse_packets_from_file_with_options(
+    path: &std::path::Path,
+    include_recovery_slices: bool,
+) -> std::io::Result<(Vec<Packet>, usize)> {
+    let file = std::fs::File::open(path)?;
+
+    if include_recovery_slices {
+        let mut buffered = std::io::BufReader::with_capacity(1024 * 1024, file);
+        return Ok(parse_packets_with_options(&mut buffered, true));
+    }
+
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        let mut buffered = std::io::BufReader::with_capacity(1024 * 1024, file);
+        return Ok(parse_packets_with_options(
+            &mut buffered,
+            include_recovery_slices,
+        ));
+    }
+
+    parse_packets_from_open_file(path, file, metadata.len())
+}
+
+/// Recovery slice packet discovered during the fast header scan, queued for
+/// parallel MD5 validation.
+struct PendingRecoveryPacket {
+    header_offset: u64,
+    length: u64,
+    expected_md5: [u8; 16],
+    hashed_header: [u8; 32],
+}
+
+const MIN_RECOVERY_PACKET_SIZE: u64 = 68;
+const RECOVERY_VALIDATE_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_PENDING_RECOVERY_BATCH: usize = 4096;
+
+#[cfg(unix)]
+#[inline]
+fn read_exact_at_pos(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn read_exact_at_pos(file: &mut std::fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(buf)
+}
+
+fn find_next_magic_in_file(
+    file: &mut std::fs::File,
+    mut offset: u64,
+    file_len: u64,
+) -> std::io::Result<Option<u64>> {
+    const SCAN_CHUNK: usize = 8192;
+    let mut buf = [0u8; SCAN_CHUNK];
+    let mut carry = 0usize;
+
+    while offset < file_len {
+        let to_read = (file_len - offset).min((SCAN_CHUNK - carry) as u64) as usize;
+        if to_read == 0 {
+            break;
+        }
+        read_exact_at_pos(file, offset, &mut buf[carry..carry + to_read])?;
+        let valid_len = carry + to_read;
+        if let Some(rel) = buf[..valid_len]
+            .windows(MAGIC_BYTES.len())
+            .position(|window| window == MAGIC_BYTES)
+        {
+            return Ok(Some(offset - carry as u64 + rel as u64));
+        }
+        offset += to_read as u64;
+        let keep = valid_len.min(MAGIC_BYTES.len() - 1);
+        buf.copy_within(valid_len - keep..valid_len, 0);
+        carry = keep;
+    }
+
+    Ok(None)
+}
+
+#[cfg(unix)]
+fn validate_pending_recovery_packet_unix(
+    file: &std::fs::File,
+    pending: &PendingRecoveryPacket,
+    scratch: &mut [u8],
+) -> bool {
+    use md5::Digest;
+    use std::os::unix::fs::FileExt;
+
+    let mut hasher = crate::checksum::new_md5_hasher();
+    hasher.update(pending.hashed_header);
+
+    let mut offset = pending.header_offset + MIN_PACKET_SIZE;
+    let mut remaining = pending.length - MIN_PACKET_SIZE;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len() as u64) as usize;
+        if file.read_exact_at(&mut scratch[..to_read], offset).is_err() {
+            return false;
+        }
+        hasher.update(&scratch[..to_read]);
+        offset += to_read as u64;
+        remaining -= to_read as u64;
+    }
+
+    let computed_md5: [u8; 16] = hasher.finalize().into();
+    computed_md5 == pending.expected_md5
+}
+
+#[cfg(not(any(unix, windows)))]
+fn validate_pending_recovery_packet_seek<R: Read + Seek>(
+    file: &mut R,
+    pending: &PendingRecoveryPacket,
+    scratch: &mut [u8],
+) -> bool {
+    use md5::Digest;
+
+    if file
+        .seek(SeekFrom::Start(pending.header_offset + MIN_PACKET_SIZE))
+        .is_err()
+    {
+        return false;
+    }
+
+    let mut hasher = crate::checksum::new_md5_hasher();
+    hasher.update(pending.hashed_header);
+
+    let mut remaining = pending.length - MIN_PACKET_SIZE;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len() as u64) as usize;
+        if file.read_exact(&mut scratch[..to_read]).is_err() {
+            return false;
+        }
+        hasher.update(&scratch[..to_read]);
+        remaining -= to_read as u64;
+    }
+
+    let computed_md5: [u8; 16] = hasher.finalize().into();
+    computed_md5 == pending.expected_md5
+}
+
+#[cfg(unix)]
+fn validate_pending_recovery_packets_parallel(
+    _path: &std::path::Path,
+    file: &std::fs::File,
+    pending: &[PendingRecoveryPacket],
+) -> usize {
+    use rayon::prelude::*;
+
+    pending
+        .par_iter()
+        .map_init(
+            || vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE],
+            |scratch, item| usize::from(validate_pending_recovery_packet_unix(file, item, scratch)),
+        )
+        .sum()
+}
+
+#[cfg(windows)]
+fn validate_pending_recovery_packet_windows(
+    file: &std::fs::File,
+    pending: &PendingRecoveryPacket,
+    scratch: &mut [u8],
+) -> bool {
+    use md5::Digest;
+    use std::os::windows::fs::FileExt;
+
+    let mut hasher = crate::checksum::new_md5_hasher();
+    hasher.update(pending.hashed_header);
+
+    let mut offset = pending.header_offset + MIN_PACKET_SIZE;
+    let mut remaining = pending.length - MIN_PACKET_SIZE;
+    while remaining > 0 {
+        let to_read = remaining.min(scratch.len() as u64) as usize;
+        let mut filled = 0usize;
+        while filled < to_read {
+            match file.seek_read(&mut scratch[filled..to_read], offset + filled as u64) {
+                Ok(0) | Err(_) => return false,
+                Ok(n) => filled += n,
+            }
+        }
+        hasher.update(&scratch[..to_read]);
+        offset += to_read as u64;
+        remaining -= to_read as u64;
+    }
+
+    let computed_md5: [u8; 16] = hasher.finalize().into();
+    computed_md5 == pending.expected_md5
+}
+
+#[cfg(windows)]
+fn validate_pending_recovery_packets_parallel(
+    _path: &std::path::Path,
+    file: &std::fs::File,
+    pending: &[PendingRecoveryPacket],
+) -> usize {
+    use rayon::prelude::*;
+
+    pending
+        .par_iter()
+        .map_init(
+            || vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE],
+            |scratch, item| {
+                usize::from(validate_pending_recovery_packet_windows(
+                    file, item, scratch,
+                ))
+            },
+        )
+        .sum()
+}
+
+#[cfg(not(any(unix, windows)))]
+fn validate_pending_recovery_packets_parallel(
+    path: &std::path::Path,
+    file: &std::fs::File,
+    pending: &[PendingRecoveryPacket],
+) -> usize {
+    use rayon::prelude::*;
+    use std::sync::Mutex;
+
+    let fallback_file = Mutex::new(file);
+    pending
+        .par_iter()
+        .map_init(
+            || {
+                (
+                    std::fs::File::open(path).ok(),
+                    vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE],
+                )
+            },
+            |(file_opt, scratch), item| {
+                if let Some(worker_file) = file_opt.as_mut() {
+                    return usize::from(validate_pending_recovery_packet_seek(
+                        worker_file,
+                        item,
+                        scratch,
+                    ));
+                }
+                let shared = fallback_file
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let mut file_ref = &**shared;
+                usize::from(validate_pending_recovery_packet_seek(
+                    &mut file_ref,
+                    item,
+                    scratch,
+                ))
+            },
+        )
+        .sum()
+}
+
+fn validate_pending_recovery_batch(
+    path: &std::path::Path,
+    scan_file: &mut std::fs::File,
+    pending_recovery: &mut Vec<PendingRecoveryPacket>,
+) -> usize {
+    if pending_recovery.is_empty() {
+        return 0;
+    }
+
+    let valid = if pending_recovery.len() == 1 || rayon::current_num_threads() <= 1 {
+        let mut scratch = vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE];
+        pending_recovery
+            .iter()
+            .filter(|pending| {
+                #[cfg(unix)]
+                {
+                    validate_pending_recovery_packet_unix(scan_file, pending, &mut scratch)
+                }
+                #[cfg(windows)]
+                {
+                    validate_pending_recovery_packet_windows(scan_file, pending, &mut scratch)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    validate_pending_recovery_packet_seek(scan_file, pending, &mut scratch)
+                }
+            })
+            .count()
+    } else {
+        validate_pending_recovery_packets_parallel(path, scan_file, pending_recovery)
+    };
+
+    pending_recovery.clear();
+    valid
+}
+
+fn parse_packets_from_open_file(
+    path: &std::path::Path,
+    mut scan_file: std::fs::File,
+    file_len: u64,
+) -> std::io::Result<(Vec<Packet>, usize)> {
+    let mut packets = Vec::new();
+    let mut pending_recovery = Vec::new();
+    let mut recovery_block_count = 0usize;
+    let mut pos: u64 = 0;
+
+    while pos + MIN_PACKET_SIZE <= file_len {
+        let mut raw = [0u8; 64];
+        if read_exact_at_pos(&mut scan_file, pos, &mut raw).is_err() {
+            break;
+        }
+
+        let magic: [u8; 8] = raw[0..8].try_into().unwrap();
+        if magic != *MAGIC_BYTES {
+            match find_next_magic_in_file(&mut scan_file, pos + 1, file_len) {
+                Ok(Some(magic_pos)) => {
+                    pos = magic_pos;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+
+        let length = u64::from_le_bytes(raw[8..16].try_into().unwrap());
+        if !(MIN_PACKET_SIZE..=MAX_PACKET_SIZE).contains(&length) {
+            break;
+        }
+
+        let packet_type: [u8; 16] = raw[48..64].try_into().unwrap();
+        let body_offset = pos + MIN_PACKET_SIZE;
+
+        if packet_type == recovery_slice_packet::TYPE_OF_PACKET {
+            if length < MIN_RECOVERY_PACKET_SIZE {
+                match find_next_magic_in_file(&mut scan_file, body_offset, file_len) {
+                    Ok(Some(magic_pos)) => {
+                        pos = magic_pos;
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+
+            match pos.checked_add(length) {
+                Some(packet_end) if packet_end <= file_len => {
+                    let mut expected_md5 = [0u8; 16];
+                    expected_md5.copy_from_slice(&raw[16..32]);
+                    let mut hashed_header = [0u8; 32];
+                    hashed_header.copy_from_slice(&raw[32..64]);
+                    pending_recovery.push(PendingRecoveryPacket {
+                        header_offset: pos,
+                        length,
+                        expected_md5,
+                        hashed_header,
+                    });
+                    if pending_recovery.len() >= MAX_PENDING_RECOVERY_BATCH {
+                        recovery_block_count += validate_pending_recovery_batch(
+                            path,
+                            &mut scan_file,
+                            &mut pending_recovery,
+                        );
+                    }
+                    pos = packet_end;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+
+        let Some(packet_end) = pos.checked_add(length) else {
+            break;
+        };
+        if packet_end > file_len {
+            break;
+        }
+
+        let packet_length = length as usize;
+        let mut packet_data = vec![0u8; packet_length];
+        packet_data[..64].copy_from_slice(&raw);
+        if read_exact_at_pos(&mut scan_file, body_offset, &mut packet_data[64..]).is_err() {
+            match find_next_magic_in_file(&mut scan_file, body_offset, file_len) {
+                Ok(Some(magic_pos)) => {
+                    pos = magic_pos;
+                    continue;
+                }
+                _ => break,
+            }
+        }
+
+        let mut cursor = std::io::Cursor::new(&packet_data);
+        if let Ok(packet) = Packet::match_packet_type(&mut cursor, &packet_type) {
+            packets.push(packet);
+        }
+        pos = packet_end;
+    }
+
+    recovery_block_count +=
+        validate_pending_recovery_batch(path, &mut scan_file, &mut pending_recovery);
+
+    Ok((packets, recovery_block_count))
+}
+
 /// Validate a recovery packet by streaming its body into an MD5 hasher
 /// without allocating heap memory for the recovery payload.
 fn validate_recovery_packet<R: Read + Seek>(
@@ -344,7 +744,6 @@ fn validate_recovery_packet<R: Read + Seek>(
 ) -> std::io::Result<()> {
     use md5::Digest;
 
-    const MIN_RECOVERY_PACKET_SIZE: u64 = 68;
     if header.length < MIN_RECOVERY_PACKET_SIZE {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -891,6 +1290,153 @@ mod tests {
             let (packets, recovery_count) = parse_packets_with_options(&mut cursor, false);
             assert_eq!(recovery_count, 0);
             assert!(packets.is_empty());
+        }
+
+        fn build_valid_recovery_packet_bytes(
+            set_id: [u8; 16],
+            exponent: u32,
+            payload: &[u8],
+        ) -> Vec<u8> {
+            let recovery_type = recovery_slice_packet::TYPE_OF_PACKET;
+            let mut md5_input = Vec::with_capacity(36 + payload.len());
+            md5_input.extend_from_slice(&set_id);
+            md5_input.extend_from_slice(recovery_type);
+            md5_input.extend_from_slice(&exponent.to_le_bytes());
+            md5_input.extend_from_slice(payload);
+            let md5 = crate::checksum::compute_md5_bytes(&md5_input);
+
+            let total_length = 68u64 + payload.len() as u64;
+            let mut out = Vec::with_capacity(total_length as usize);
+            out.extend_from_slice(MAGIC_BYTES);
+            out.extend_from_slice(&total_length.to_le_bytes());
+            out.extend_from_slice(&md5);
+            out.extend_from_slice(&set_id);
+            out.extend_from_slice(recovery_type);
+            out.extend_from_slice(&exponent.to_le_bytes());
+            out.extend_from_slice(payload);
+            out
+        }
+
+        #[test]
+        fn parallel_file_recovery_validation_accepts_valid_and_rejects_corrupted() {
+            use std::io::Write;
+
+            let set_id = [0x44u8; 16];
+            let creator_bytes = include_bytes!("../../tests/fixtures/packets/CreatorPacket.par2");
+
+            let mut file_bytes = Vec::new();
+            file_bytes.extend_from_slice(creator_bytes);
+
+            // 8 valid recovery slices spanning > 64 KiB each (exercises multi-chunk pread)
+            // plus 1 corrupted recovery slice in the middle whose payload bit is flipped.
+            for exp in 0u32..9 {
+                let payload: Vec<u8> = (0..(72 * 1024))
+                    .map(|i| ((i + exp as usize * 37) % 251) as u8)
+                    .collect();
+                let mut pkt = build_valid_recovery_packet_bytes(set_id, exp, &payload);
+                if exp == 4 {
+                    // Corrupt a byte deep inside the recovery payload
+                    pkt[68 + 40_000] ^= 0x5A;
+                }
+                file_bytes.extend_from_slice(&pkt);
+            }
+
+            // Append a second distinct Creator packet after all recovery slices to confirm ordering.
+            let second_creator = {
+                use md5::Digest;
+                let creator_info = b"par2rs-second-creator-order-test";
+                let packet_len = 64u64 + creator_info.len() as u64;
+                let mut pkt = Vec::with_capacity(packet_len as usize);
+                pkt.extend_from_slice(MAGIC_BYTES);
+                pkt.extend_from_slice(&packet_len.to_le_bytes());
+                pkt.extend_from_slice(&[0u8; 16]); // MD5 placeholder
+                pkt.extend_from_slice(&set_id);
+                pkt.extend_from_slice(creator_packet::TYPE_OF_PACKET);
+                pkt.extend_from_slice(creator_info);
+                let mut hasher = crate::checksum::new_md5_hasher();
+                hasher.update(&pkt[32..]);
+                let digest: [u8; 16] = hasher.finalize().into();
+                pkt[16..32].copy_from_slice(&digest);
+                pkt
+            };
+            file_bytes.extend_from_slice(&second_creator);
+
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(&file_bytes).unwrap();
+            tmp.flush().unwrap();
+
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let (file_packets, file_recovery_count) = pool
+                .install(|| parse_packets_from_file_with_options(tmp.path(), false))
+                .unwrap();
+
+            let mut cursor = Cursor::new(&file_bytes);
+            let (stream_packets, stream_recovery_count) =
+                parse_packets_with_options(&mut cursor, false);
+
+            assert_eq!(file_recovery_count, 8, "corrupted slice 4 must be rejected");
+            assert_eq!(file_recovery_count, stream_recovery_count);
+            assert_eq!(file_packets.len(), 2);
+            assert_eq!(file_packets.len(), stream_packets.len());
+            match (&file_packets[0], &file_packets[1]) {
+                (Packet::Creator(first), Packet::Creator(second)) => {
+                    assert_ne!(first.creator_info, second.creator_info);
+                    assert_eq!(second.creator_info, b"par2rs-second-creator-order-test");
+                }
+                other => panic!("expected two distinct Creator packets in order, got {other:?}"),
+            }
+        }
+
+        #[test]
+        fn parallel_file_recovery_validation_recovers_after_corrupt_packet_and_truncation() {
+            use std::io::Write;
+
+            let set_id = [0x55u8; 16];
+            let creator_bytes = include_bytes!("../../tests/fixtures/packets/CreatorPacket.par2");
+
+            let mut file_bytes = Vec::new();
+            file_bytes.extend_from_slice(creator_bytes);
+            file_bytes.extend_from_slice(&build_valid_recovery_packet_bytes(
+                set_id,
+                0,
+                &vec![0x11u8; 1024],
+            ));
+
+            // Corrupt recovery packet with bogus length followed by garbage before next Creator packet
+            let mut corrupt = build_valid_recovery_packet_bytes(set_id, 1, &vec![0x22u8; 256]);
+            corrupt[16..32].fill(0x99); // bad MD5
+            file_bytes.extend_from_slice(&corrupt);
+            file_bytes.extend_from_slice(&[0x77u8; 9000]); // spans > 8 KiB magic-scan chunk
+            file_bytes.extend_from_slice(creator_bytes);
+
+            // Trailing valid recovery packet followed by a truncated recovery packet at EOF
+            file_bytes.extend_from_slice(&build_valid_recovery_packet_bytes(
+                set_id,
+                2,
+                &vec![0x33u8; 2048],
+            ));
+            let mut truncated = build_valid_recovery_packet_bytes(set_id, 3, &vec![0x44u8; 2048]);
+            truncated.truncate(120);
+            file_bytes.extend_from_slice(&truncated);
+
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(&file_bytes).unwrap();
+            tmp.flush().unwrap();
+
+            let (file_packets, file_recovery_count) =
+                parse_packets_from_file_with_options(tmp.path(), false).unwrap();
+
+            let mut cursor = Cursor::new(&file_bytes);
+            let (stream_packets, stream_recovery_count) =
+                parse_packets_with_options(&mut cursor, false);
+
+            assert_eq!(file_recovery_count, 2);
+            assert_eq!(file_recovery_count, stream_recovery_count);
+            assert_eq!(file_packets.len(), 2);
+            assert_eq!(file_packets.len(), stream_packets.len());
         }
     }
 }

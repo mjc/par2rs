@@ -19,14 +19,27 @@
 //! Uses James Plank's "Screaming Fast Galois Field Arithmetic" technique adapted
 //! for 16-bit fields (see `simd_pshufb.rs` for details).
 
-use crate::reed_solomon::alloc_aligned_vec;
 use crate::reed_solomon::galois::{gcd, Galois16};
+use crate::reed_solomon::simd::bitsliced::{
+    finish_tile_bitsliced, mul_add_tile_all_outputs, plane_words_for_bytes, tile_layout,
+    BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
+    TILE_PLANE_WORDS,
+};
 use crate::reed_solomon::simd::common::{process_slice_multiply_mode, WriteOp};
+use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::simd::{detect_simd_support, process_slice_multiply_add_simd, SimdLevel};
+use crate::reed_solomon::AlignedVec;
 use crate::RecoverySlicePacket;
 use log::debug;
+use rayon::prelude::*;
 use rustc_hash::FxHashMap as HashMap;
 use std::sync::OnceLock;
+
+#[cfg(target_arch = "x86_64")]
+use crate::reed_solomon::simd::pshufb::{
+    finish_shuffle2x_avx2, mul_add_shuffle2x_tile_all_outputs_avx2, prepare_shuffle2x_avx2,
+    shuffle2x_padded_bytes, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
+};
 
 // Global SIMD level detection (done once at first use)
 static SIMD_LEVEL: OnceLock<SimdLevel> = OnceLock::new();
@@ -784,6 +797,468 @@ impl ReedSolomon {
         Ok(())
     }
 }
+enum TiledReconState {
+    BitSliced {
+        max_plane_words: usize,
+        current_plane_words: usize,
+        output_tiles: Vec<u64>,
+        input_slab: Vec<u64>,
+        schedules: Vec<BatchXorSchedule>,
+        batch_source_indices: [usize; BATCH_CAP],
+        engine: BitSlicedEngine,
+    },
+    #[cfg(target_arch = "x86_64")]
+    Shuffle2xAvx2 {
+        max_padded_bytes: usize,
+        current_padded_bytes: usize,
+        output_tiles: Vec<u8>,
+        input_slab: Vec<u8>,
+        batch_tables: Vec<Shuffle2xTable>,
+        batch_source_indices: [usize; SHUFFLE2X_BATCH_CAP],
+    },
+}
+
+/// Parallel cache-tiled GF(2^16) reconstruction backend reusing the create-side
+/// bit-sliced (ARM64/non-AVX2) and split-byte AVX2 `shuffle2x` (x86-64) engines.
+struct TiledReconstructionBackend {
+    output_count: usize,
+    source_count: usize,
+    chunk_len: usize,
+    coeffs: Vec<u16>,
+    batch_len: usize,
+    state: TiledReconState,
+}
+
+impl TiledReconstructionBackend {
+    fn new(
+        output_count: usize,
+        source_count: usize,
+        coeffs: Vec<u16>,
+        max_chunk_len: usize,
+    ) -> Self {
+        debug_assert_eq!(coeffs.len(), output_count * source_count);
+
+        #[cfg(target_arch = "x86_64")]
+        let state = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+            let max_padded_bytes = shuffle2x_padded_bytes(max_chunk_len);
+            TiledReconState::Shuffle2xAvx2 {
+                max_padded_bytes,
+                current_padded_bytes: 0,
+                output_tiles: vec![0u8; output_count * max_padded_bytes],
+                input_slab: vec![0u8; SHUFFLE2X_BATCH_CAP * max_padded_bytes],
+                batch_tables: vec![Shuffle2xTable::zeroed(); output_count * SHUFFLE2X_BATCH_CAP],
+                batch_source_indices: [0; SHUFFLE2X_BATCH_CAP],
+            }
+        } else {
+            Self::new_bitsliced_state(output_count, max_chunk_len)
+        };
+
+        #[cfg(not(target_arch = "x86_64"))]
+        let state = Self::new_bitsliced_state(output_count, max_chunk_len);
+
+        Self {
+            output_count,
+            source_count,
+            chunk_len: 0,
+            coeffs,
+            batch_len: 0,
+            state,
+        }
+    }
+
+    fn new_bitsliced_state(output_count: usize, max_chunk_len: usize) -> TiledReconState {
+        let engine = BitSlicedEngine::detect();
+        let max_plane_words = plane_words_for_bytes(max_chunk_len);
+        let max_output_words = output_count * max_plane_words * GF16_BITS;
+        let max_slab_words = engine.batch_slab_words(max_chunk_len);
+        TiledReconState::BitSliced {
+            max_plane_words,
+            current_plane_words: 0,
+            output_tiles: vec![0u64; max_output_words],
+            input_slab: vec![0u64; max_slab_words],
+            schedules: vec![BatchXorSchedule::default(); output_count],
+            batch_source_indices: [0; BATCH_CAP],
+            engine,
+        }
+    }
+
+    #[inline]
+    fn begin_chunk(&mut self, chunk_len: usize) {
+        self.chunk_len = chunk_len;
+        self.batch_len = 0;
+
+        match &mut self.state {
+            TiledReconState::BitSliced {
+                max_plane_words,
+                current_plane_words,
+                output_tiles,
+                ..
+            } => {
+                *current_plane_words = plane_words_for_bytes(chunk_len);
+                debug_assert!(*current_plane_words <= *max_plane_words);
+                let active_words = self.output_count * (*current_plane_words) * GF16_BITS;
+                output_tiles[..active_words].fill(0);
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledReconState::Shuffle2xAvx2 {
+                max_padded_bytes,
+                current_padded_bytes,
+                output_tiles,
+                ..
+            } => {
+                *current_padded_bytes = shuffle2x_padded_bytes(chunk_len);
+                debug_assert!(*current_padded_bytes <= *max_padded_bytes);
+                let active_bytes = self.output_count * (*current_padded_bytes);
+                output_tiles[..active_bytes].fill(0);
+            }
+        }
+    }
+
+    #[inline]
+    fn add_input(&mut self, source_idx: usize, input_chunk: &[u8]) {
+        debug_assert!(source_idx < self.source_count);
+        debug_assert_eq!(input_chunk.len(), self.chunk_len);
+        if self.chunk_len == 0 {
+            return;
+        }
+
+        let slot = self.batch_len;
+        let full = match &mut self.state {
+            TiledReconState::BitSliced {
+                current_plane_words,
+                input_slab,
+                batch_source_indices,
+                engine,
+                ..
+            } => {
+                let slab_words = (*current_plane_words) * SLAB_PLANES;
+                engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == BATCH_CAP
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledReconState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == SHUFFLE2X_BATCH_CAP
+            }
+        };
+
+        self.batch_len = slot + 1;
+        if full {
+            self.flush_batch();
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[inline]
+    fn prepare_shuffle2x_slot(src: &[u8], padded_bytes: usize, input_slab: &mut [u8], slot: usize) {
+        let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+        let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+
+        for tile_idx in 0..full_tiles {
+            let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+            let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(src.len());
+            let dst_start =
+                tile_idx * SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES + slot * SHUFFLE2X_TILE_BYTES;
+            unsafe {
+                prepare_shuffle2x_avx2(
+                    &src[byte_start..byte_end],
+                    &mut input_slab[dst_start..dst_start + SHUFFLE2X_TILE_BYTES],
+                );
+            }
+        }
+
+        if tail_bytes > 0 {
+            let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+            let dst_start =
+                full_tiles * SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES + slot * tail_bytes;
+            unsafe {
+                prepare_shuffle2x_avx2(
+                    &src[byte_start..],
+                    &mut input_slab[dst_start..dst_start + tail_bytes],
+                );
+            }
+        }
+    }
+
+    fn flush_batch(&mut self) {
+        if self.batch_len == 0 || self.chunk_len == 0 || self.output_count == 0 {
+            self.batch_len = 0;
+            return;
+        }
+
+        let source_count = self.source_count;
+        let output_count = self.output_count;
+        let batch_len = self.batch_len;
+        let coeffs = &self.coeffs;
+
+        match &mut self.state {
+            TiledReconState::BitSliced {
+                current_plane_words,
+                output_tiles,
+                input_slab,
+                schedules,
+                batch_source_indices,
+                engine,
+                ..
+            } => {
+                let total_plane_words = *current_plane_words;
+                let source_indices = &batch_source_indices[..batch_len];
+                let isa = engine.isa();
+
+                schedules
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(output_idx, schedule)| {
+                        let mut batch_coeffs = [0u16; BATCH_CAP];
+                        for (slot, &source_idx) in source_indices.iter().enumerate() {
+                            batch_coeffs[slot] = coeffs[output_idx * source_count + source_idx];
+                        }
+                        schedule.fill_from_coeffs(&batch_coeffs[..batch_len]);
+                    });
+
+                let schedules_ref = &*schedules;
+                let full_tiles = total_plane_words / TILE_PLANE_WORDS;
+                let tail_words = total_plane_words % TILE_PLANE_WORDS;
+                let full_out_tile_words = output_count * TILE_PLANE_WORDS * GF16_BITS;
+                let full_slab_tile_words = TILE_PLANE_WORDS * SLAB_PLANES;
+                let full_out_total = full_tiles * full_out_tile_words;
+                let full_slab_total = full_tiles * full_slab_tile_words;
+
+                let (full_outputs, tail_outputs) = output_tiles
+                    [..output_count * total_plane_words * GF16_BITS]
+                    .split_at_mut(full_out_total);
+                let (full_slabs, tail_slab) =
+                    input_slab[..total_plane_words * SLAB_PLANES].split_at(full_slab_total);
+
+                let mut run_full = || {
+                    full_outputs
+                        .par_chunks_exact_mut(full_out_tile_words)
+                        .zip(full_slabs.par_chunks_exact(full_slab_tile_words))
+                        .for_each(|(out_tile, slab_tile)| {
+                            mul_add_tile_all_outputs(
+                                schedules_ref,
+                                slab_tile,
+                                TILE_PLANE_WORDS,
+                                out_tile,
+                                isa,
+                            );
+                        });
+                };
+
+                let mut run_tail = || {
+                    mul_add_tile_all_outputs(
+                        schedules_ref,
+                        tail_slab,
+                        tail_words,
+                        tail_outputs,
+                        isa,
+                    );
+                };
+
+                if full_tiles > 0 && tail_words > 0 {
+                    rayon::join(run_full, run_tail);
+                } else if full_tiles > 0 {
+                    run_full();
+                } else if tail_words > 0 {
+                    run_tail();
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledReconState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                output_tiles,
+                input_slab,
+                batch_tables,
+                batch_source_indices,
+                ..
+            } => {
+                let padded_bytes = *current_padded_bytes;
+                let source_indices = &batch_source_indices[..batch_len];
+
+                batch_tables
+                    .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
+                    .enumerate()
+                    .for_each(|(output_idx, table_row)| {
+                        let coeff_row =
+                            &coeffs[output_idx * source_count..(output_idx + 1) * source_count];
+                        for (slot, &source_idx) in source_indices.iter().enumerate() {
+                            let coeff = coeff_row[source_idx];
+                            if coeff > 1 {
+                                table_row[slot] = Shuffle2xTable::from_coeff(coeff);
+                            }
+                        }
+                    });
+
+                let batch_tables_ref = &*batch_tables;
+                let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+                let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+                let full_out_tile_bytes = output_count * SHUFFLE2X_TILE_BYTES;
+                let full_slab_tile_bytes = SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES;
+                let full_out_total = full_tiles * full_out_tile_bytes;
+                let full_slab_total = full_tiles * full_slab_tile_bytes;
+
+                let (full_outputs, tail_outputs) =
+                    output_tiles[..output_count * padded_bytes].split_at_mut(full_out_total);
+                let (full_slabs, tail_slab) =
+                    input_slab[..SHUFFLE2X_BATCH_CAP * padded_bytes].split_at(full_slab_total);
+
+                let mut run_full = || {
+                    full_outputs
+                        .par_chunks_exact_mut(full_out_tile_bytes)
+                        .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
+                        .for_each(|(out_tile, slab_tile)| unsafe {
+                            mul_add_shuffle2x_tile_all_outputs_avx2(
+                                slab_tile,
+                                SHUFFLE2X_TILE_BYTES,
+                                batch_len,
+                                SHUFFLE2X_BATCH_CAP,
+                                source_indices,
+                                source_count,
+                                coeffs,
+                                batch_tables_ref,
+                                out_tile,
+                            );
+                        });
+                };
+
+                let mut run_tail = || unsafe {
+                    mul_add_shuffle2x_tile_all_outputs_avx2(
+                        tail_slab,
+                        tail_bytes,
+                        batch_len,
+                        SHUFFLE2X_BATCH_CAP,
+                        source_indices,
+                        source_count,
+                        coeffs,
+                        batch_tables_ref,
+                        tail_outputs,
+                    );
+                };
+
+                if full_tiles > 0 && tail_bytes > 0 {
+                    rayon::join(run_full, run_tail);
+                } else if full_tiles > 0 {
+                    run_full();
+                } else if tail_bytes > 0 {
+                    run_tail();
+                }
+            }
+        }
+
+        self.batch_len = 0;
+    }
+
+    fn finish_chunk_into(&mut self, output_buffers: &mut [Vec<u8>]) {
+        self.flush_batch();
+
+        let chunk_len = self.chunk_len;
+        let output_count = self.output_count;
+        if chunk_len == 0 || output_count == 0 {
+            return;
+        }
+        debug_assert_eq!(output_buffers.len(), output_count);
+
+        match &self.state {
+            TiledReconState::BitSliced {
+                current_plane_words,
+                output_tiles,
+                engine,
+                ..
+            } => {
+                let total_plane_words = *current_plane_words;
+                if total_plane_words == 0 {
+                    return;
+                }
+                let tiles = total_plane_words.div_ceil(TILE_PLANE_WORDS);
+                let isa = engine.isa();
+
+                output_buffers
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(output_idx, out_buf)| {
+                        debug_assert!(out_buf.len() >= chunk_len);
+                        let out_dst = &mut out_buf[..chunk_len];
+
+                        for tile_idx in 0..tiles {
+                            let (base_out_off, _, plane_words) =
+                                tile_layout(total_plane_words, tile_idx);
+                            let tile_start =
+                                base_out_off * output_count + output_idx * plane_words * GF16_BITS;
+                            let tile_src =
+                                &output_tiles[tile_start..tile_start + plane_words * GF16_BITS];
+                            let byte_start = tile_idx * TILE_BYTES;
+                            let byte_end =
+                                (byte_start + plane_words * BITSLICE_UNIT_BYTES).min(chunk_len);
+                            finish_tile_bitsliced(
+                                tile_src,
+                                &mut out_dst[byte_start..byte_end],
+                                plane_words,
+                                isa,
+                            );
+                        }
+                    });
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledReconState::Shuffle2xAvx2 {
+                current_padded_bytes,
+                output_tiles,
+                ..
+            } => {
+                let padded_bytes = *current_padded_bytes;
+                let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+                let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+                let full_tile_out_stride = output_count * SHUFFLE2X_TILE_BYTES;
+
+                output_buffers
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(output_idx, out_buf)| {
+                        debug_assert!(out_buf.len() >= chunk_len);
+                        let out_dst = &mut out_buf[..chunk_len];
+
+                        for tile_idx in 0..full_tiles {
+                            let src_start =
+                                tile_idx * full_tile_out_stride + output_idx * SHUFFLE2X_TILE_BYTES;
+                            let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+                            let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
+                            unsafe {
+                                finish_shuffle2x_avx2(
+                                    &output_tiles[src_start..src_start + SHUFFLE2X_TILE_BYTES],
+                                    &mut out_dst[byte_start..byte_end],
+                                );
+                            }
+                        }
+
+                        if tail_bytes > 0 {
+                            let src_start =
+                                full_tiles * full_tile_out_stride + output_idx * tail_bytes;
+                            let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+                            unsafe {
+                                finish_shuffle2x_avx2(
+                                    &output_tiles[src_start..src_start + tail_bytes],
+                                    &mut out_dst[byte_start..chunk_len],
+                                );
+                            }
+                        }
+                    });
+            }
+        }
+    }
+}
+
+struct PreparedReconstruction {
+    total_sources: usize,
+    coeffs: Vec<u16>,
+    source_nonzero: Vec<bool>,
+}
+
 /// Result of Reed-Solomon reconstruction
 #[derive(Debug)]
 pub struct ReconstructionResult {
@@ -1021,17 +1496,104 @@ impl ReconstructionEngine {
         }
 
         let num_missing = global_missing_indices.len();
-        let num_words = self.slice_size / 2;
+        let valid_available: Vec<usize> = all_slices
+            .keys()
+            .copied()
+            .filter(|&global_idx| global_idx < self.total_input_slices)
+            .collect();
+
+        let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
+            Ok(p) => p,
+            Err(e) => {
+                return ReconstructionResult {
+                    success: false,
+                    reconstructed_slices: HashMap::default(),
+                    error_message: Some(e),
+                };
+            }
+        };
+
         let mut reconstructed_slices: HashMap<usize, Vec<u8>> = HashMap::default();
+        if self.slice_size == 0 {
+            for &missing_global_idx in global_missing_indices {
+                reconstructed_slices.insert(missing_global_idx, Vec::new());
+            }
+            return ReconstructionResult {
+                success: true,
+                reconstructed_slices,
+                error_message: None,
+            };
+        }
 
-        debug!("Starting Reed-Solomon reconstruction: {} missing slices, {} words per slice ({} total word positions to solve)", 
-               num_missing, num_words, num_words);
+        let mut backend = TiledReconstructionBackend::new(
+            num_missing,
+            prepared.total_sources,
+            prepared.coeffs,
+            self.slice_size,
+        );
+        backend.begin_chunk(self.slice_size);
 
-        // PERFORMANCE OPTIMIZATION: Build and invert the matrix once, then reuse for all word positions
-        // This reduces complexity from O(num_words * num_missing^3) to O(num_missing^3 + num_words * num_missing^2)
+        let mut scratch: Option<AlignedVec> = None;
+
+        for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(num_missing).enumerate() {
+            if !prepared.source_nonzero[eq_idx] {
+                continue;
+            }
+            let data = &recovery_slice.recovery_data;
+            if data.len() >= self.slice_size {
+                backend.add_input(eq_idx, &data[..self.slice_size]);
+            } else {
+                let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(self.slice_size));
+                buf[..data.len()].copy_from_slice(data);
+                buf[data.len()..self.slice_size].fill(0);
+                backend.add_input(eq_idx, buf);
+            }
+        }
+
+        for (avail_idx, &global_idx) in valid_available.iter().enumerate() {
+            let source_idx = num_missing + avail_idx;
+            if !prepared.source_nonzero[source_idx] {
+                continue;
+            }
+            let slice_data = &all_slices[&global_idx];
+            if slice_data.len() >= self.slice_size {
+                backend.add_input(source_idx, &slice_data[..self.slice_size]);
+            } else {
+                let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(self.slice_size));
+                buf[..slice_data.len()].copy_from_slice(slice_data);
+                buf[slice_data.len()..self.slice_size].fill(0);
+                backend.add_input(source_idx, buf);
+            }
+        }
+
+        let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
+            .map(|_| vec![0u8; self.slice_size])
+            .collect();
+        backend.finish_chunk_into(&mut output_buffers);
+
+        for (&missing_global_idx, buffer) in global_missing_indices.iter().zip(output_buffers) {
+            reconstructed_slices.insert(missing_global_idx, buffer);
+        }
+
+        ReconstructionResult {
+            success: true,
+            reconstructed_slices,
+            error_message: None,
+        }
+    }
+
+    /// Build and invert the Reed-Solomon matrix and compute flat GF(2^16)
+    /// reconstruction coefficients for `[recovery_slices[..num_missing], valid_available]`.
+    fn prepare_reconstruction(
+        &self,
+        global_missing_indices: &[usize],
+        valid_available: &[usize],
+    ) -> Result<PreparedReconstruction, String> {
+        let num_missing = global_missing_indices.len();
+        let num_present = valid_available.len();
+        let total_sources = num_missing + num_present;
 
         debug!("Building coefficient matrix...");
-        // Build the matrix once - it's the same for all word positions
         let mut matrix = vec![vec![Galois16::new(0); num_missing]; num_missing];
         for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(num_missing).enumerate() {
             let exponent = recovery_slice.exponent;
@@ -1042,253 +1604,54 @@ impl ReconstructionEngine {
         }
 
         debug!("Inverting matrix...");
-        // Invert the matrix once
-        let matrix_inv = match self.invert_gf_matrix(&matrix) {
-            Ok(inv) => inv,
-            Err(e) => {
-                return ReconstructionResult {
-                    success: false,
-                    reconstructed_slices: HashMap::default(),
-                    error_message: Some(format!("Failed to invert matrix: {}", e)),
-                };
-            }
-        };
+        let matrix_inv = self
+            .invert_gf_matrix(&matrix)
+            .map_err(|e| format!("Failed to invert matrix: {}", e))?;
         debug!("Matrix inverted successfully");
 
-        // Precompute all coefficients for present slices - this is a HUGE optimization
-        // because we're computing base^exponent thousands of times for the same slice
-        debug!(
-            "Precomputing coefficients for {} present slices...",
-            all_slices.len()
-        );
-        let mut slice_coefficients: Vec<Vec<Galois16>> = Vec::new();
+        let mut slice_coefficients: Vec<Vec<Galois16>> = Vec::with_capacity(num_missing);
         for recovery_slice in self.recovery_slices.iter().take(num_missing) {
-            let exponent = recovery_slice.exponent;
-            let mut coeffs = Vec::new();
-            for &global_idx in all_slices.keys() {
-                if global_idx < self.total_input_slices {
-                    let base = Galois16::new(self.base_values[global_idx]);
-                    let coefficient = base.pow(exponent as u16);
-                    coeffs.push(coefficient);
-                } else {
-                    coeffs.push(Galois16::new(0));
-                }
-            }
+            let exponent = recovery_slice.exponent as u16;
+            let coeffs: Vec<Galois16> = valid_available
+                .iter()
+                .map(|&global_idx| Galois16::new(self.base_values[global_idx]).pow(exponent))
+                .collect();
             slice_coefficients.push(coeffs);
         }
 
-        // Get slice keys in a consistent order for indexing
-        let slice_keys: Vec<usize> = all_slices.keys().copied().collect();
-
-        // ALGORITHMIC CHANGE: Process entire slices at once like par2cmdline, not word-by-word
-        debug!("Starting slice-by-slice reconstruction (par2cmdline algorithm)...");
-
-        // OPTIMIZATION: Build cache of multiplication tables (many coefficients are duplicates)
-        debug!("Collecting all unique coefficient values...");
-        let mut table_cache: HashMap<u16, SplitMulTable> = HashMap::default();
-
-        // Collect recovery coefficients
-        for out_idx in 0..num_missing {
-            for eq_idx in 0..num_missing {
-                let coeff_val = matrix_inv[out_idx][eq_idx].value();
-                if coeff_val != 0 && coeff_val != 1 && !table_cache.contains_key(&coeff_val) {
-                    table_cache.insert(
-                        coeff_val,
-                        build_split_mul_table(matrix_inv[out_idx][eq_idx]),
-                    );
-                }
-            }
-        }
-
-        // Compute combined coefficients for present slices and add to cache
-        debug!("Computing combined coefficients for present slices...");
-        let mut present_coeffs: Vec<Vec<u16>> = Vec::new();
-        for out_idx in 0..num_missing {
-            let mut coeff_row = Vec::new();
-            for (idx, &global_idx) in slice_keys.iter().enumerate() {
-                if global_idx >= self.total_input_slices {
-                    coeff_row.push(0);
-                    continue;
-                }
-
-                // Compute combined coefficient: sum of (matrix_inv * slice_coefficient)
-                let mut combined_coeff = Galois16::new(0);
+        let mut coeffs = vec![0u16; num_missing * total_sources];
+        coeffs
+            .par_chunks_exact_mut(total_sources)
+            .enumerate()
+            .for_each(|(out_idx, row)| {
                 for eq_idx in 0..num_missing {
-                    combined_coeff += matrix_inv[out_idx][eq_idx] * slice_coefficients[eq_idx][idx];
+                    row[eq_idx] = matrix_inv[out_idx][eq_idx].value();
                 }
-
-                let coeff_val = combined_coeff.value();
-                coeff_row.push(coeff_val);
-
-                // Add to cache if not already present
-                if coeff_val != 0 && coeff_val != 1 && !table_cache.contains_key(&coeff_val) {
-                    table_cache.insert(coeff_val, build_split_mul_table(combined_coeff));
+                for avail_idx in 0..num_present {
+                    let mut combined_coeff = Galois16::new(0);
+                    for eq_idx in 0..num_missing {
+                        combined_coeff +=
+                            matrix_inv[out_idx][eq_idx] * slice_coefficients[eq_idx][avail_idx];
+                    }
+                    row[num_missing + avail_idx] = combined_coeff.value();
                 }
-            }
-            present_coeffs.push(coeff_row);
-        }
+            });
 
-        debug!("Built {} unique multiplication tables", table_cache.len());
-
-        // Now build lookup tables pointing into cache (all insertions done, safe to take refs)
-        let mut recovery_mul_tables: Vec<Vec<Option<&SplitMulTable>>> = Vec::new();
+        let mut source_nonzero = vec![false; total_sources];
         for out_idx in 0..num_missing {
-            let mut row = Vec::new();
-            for eq_idx in 0..num_missing {
-                let coeff_val = matrix_inv[out_idx][eq_idx].value();
-                if coeff_val == 0 || coeff_val == 1 {
-                    row.push(None);
-                } else {
-                    row.push(table_cache.get(&coeff_val));
+            let row = &coeffs[out_idx * total_sources..(out_idx + 1) * total_sources];
+            for (src_idx, &c) in row.iter().enumerate() {
+                if c != 0 {
+                    source_nonzero[src_idx] = true;
                 }
             }
-            recovery_mul_tables.push(row);
         }
 
-        let mut present_mul_tables: Vec<Vec<Option<&SplitMulTable>>> = Vec::new();
-        for out_idx in 0..num_missing {
-            let mut row = Vec::new();
-            for idx in 0..slice_keys.len() {
-                let coeff_val = present_coeffs[out_idx][idx];
-                if coeff_val == 0 || coeff_val == 1 {
-                    row.push(None);
-                } else {
-                    row.push(table_cache.get(&coeff_val));
-                }
-            }
-            present_mul_tables.push(row);
-        }
-
-        // For each missing slice output
-        for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
-            debug!(
-                "Reconstructing missing slice {}/{}",
-                out_idx + 1,
-                num_missing
-            );
-
-            // OPTIMIZATION: Use uninitialized memory to avoid memset
-            // Safety: The first contribution (first_write=true) initializes ALL bytes
-            // via either process_slice_multiply_direct or copy_from_slice, ensuring
-            // all bytes are written before any read occurs.
-            let mut output_buffer = Vec::with_capacity(self.slice_size);
-            #[allow(clippy::uninit_vec)]
-            unsafe {
-                // SAFETY: It is safe to call set_len here because:
-                // - The buffer was allocated with Vec::with_capacity(self.slice_size), so the memory is valid for self.slice_size bytes.
-                // - The logic below ensures that the first write to output_buffer (when first_write == true)
-                //   always fully initializes all bytes, either via process_slice_multiply_direct or copy_from_slice.
-                // - No reads from output_buffer occur before it is fully initialized.
-                // - After initialization, only safe operations are performed.
-                output_buffer.set_len(self.slice_size);
-            }
-            let mut first_write = true;
-
-            // Process recovery slices (RHS of equation system)
-            for (eq_idx, recovery_slice) in
-                self.recovery_slices.iter().take(num_missing).enumerate()
-            {
-                let coeff_val = matrix_inv[out_idx][eq_idx].value();
-
-                if coeff_val == 0 {
-                    continue;
-                }
-
-                if first_write {
-                    // First contribution: direct write instead of XOR (works with uninitialized memory)
-                    first_write = false;
-                    match &recovery_mul_tables[out_idx][eq_idx] {
-                        Some(table) => process_slice_multiply_direct(
-                            &recovery_slice.recovery_data,
-                            &mut output_buffer,
-                            table,
-                        ),
-                        None => output_buffer
-                            .copy_from_slice(&recovery_slice.recovery_data[..self.slice_size]), // coeff_val == 1
-                    }
-                } else {
-                    // Subsequent contributions: XOR accumulate
-                    match &recovery_mul_tables[out_idx][eq_idx] {
-                        Some(table) => process_slice_multiply_add(
-                            &recovery_slice.recovery_data,
-                            &mut output_buffer,
-                            table,
-                        ),
-                        None => {
-                            // coeff_val == 1
-                            for (out_byte, in_byte) in output_buffer
-                                .iter_mut()
-                                .zip(recovery_slice.recovery_data.iter())
-                            {
-                                *out_byte ^= *in_byte;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Subtract contributions from present input slices
-            for (idx, &global_idx) in slice_keys.iter().enumerate() {
-                if global_idx >= self.total_input_slices {
-                    continue;
-                }
-
-                let slice_data = &all_slices[&global_idx];
-                let coeff_val = present_coeffs[out_idx][idx];
-
-                if coeff_val == 0 {
-                    continue;
-                }
-
-                if first_write {
-                    // First contribution: direct write
-                    first_write = false;
-                    match &present_mul_tables[out_idx][idx] {
-                        Some(table) => {
-                            process_slice_multiply_direct(slice_data, &mut output_buffer, table)
-                        }
-                        None => output_buffer.copy_from_slice(&slice_data[..self.slice_size]), // coeff_val == 1
-                    }
-                } else {
-                    // Subsequent contributions: XOR accumulate
-                    match &present_mul_tables[out_idx][idx] {
-                        Some(table) => {
-                            process_slice_multiply_add(slice_data, &mut output_buffer, table)
-                        }
-                        None => {
-                            // coeff_val == 1
-                            for (out_byte, in_byte) in
-                                output_buffer.iter_mut().zip(slice_data.iter())
-                            {
-                                *out_byte ^= *in_byte;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Safety check: ensure buffer was initialized
-            // This should never happen if the linear system is properly solvable,
-            // but we check to maintain memory safety guarantees
-            if first_write {
-                return ReconstructionResult {
-                    success: false,
-                    reconstructed_slices: HashMap::default(),
-                    error_message: Some(format!(
-                        "Internal error: no coefficients found for slice {}",
-                        missing_global_idx
-                    )),
-                };
-            }
-
-            reconstructed_slices.insert(missing_global_idx, output_buffer);
-        }
-
-        ReconstructionResult {
-            success: true,
-            reconstructed_slices,
-            error_message: None,
-        }
+        Ok(PreparedReconstruction {
+            total_sources,
+            coeffs,
+            source_nonzero,
+        })
     }
 
     /// Reconstruct missing slices using chunked I/O (memory-efficient)
@@ -1330,118 +1693,44 @@ impl ReconstructionEngine {
         }
 
         let num_missing = global_missing_indices.len();
-        let chunk_size = if chunk_size == 0 {
+        let requested_chunk_size = if chunk_size == 0 {
             DEFAULT_CHUNK_SIZE
         } else {
             chunk_size
         };
+        // Cap the tiled backend + decoded chunk working set (num_missing tiled outputs,
+        // num_missing decoded chunk outputs, up to 24 input slab slots, and 1 scratch
+        // buffer) so reconstructing many large slices stays within a bounded footprint.
+        const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
+        let working_slots = num_missing.saturating_mul(2).saturating_add(25);
+        let budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / working_slots) & !63).max(4096);
+        let chunk_size = requested_chunk_size.min(budget_chunk_size);
 
         debug!(
             "Starting chunked Reed-Solomon reconstruction: {} missing slices, chunk size {} bytes",
             num_missing, chunk_size
         );
 
-        // Build and invert matrix (same as regular reconstruction)
-        debug!("Building coefficient matrix...");
-        let mut matrix = vec![vec![Galois16::new(0); num_missing]; num_missing];
-        for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(num_missing).enumerate() {
-            let exponent = recovery_slice.exponent;
-            for (col_idx, &global_missing_idx) in global_missing_indices.iter().enumerate() {
-                let base = Galois16::new(self.base_values[global_missing_idx]);
-                matrix[eq_idx][col_idx] = base.pow(exponent as u16);
-            }
-        }
+        let available_slices = input_provider.available_slices();
+        let valid_available: Vec<usize> = available_slices
+            .into_iter()
+            .filter(|&global_idx| global_idx < self.total_input_slices)
+            .collect();
 
-        debug!("Inverting matrix...");
-        let matrix_inv = match self.invert_gf_matrix(&matrix) {
-            Ok(inv) => inv,
+        debug!("Total input slices: {}", self.total_input_slices);
+        debug!("Available slices count: {}", valid_available.len());
+        debug!("Missing slices: {:?}", global_missing_indices);
+
+        let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
+            Ok(p) => p,
             Err(e) => {
                 return ReconstructionResult {
                     success: false,
                     reconstructed_slices: HashMap::default(),
-                    error_message: Some(format!("Failed to invert matrix: {}", e)),
+                    error_message: Some(e),
                 };
             }
         };
-        debug!("Matrix inverted successfully");
-
-        // Precompute coefficients for present slices
-        debug!("Precomputing coefficients for present slices...");
-        let available_slices = input_provider.available_slices();
-        debug!("Total input slices: {}", self.total_input_slices);
-        debug!("Available slices count: {}", available_slices.len());
-        debug!(
-            "Available slices (first 20): {:?}",
-            &available_slices[..20.min(available_slices.len())]
-        );
-        debug!("Missing slices: {:?}", global_missing_indices);
-        debug!(
-            "Base values (first 10): {:?}",
-            &self.base_values[..10.min(self.base_values.len())]
-        );
-        debug!(
-            "Base values (last 10): {:?}",
-            &self.base_values[self.base_values.len().saturating_sub(10)..]
-        );
-
-        let mut slice_coefficients: Vec<Vec<Galois16>> = Vec::new();
-        for recovery_slice in self.recovery_slices.iter().take(num_missing) {
-            let exponent = recovery_slice.exponent;
-            let mut coeffs = Vec::new();
-            for &global_idx in &available_slices {
-                if global_idx < self.total_input_slices {
-                    let base = Galois16::new(self.base_values[global_idx]);
-                    let coefficient = base.pow(exponent as u16);
-                    coeffs.push(coefficient);
-                } else {
-                    coeffs.push(Galois16::new(0));
-                }
-            }
-            slice_coefficients.push(coeffs);
-        }
-
-        // Compute combined coefficients for present slices
-        debug!("Computing combined coefficients...");
-        let mut present_coeffs: Vec<Vec<u16>> = Vec::new();
-        let mut table_cache: HashMap<u16, SplitMulTable> = HashMap::default();
-
-        for out_idx in 0..num_missing {
-            let mut coeff_row = Vec::new();
-            for (idx, &global_idx) in available_slices.iter().enumerate() {
-                if global_idx >= self.total_input_slices {
-                    coeff_row.push(0);
-                    continue;
-                }
-
-                let mut combined_coeff = Galois16::new(0);
-                for eq_idx in 0..num_missing {
-                    combined_coeff += matrix_inv[out_idx][eq_idx] * slice_coefficients[eq_idx][idx];
-                }
-
-                let coeff_val = combined_coeff.value();
-                coeff_row.push(coeff_val);
-
-                if coeff_val != 0 && coeff_val != 1 && !table_cache.contains_key(&coeff_val) {
-                    table_cache.insert(coeff_val, build_split_mul_table(combined_coeff));
-                }
-            }
-            present_coeffs.push(coeff_row);
-        }
-
-        // Add recovery coefficient tables to cache
-        for out_idx in 0..num_missing {
-            for eq_idx in 0..num_missing {
-                let coeff_val = matrix_inv[out_idx][eq_idx].value();
-                if coeff_val != 0 && coeff_val != 1 && !table_cache.contains_key(&coeff_val) {
-                    table_cache.insert(
-                        coeff_val,
-                        build_split_mul_table(matrix_inv[out_idx][eq_idx]),
-                    );
-                }
-            }
-        }
-
-        debug!("Built {} unique multiplication tables", table_cache.len());
 
         // Process data in chunks
         let num_chunks = self.slice_size.div_ceil(chunk_size);
@@ -1454,187 +1743,125 @@ impl ReconstructionEngine {
         print!("\rRepairing: 0.0%");
         std::io::Write::flush(&mut std::io::stdout()).ok();
 
-        for chunk_idx in 0..num_chunks {
-            let chunk_offset = chunk_idx * chunk_size;
-            let current_chunk_size = (self.slice_size - chunk_offset).min(chunk_size);
+        if num_chunks > 0 {
+            let max_chunk_len = self.slice_size.min(chunk_size);
+            let mut backend = TiledReconstructionBackend::new(
+                num_missing,
+                prepared.total_sources,
+                prepared.coeffs,
+                max_chunk_len,
+            );
+            // Allocate scratch and output buffers once outside the chunk loop (zero per-block allocs).
+            let mut scratch = AlignedVec::new_zeroed(max_chunk_len);
+            let mut output_buffers: Vec<Vec<u8>> =
+                (0..num_missing).map(|_| vec![0u8; max_chunk_len]).collect();
 
-            // Report progress for sabnzbd compatibility
-            // Print every ~1% or at minimum every chunk for small files
-            let report_interval = if num_chunks < 100 {
-                1
-            } else {
-                num_chunks / 100
-            };
-            if chunk_idx % report_interval == 0 || chunk_idx == num_chunks - 1 {
-                let percentage = (chunk_idx as f64 / num_chunks as f64) * 100.0;
-                print!("\rRepairing: {:.1}%", percentage);
-                std::io::Write::flush(&mut std::io::stdout()).ok();
-            }
+            for chunk_idx in 0..num_chunks {
+                let chunk_offset = chunk_idx * chunk_size;
+                let current_chunk_size = (self.slice_size - chunk_offset).min(chunk_size);
 
-            if chunk_idx % 100 == 0 && chunk_idx > 0 {
-                debug!("Processing chunk {}/{}", chunk_idx, num_chunks);
-            }
-
-            // Allocate output buffers for this chunk (32-byte aligned for SIMD)
-            // Using aligned allocation ensures fast SIMD loads/stores
-            let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
-                .map(|_| alloc_aligned_vec(current_chunk_size))
-                .collect();
-            let mut first_writes: Vec<bool> = vec![true; num_missing];
-
-            // Process recovery slices
-            for (eq_idx, recovery_slice) in
-                self.recovery_slices.iter().take(num_missing).enumerate()
-            {
-                let recovery_chunk = match recovery_provider.get_recovery_chunk(
-                    recovery_slice.exponent as usize,
-                    chunk_offset,
-                    current_chunk_size,
-                ) {
-                    Ok(chunk) => chunk,
-                    Err(e) => {
-                        return ReconstructionResult {
-                            success: false,
-                            reconstructed_slices: HashMap::default(),
-                            error_message: Some(format!("Failed to read recovery chunk: {}", e)),
-                        };
-                    }
+                // Report progress for sabnzbd compatibility
+                let report_interval = if num_chunks < 100 {
+                    1
+                } else {
+                    num_chunks / 100
                 };
-
-                // Use recovery chunk data as-is - recovery provider already handles padding correctly
-                for out_idx in 0..num_missing {
-                    let coeff_val = matrix_inv[out_idx][eq_idx].value();
-                    if coeff_val == 0 {
-                        continue;
-                    }
-
-                    if first_writes[out_idx] {
-                        first_writes[out_idx] = false;
-                        if coeff_val == 1 {
-                            output_buffers[out_idx].copy_from_slice(&recovery_chunk.data);
-                        } else if let Some(table) = table_cache.get(&coeff_val) {
-                            process_slice_multiply_direct(
-                                &recovery_chunk.data,
-                                &mut output_buffers[out_idx],
-                                table,
-                            );
-                        }
-                    } else if coeff_val == 1 {
-                        for (out_byte, in_byte) in output_buffers[out_idx]
-                            .iter_mut()
-                            .zip(recovery_chunk.data.iter())
-                        {
-                            *out_byte ^= *in_byte;
-                        }
-                    } else if let Some(table) = table_cache.get(&coeff_val) {
-                        process_slice_multiply_add(
-                            &recovery_chunk.data,
-                            &mut output_buffers[out_idx],
-                            table,
-                        );
-                    }
-                }
-            }
-
-            // Process present input slices
-            for (idx, &global_idx) in available_slices.iter().enumerate() {
-                if global_idx >= self.total_input_slices {
-                    continue;
-                }
-
-                // Report progress periodically based on input slices processed
-                // This provides progress updates even with large chunk sizes
-                if num_chunks == 1 && idx % 100 == 0 {
-                    let percentage = (idx as f64 / available_slices.len() as f64) * 100.0;
+                if chunk_idx % report_interval == 0 || chunk_idx == num_chunks - 1 {
+                    let percentage = (chunk_idx as f64 / num_chunks as f64) * 100.0;
                     print!("\rRepairing: {:.1}%", percentage);
                     std::io::Write::flush(&mut std::io::stdout()).ok();
                 }
 
-                let input_chunk =
-                    match input_provider.read_chunk(global_idx, chunk_offset, current_chunk_size) {
-                        Ok(chunk) => chunk,
+                if chunk_idx % 100 == 0 && chunk_idx > 0 {
+                    debug!("Processing chunk {}/{}", chunk_idx, num_chunks);
+                }
+
+                backend.begin_chunk(current_chunk_size);
+
+                // Feed recovery slices
+                for (eq_idx, recovery_slice) in
+                    self.recovery_slices.iter().take(num_missing).enumerate()
+                {
+                    if !prepared.source_nonzero[eq_idx] {
+                        continue;
+                    }
+                    let dst = &mut scratch[..current_chunk_size];
+                    let valid_bytes = match recovery_provider.read_recovery_chunk_into(
+                        recovery_slice.exponent as usize,
+                        chunk_offset,
+                        dst,
+                    ) {
+                        Ok(bytes) => bytes,
                         Err(e) => {
                             return ReconstructionResult {
                                 success: false,
                                 reconstructed_slices: HashMap::default(),
                                 error_message: Some(format!(
-                                    "Failed to read input chunk from slice {}: {}",
-                                    global_idx, e
+                                    "Failed to read recovery chunk: {}",
+                                    e
                                 )),
                             };
                         }
                     };
 
-                if input_chunk.valid_bytes == 0 {
-                    continue;
+                    if valid_bytes < current_chunk_size {
+                        dst[valid_bytes..current_chunk_size].fill(0);
+                    }
+                    backend.add_input(eq_idx, &dst[..current_chunk_size]);
                 }
 
-                // Use chunk data as-is - slice provider already handles padding correctly
-                let chunk_data = input_chunk.data;
+                // Feed present input slices directly via reusable scratch buffer
+                let total_avail = valid_available.len();
+                for (avail_idx, &global_idx) in valid_available.iter().enumerate() {
+                    if num_chunks == 1 && avail_idx % 100 == 0 && total_avail > 0 {
+                        let percentage = (avail_idx as f64 / total_avail as f64) * 100.0;
+                        print!("\rRepairing: {:.1}%", percentage);
+                        std::io::Write::flush(&mut std::io::stdout()).ok();
+                    }
 
-                for out_idx in 0..num_missing {
-                    let coeff_val = present_coeffs[out_idx][idx];
-                    if coeff_val == 0 {
+                    let source_idx = num_missing + avail_idx;
+                    if !prepared.source_nonzero[source_idx] {
                         continue;
                     }
 
-                    if first_writes[out_idx] {
-                        first_writes[out_idx] = false;
-                        if coeff_val == 1 {
-                            output_buffers[out_idx].copy_from_slice(&chunk_data);
-                        } else if let Some(table) = table_cache.get(&coeff_val) {
-                            process_slice_multiply_direct(
-                                &chunk_data,
-                                &mut output_buffers[out_idx],
-                                table,
-                            );
-                        }
-                    } else if coeff_val == 1 {
-                        for (out_byte, in_byte) in
-                            output_buffers[out_idx].iter_mut().zip(chunk_data.iter())
-                        {
-                            *out_byte ^= *in_byte;
-                        }
-                    } else if let Some(table) = table_cache.get(&coeff_val) {
-                        process_slice_multiply_add(
-                            &chunk_data,
-                            &mut output_buffers[out_idx],
-                            table,
-                        );
-                    }
-                }
-            }
-
-            // Write output chunks to files
-            for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
-                if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
-                    // Debug logging for the problematic byte 512 region
-                    if chunk_offset <= 512 && chunk_offset + current_chunk_size > 512 {
-                        let buffer_512_idx = 512 - chunk_offset;
-                        if buffer_512_idx < output_buffers[out_idx].len() {
-                            debug!(
-                                "Slice {} chunk {}: writing byte at buffer[{}] (global byte 512) = 0x{:02x}",
-                                missing_global_idx, chunk_idx, buffer_512_idx, output_buffers[out_idx][buffer_512_idx]
-                            );
-                            // Show a few bytes around the boundary
-                            let start = buffer_512_idx.saturating_sub(4);
-                            let end = (buffer_512_idx + 5).min(output_buffers[out_idx].len());
-                            debug!(
-                                "Slice {} boundary context: bytes {}..{} = {:02x?}",
-                                missing_global_idx,
-                                start,
-                                end,
-                                &output_buffers[out_idx][start..end]
-                            );
-                        }
-                    }
-
-                    if let Err(e) = writer.write_all(&output_buffers[out_idx]) {
-                        return ReconstructionResult {
-                            success: false,
-                            reconstructed_slices: HashMap::default(),
-                            error_message: Some(format!("Failed to write output chunk: {}", e)),
+                    let dst = &mut scratch[..current_chunk_size];
+                    let valid_bytes =
+                        match input_provider.read_chunk_into(global_idx, chunk_offset, dst) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                return ReconstructionResult {
+                                    success: false,
+                                    reconstructed_slices: HashMap::default(),
+                                    error_message: Some(format!(
+                                        "Failed to read input chunk from slice {}: {}",
+                                        global_idx, e
+                                    )),
+                                };
+                            }
                         };
+
+                    if valid_bytes == 0 {
+                        continue;
+                    }
+                    if valid_bytes < current_chunk_size {
+                        dst[valid_bytes..].fill(0);
+                    }
+                    backend.add_input(source_idx, dst);
+                }
+
+                backend.finish_chunk_into(&mut output_buffers);
+
+                // Write output chunks to writers
+                for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                    if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
+                        let out_chunk = &output_buffers[out_idx][..current_chunk_size];
+                        if let Err(e) = writer.write_all(out_chunk) {
+                            return ReconstructionResult {
+                                success: false,
+                                reconstructed_slices: HashMap::default(),
+                                error_message: Some(format!("Failed to write output chunk: {}", e)),
+                            };
+                        }
                     }
                 }
             }

@@ -30,6 +30,7 @@ pub struct RepairContextBuilder {
     base_path: Option<PathBuf>,
     reporter: Option<Box<dyn ProgressReporter>>,
     memory_limit: Option<usize>,
+    threads: Option<usize>,
 }
 
 impl RepairContextBuilder {
@@ -41,6 +42,7 @@ impl RepairContextBuilder {
             base_path: None,
             reporter: None,
             memory_limit: None,
+            threads: None,
         }
     }
 
@@ -71,6 +73,12 @@ impl RepairContextBuilder {
     /// Set memory limit for reconstruction, in bytes.
     pub fn memory_limit(mut self, limit: usize) -> Self {
         self.memory_limit = Some(limit);
+        self
+    }
+
+    /// Set worker thread count for Reed-Solomon reconstruction.
+    pub fn threads(mut self, threads: usize) -> Self {
+        self.threads = Some(threads);
         self
     }
 
@@ -111,6 +119,7 @@ impl RepairContextBuilder {
             RepairContext::new_with_reporter(packets, base_path, reporter)
         }?;
         context.set_memory_limit(self.memory_limit);
+        context.set_threads(self.threads);
         Ok(context)
     }
 }

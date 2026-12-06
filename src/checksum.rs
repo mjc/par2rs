@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub mod rolling_crc;
 pub use rolling_crc::crc_zero_pad;
 
+// Export 2-way interleaved pure-Rust MD5 module
+pub mod md5x2;
+pub use md5x2::{DualMd5, Md5State};
+
 /// Fixed zero buffer used to feed trailing zero-padding into MD5 without heap allocation.
 static ZERO_PAD_BUFFER: [u8; 4096] = [0u8; 4096];
 
@@ -428,48 +432,41 @@ pub struct ChecksumResults {
 
 /// State for accumulating 16 KiB and full-file MD5 hashes while reading sequentially.
 pub(crate) struct HashAccumulator {
-    hasher_16k: Md5,
-    hasher_full: Md5,
-    total_bytes_read: u64,
-    is_16k_complete: bool,
+    file_md5: Md5State,
+    hash_16k: Option<Md5Hash>,
 }
 
 impl HashAccumulator {
     pub(crate) fn new() -> Self {
         Self {
-            hasher_16k: new_md5_hasher(),
-            hasher_full: new_md5_hasher(),
-            total_bytes_read: 0,
-            is_16k_complete: false,
+            file_md5: Md5State::new(),
+            hash_16k: None,
         }
+    }
+
+    pub(crate) fn from_dual(dual: DualMd5) -> Self {
+        let (file_md5, hash_16k) = dual.into_lane0_with_16k();
+        Self { file_md5, hash_16k }
     }
 
     #[inline]
     pub(crate) fn update_in_place(&mut self, data: &[u8]) {
-        let bytes_read = data.len() as u64;
-
-        if !self.is_16k_complete && self.total_bytes_read < HASH_16K_THRESHOLD {
-            let bytes_to_hash = data
-                .len()
-                .min((HASH_16K_THRESHOLD - self.total_bytes_read) as usize);
-            self.hasher_16k.update(&data[..bytes_to_hash]);
-
-            // Check if we've reached the 16k threshold
-            if self.total_bytes_read + bytes_read >= HASH_16K_THRESHOLD {
-                self.hasher_full = self.hasher_16k.clone();
-                self.is_16k_complete = true;
-
-                // Add remaining bytes if we went past 16k
-                if self.total_bytes_read + bytes_read > HASH_16K_THRESHOLD {
-                    let remaining_start = (HASH_16K_THRESHOLD - self.total_bytes_read) as usize;
-                    self.hasher_full.update(&data[remaining_start..]);
-                }
-            }
-        } else {
-            self.hasher_full.update(data);
+        if data.is_empty() {
+            return;
         }
-
-        self.total_bytes_read += bytes_read;
+        if self.hash_16k.is_none() && self.file_md5.total_bytes() < HASH_16K_THRESHOLD {
+            let remaining = (HASH_16K_THRESHOLD - self.file_md5.total_bytes()) as usize;
+            if data.len() >= remaining {
+                let (head, tail) = data.split_at(remaining);
+                self.file_md5.update(head);
+                self.hash_16k = Some(self.file_md5.finalize_clone());
+                if !tail.is_empty() {
+                    self.file_md5.update(tail);
+                }
+                return;
+            }
+        }
+        self.file_md5.update(data);
     }
 
     fn update(mut self, data: &[u8]) -> Self {
@@ -478,23 +475,14 @@ impl HashAccumulator {
     }
 
     pub(crate) fn finalize_with_len(self) -> (Md5Hash, Md5Hash, u64) {
-        let total = self.total_bytes_read;
-        let hash_16k = finalize_md5(self.hasher_16k);
-        let hash_full = if total < HASH_16K_THRESHOLD {
-            hash_16k
-        } else {
-            finalize_md5(self.hasher_full)
-        };
+        let total = self.file_md5.total_bytes();
+        let hash_full = self.file_md5.finalize();
+        let hash_16k = self.hash_16k.unwrap_or(hash_full);
         (hash_16k, hash_full, total)
     }
 
-    fn finalize(self, file_size: u64) -> (Md5Hash, Md5Hash) {
-        let hash_16k = finalize_md5(self.hasher_16k);
-        let hash_full = if file_size < HASH_16K_THRESHOLD {
-            hash_16k
-        } else {
-            finalize_md5(self.hasher_full)
-        };
+    fn finalize(self, _file_size: u64) -> (Md5Hash, Md5Hash) {
+        let (hash_16k, hash_full, _) = self.finalize_with_len();
         (hash_16k, hash_full)
     }
 }

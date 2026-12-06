@@ -218,7 +218,7 @@ impl RepairContext {
         let mut file_status = HashMap::default();
         let mut block_positions_map: HashMap<FileId, HashMap<u32, usize>> = HashMap::default();
 
-        for file_result in &verification_results.files {
+        for file_result in verification_results.files {
             // Build set of valid block indices
             // damaged_blocks contains the indices of DAMAGED blocks, so we need to invert
             let damaged_set: HashSet<usize> = file_result
@@ -234,7 +234,7 @@ impl RepairContext {
             validation_cache.insert(file_result.file_id, valid_slices);
 
             // Store block positions for this file (maps block_number -> file_offset)
-            block_positions_map.insert(file_result.file_id, file_result.block_positions.clone());
+            block_positions_map.insert(file_result.file_id, file_result.block_positions);
 
             // Convert verify::FileStatus to repair::FileStatus
             let status = match file_result.status {
@@ -243,8 +243,6 @@ impl RepairContext {
                 crate::verify::FileStatus::Corrupted => FileStatus::Corrupted,
                 crate::verify::FileStatus::Missing => FileStatus::Missing,
             };
-            file_status.insert(file_result.file_name.clone(), status);
-
             debug!(
                 "  File {}: {} valid blocks out of {} (status: {:?})",
                 file_result.file_name,
@@ -252,6 +250,7 @@ impl RepairContext {
                 file_result.total_blocks,
                 status
             );
+            file_status.insert(file_result.file_name, status);
         }
 
         // Recalculate total damaged blocks
@@ -402,7 +401,7 @@ impl RepairContext {
         }
 
         // STEP 2: Reconstruct ALL missing slices across ALL files in ONE operation
-        let reconstructed_data: HashMap<usize, Vec<u8>> = self.reconstruct_all_missing_slices(
+        let mut reconstructed_data: HashMap<usize, Vec<u8>> = self.reconstruct_all_missing_slices(
             &files_to_repair,
             validation_cache,
             block_positions_map,
@@ -415,12 +414,12 @@ impl RepairContext {
         for (file_info, missing_slices) in &files_to_repair {
             self.reporter().report_repair_start(&file_info.file_name);
 
-            // Extract this file's reconstructed slices from the combined result
+            // Move this file's reconstructed slices out of the combined map without cloning.
             let mut file_reconstructed = ReconstructedSlices::new();
             for &local_idx in missing_slices {
                 let global_idx = file_info.local_to_global(LocalSliceIndex::new(local_idx));
-                if let Some(data) = reconstructed_data.get(&global_idx.as_usize()) {
-                    file_reconstructed.insert(local_idx, data.clone());
+                if let Some(data) = reconstructed_data.remove(&global_idx.as_usize()) {
+                    file_reconstructed.insert(local_idx, data);
                 }
             }
 
@@ -429,10 +428,7 @@ impl RepairContext {
                 .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
 
             // Get block positions for this file (maps block_number -> file_offset)
-            let block_positions = block_positions_map
-                .get(&file_info.file_id)
-                .cloned()
-                .unwrap_or_default();
+            let block_positions = block_positions_map.get(&file_info.file_id);
 
             let file_path = self.base_path.join(&file_info.file_name);
             match self.write_repaired_file(
@@ -440,7 +436,7 @@ impl RepairContext {
                 file_info,
                 valid_slice_indices,
                 &file_reconstructed,
-                &block_positions,
+                block_positions,
             ) {
                 Ok(()) => {
                     self.reporter()
@@ -604,10 +600,7 @@ impl RepairContext {
             };
 
             // Get block positions for this file (maps block_number -> actual file_offset)
-            let file_block_positions = block_positions_map
-                .get(&file_info.file_id)
-                .cloned()
-                .unwrap_or_default();
+            let file_block_positions = block_positions_map.get(&file_info.file_id);
 
             for slice_index in 0..file_info.slice_count.as_usize() {
                 if !valid_slices.contains(&slice_index) {
@@ -619,7 +612,7 @@ impl RepairContext {
                 // CRITICAL: Use actual block position from verification if available (handles displaced blocks)
                 // Otherwise fall back to expected position
                 let offset = file_block_positions
-                    .get(&(slice_index as u32))
+                    .and_then(|positions| positions.get(&(slice_index as u32)))
                     .map(|&pos| pos as u64)
                     .unwrap_or_else(|| {
                         (slice_index * self.recovery_set.slice_size.as_usize()) as u64
@@ -708,33 +701,50 @@ impl RepairContext {
             dummy_recovery_slices,
         );
 
-        // Create output buffers for all missing slices
+        // Create output buffers for all missing slices pre-sized to slice_size
+        let slice_size = self.recovery_set.slice_size.as_usize();
         let mut output_buffers: HashMap<usize, Cursor<Vec<u8>>> = HashMap::default();
         for &global_idx in &all_missing_global {
-            output_buffers.insert(global_idx, Cursor::new(Vec::new()));
+            output_buffers.insert(global_idx, Cursor::new(Vec::with_capacity(slice_size)));
         }
 
         // Perform reconstruction
-        // CRITICAL PERFORMANCE FIX: Use full slice_size as chunk size to minimize I/O
-        //
-        // Background: For a 25GB file with 2MB slices (~12,500 slices):
-        // - Old approach (64KB chunks): Read ALL 12,500 slices for EACH of ~32 chunks
-        //   = 32 × 12,500 × 64KB = 25GB+ of reads (reading same data 32 times!)
-        // - New approach (2MB chunks): Read each slice ONCE in a single chunk
-        //   = 12,500 × 2MB = 25GB total (each slice read exactly once)
-        //
-        // This reduces I/O from ~126GB to ~50GB (2x file size, not 5x)
         let optimal_chunk_size = calculate_repair_chunk_size(
             self.recovery_set.slice_size.as_usize(),
             self.memory_limit,
         )?;
-        let result = reconstruction_engine.reconstruct_missing_slices_chunked(
-            &mut input_provider,
-            &recovery_provider,
-            &all_missing_global,
-            &mut output_buffers,
-            optimal_chunk_size,
-        );
+        let result = if let Some(thread_count) = self.threads {
+            let thread_count = thread_count.max(1);
+            match rayon::ThreadPoolBuilder::new()
+                .num_threads(thread_count)
+                .build()
+            {
+                Ok(pool) => pool.install(|| {
+                    reconstruction_engine.reconstruct_missing_slices_chunked(
+                        &mut input_provider,
+                        &recovery_provider,
+                        &all_missing_global,
+                        &mut output_buffers,
+                        optimal_chunk_size,
+                    )
+                }),
+                Err(_) => reconstruction_engine.reconstruct_missing_slices_chunked(
+                    &mut input_provider,
+                    &recovery_provider,
+                    &all_missing_global,
+                    &mut output_buffers,
+                    optimal_chunk_size,
+                ),
+            }
+        } else {
+            reconstruction_engine.reconstruct_missing_slices_chunked(
+                &mut input_provider,
+                &recovery_provider,
+                &all_missing_global,
+                &mut output_buffers,
+                optimal_chunk_size,
+            )
+        };
 
         if !result.success {
             return Err(RepairError::ReconstructionFailed(
@@ -812,7 +822,7 @@ impl RepairContext {
         file_info: &FileInfo,
         valid_slice_indices: &HashSet<usize>,
         reconstructed_slices: &ReconstructedSlices,
-        block_positions: &HashMap<u32, usize>,
+        block_positions: Option<&HashMap<u32, usize>>,
     ) -> Result<()> {
         debug!("Writing repaired file with streaming I/O: {:?}", file_path);
 
@@ -895,7 +905,7 @@ impl RepairContext {
                     // so blocks may be at DISPLACED positions (not at expected aligned offsets).
                     // block_positions maps block_number -> actual_file_offset where the block was found.
                     let offset = block_positions
-                        .get(&(slice_index as u32))
+                        .and_then(|positions| positions.get(&(slice_index as u32)))
                         .map(|&pos| pos as u64)
                         .unwrap_or_else(|| (slice_index * slice_size) as u64);
 
@@ -903,7 +913,9 @@ impl RepairContext {
                         "Reading slice {} from offset {} ({})",
                         slice_index,
                         offset,
-                        if block_positions.contains_key(&(slice_index as u32)) {
+                        if block_positions
+                            .is_some_and(|positions| positions.contains_key(&(slice_index as u32)))
+                        {
                             "displaced position from verification"
                         } else {
                             "expected aligned position"
@@ -1084,7 +1096,8 @@ pub fn repair_files_with_base_path_and_extra_files(
         .packets(packet_set.packets)
         .metadata(metadata)
         .base_path(base_path.clone())
-        .reporter(reporter);
+        .reporter(reporter)
+        .threads(verify_config.effective_threads());
     if let Some(memory_limit) = verify_config.memory_limit {
         repair_builder = repair_builder.memory_limit(memory_limit);
     }
