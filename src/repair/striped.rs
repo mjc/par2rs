@@ -9,8 +9,8 @@
 //! back to sibling `.par2_tmp` atomic replacement when needed).
 
 use crate::checksum::{
-    calculate_file_md5, compute_block_checksums, compute_block_checksums_padded, compute_crc32,
-    crc_zero_pad, rolling_crc::RollingCrcTable, Md5State,
+    compute_block_checksums, compute_block_checksums_padded, compute_crc32, crc_zero_pad,
+    rolling_crc::RollingCrcTable, Md5State,
 };
 use crate::domain::{Crc32Value, LocalSliceIndex, Md5Hash};
 use crate::packets::RecoverySliceMetadata;
@@ -48,7 +48,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -58,9 +58,9 @@ const DEFAULT_REPAIR_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 /// Minimum byte width assigned to a single worker thread in a stripe.
 const MIN_THREAD_BYTES: usize = 16 * 1024;
 /// Maximum number of pre-opened read-only files shared directly across threads.
-const MAX_SHARED_OPEN_FILES: usize = 128;
+const MAX_SHARED_OPEN_FILES: usize = 64;
 /// Maximum number of open temporary output file descriptors held simultaneously.
-const OUTPUT_HANDLE_CACHE_CAP: usize = 64;
+const OUTPUT_HANDLE_CACHE_CAP: usize = 32;
 /// Maximum precomputed kernel table count (~2 MiB for GFNI at 32 bytes/entry).
 const MAX_PRECOMPUTED_TABLES: usize = 65_536;
 /// Chunk size for bounded-memory streaming verification/copying.
@@ -633,19 +633,78 @@ impl Drop for TempFileGuard {
     }
 }
 
-/// Bounded open-file-descriptor cache for multipass temp-file writes, preventing `EMFILE`
-/// when repairing sets with more target files than the process FD limit.
+/// Bounded open-file-descriptor pool for multipass temp-file writes.
+/// Enforces a hard invariant `entries.len() + reserved <= cap` (evicting & closing
+/// idle handles BEFORE opening a new file, and never evicting an in-flight handle).
 struct OutputFileCache {
     cap: usize,
     inner: Mutex<OutputFileCacheInner>,
+    cvar: Condvar,
+}
+
+#[cfg(unix)]
+type SharedOutputHandle = Arc<File>;
+#[cfg(not(unix))]
+type SharedOutputHandle = Arc<Mutex<File>>;
+
+struct CachedOutputSlot {
+    file: SharedOutputHandle,
+    stamp: u64,
+    in_use: usize,
 }
 
 struct OutputFileCacheInner {
     stamp: u64,
-    #[cfg(unix)]
-    entries: HashMap<usize, (Arc<File>, u64)>,
-    #[cfg(not(unix))]
-    entries: HashMap<usize, (Arc<Mutex<File>>, u64)>,
+    reserved: usize,
+    entries: HashMap<usize, CachedOutputSlot>,
+}
+
+struct OutputHandleGuard<'a> {
+    cache: &'a OutputFileCache,
+    target_idx: usize,
+    file: Option<SharedOutputHandle>,
+}
+
+impl<'a> std::ops::Deref for OutputHandleGuard<'a> {
+    type Target = SharedOutputHandle;
+
+    fn deref(&self) -> &Self::Target {
+        self.file.as_ref().expect("guard active before drop")
+    }
+}
+
+impl Drop for OutputHandleGuard<'_> {
+    fn drop(&mut self) {
+        self.file.take();
+        let mut guard = self
+            .cache
+            .inner
+            .lock()
+            .expect("output cache mutex poisoned");
+        if let Some(slot) = guard.entries.get_mut(&self.target_idx) {
+            slot.in_use = slot.in_use.saturating_sub(1);
+        }
+        self.cache.cvar.notify_all();
+    }
+}
+
+struct ReserveRollback<'a> {
+    cache: &'a OutputFileCache,
+    armed: bool,
+}
+
+impl Drop for ReserveRollback<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut guard = self
+                .cache
+                .inner
+                .lock()
+                .expect("output cache mutex poisoned");
+            guard.reserved = guard.reserved.saturating_sub(1);
+            self.cache.cvar.notify_all();
+        }
+    }
 }
 
 impl OutputFileCache {
@@ -654,23 +713,59 @@ impl OutputFileCache {
             cap: cap.max(1),
             inner: Mutex::new(OutputFileCacheInner {
                 stamp: 0,
+                reserved: 0,
                 entries: HashMap::default(),
             }),
+            cvar: Condvar::new(),
         }
     }
 
-    #[cfg(unix)]
-    fn get_or_open(&self, target_idx: usize, path: &Path) -> Result<Arc<File>> {
+    fn get_or_open(&self, target_idx: usize, path: &Path) -> Result<OutputHandleGuard<'_>> {
         {
             let mut guard = self.inner.lock().expect("output cache mutex poisoned");
-            guard.stamp = guard.stamp.wrapping_add(1);
-            let stamp = guard.stamp;
-            if let Some((handle, last_used)) = guard.entries.get_mut(&target_idx) {
-                *last_used = stamp;
-                return Ok(Arc::clone(handle));
+            loop {
+                guard.stamp = guard.stamp.wrapping_add(1);
+                let stamp = guard.stamp;
+                if let Some(slot) = guard.entries.get_mut(&target_idx) {
+                    slot.stamp = stamp;
+                    slot.in_use += 1;
+                    return Ok(OutputHandleGuard {
+                        cache: self,
+                        target_idx,
+                        file: Some(Arc::clone(&slot.file)),
+                    });
+                }
+
+                if guard.entries.len() + guard.reserved < self.cap {
+                    guard.reserved += 1;
+                    break;
+                }
+
+                // Evict an idle LRU entry BEFORE opening a new descriptor.
+                if let Some(&evict_key) = guard
+                    .entries
+                    .iter()
+                    .filter(|(_, slot)| slot.in_use == 0)
+                    .min_by_key(|(_, slot)| slot.stamp)
+                    .map(|(k, _)| k)
+                {
+                    let removed = guard.entries.remove(&evict_key);
+                    drop(removed);
+                    guard.reserved += 1;
+                    break;
+                }
+
+                guard = self
+                    .cvar
+                    .wait(guard)
+                    .expect("output cache condvar wait poisoned");
             }
         }
 
+        let mut rollback = ReserveRollback {
+            cache: self,
+            armed: true,
+        };
         let file = OpenOptions::new()
             .read(true)
             .write(true)
@@ -679,75 +774,47 @@ impl OutputFileCache {
                 file: path.to_path_buf(),
                 source,
             })?;
-        let arc = Arc::new(file);
+        #[cfg(unix)]
+        let shared = Arc::new(file);
+        #[cfg(not(unix))]
+        let shared = Arc::new(Mutex::new(file));
 
         let mut guard = self.inner.lock().expect("output cache mutex poisoned");
+        rollback.armed = false;
+        guard.reserved = guard.reserved.saturating_sub(1);
         guard.stamp = guard.stamp.wrapping_add(1);
         let stamp = guard.stamp;
-        if let Some((existing, last_used)) = guard.entries.get_mut(&target_idx) {
-            *last_used = stamp;
-            return Ok(Arc::clone(existing));
-        }
-        if guard.entries.len() >= self.cap {
-            if let Some(&evict_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k)
-            {
-                guard.entries.remove(&evict_key);
-            }
-        }
-        guard.entries.insert(target_idx, (Arc::clone(&arc), stamp));
-        Ok(arc)
-    }
 
-    #[cfg(not(unix))]
-    fn get_or_open(&self, target_idx: usize, path: &Path) -> Result<Arc<Mutex<File>>> {
-        {
-            let mut guard = self.inner.lock().expect("output cache mutex poisoned");
-            guard.stamp = guard.stamp.wrapping_add(1);
-            let stamp = guard.stamp;
-            if let Some((handle, last_used)) = guard.entries.get_mut(&target_idx) {
-                *last_used = stamp;
-                return Ok(Arc::clone(handle));
-            }
+        if let Some(existing) = guard.entries.get_mut(&target_idx) {
+            existing.stamp = stamp;
+            existing.in_use += 1;
+            return Ok(OutputHandleGuard {
+                cache: self,
+                target_idx,
+                file: Some(Arc::clone(&existing.file)),
+            });
         }
 
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-            .map_err(|source| RepairError::FileOpenError {
-                file: path.to_path_buf(),
-                source,
-            })?;
-        let arc = Arc::new(Mutex::new(file));
-
-        let mut guard = self.inner.lock().expect("output cache mutex poisoned");
-        guard.stamp = guard.stamp.wrapping_add(1);
-        let stamp = guard.stamp;
-        if let Some((existing, last_used)) = guard.entries.get_mut(&target_idx) {
-            *last_used = stamp;
-            return Ok(Arc::clone(existing));
-        }
-        if guard.entries.len() >= self.cap {
-            if let Some(&evict_key) = guard
-                .entries
-                .iter()
-                .min_by_key(|(_, (_, ts))| *ts)
-                .map(|(k, _)| k)
-            {
-                guard.entries.remove(&evict_key);
-            }
-        }
-        guard.entries.insert(target_idx, (Arc::clone(&arc), stamp));
-        Ok(arc)
+        guard.entries.insert(
+            target_idx,
+            CachedOutputSlot {
+                file: Arc::clone(&shared),
+                stamp,
+                in_use: 1,
+            },
+        );
+        self.cvar.notify_all();
+        Ok(OutputHandleGuard {
+            cache: self,
+            target_idx,
+            file: Some(shared),
+        })
     }
 
     fn clear(&self) {
         let mut guard = self.inner.lock().expect("output cache mutex poisoned");
         guard.entries.clear();
+        self.cvar.notify_all();
     }
 
     #[cfg(test)]
@@ -792,13 +859,15 @@ fn try_open_in_place(path: &Path) -> Result<Option<(File, u64)>> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
-                if let Ok(fd_meta) = file.metadata() {
-                    if fd_meta.dev() != sym_meta.dev()
-                        || fd_meta.ino() != sym_meta.ino()
-                        || fd_meta.nlink() != 1
-                    {
-                        return Ok(None);
-                    }
+                // Fail closed if handle metadata cannot be inspected or does not match.
+                let Ok(fd_meta) = file.metadata() else {
+                    return Ok(None);
+                };
+                if fd_meta.dev() != sym_meta.dev()
+                    || fd_meta.ino() != sym_meta.ino()
+                    || fd_meta.nlink() != 1
+                {
+                    return Ok(None);
                 }
             }
             Ok(Some((file, sym_meta.len())))
@@ -997,7 +1066,7 @@ fn verify_file_ifsc_slices(
     chunk_cap: usize,
 ) -> Result<()> {
     let Some(ifsc) = recovery_set.file_slice_checksums.get(&file_info.file_id) else {
-        return verify_file_full_md5(path, file_info);
+        return verify_file_full_md5(path, file_info, chunk_cap);
     };
     let slice_size = recovery_set.slice_size.as_usize();
     let mut file = open_for_reading(path)?;
@@ -1005,7 +1074,7 @@ fn verify_file_ifsc_slices(
     let mut buf = vec![0u8; buf_len];
     for &local_idx in slice_indices {
         let Some(&(expected_md5, expected_crc)) = ifsc.slice_checksums.get(local_idx) else {
-            return verify_file_full_md5(path, file_info);
+            return verify_file_full_md5(path, file_info, chunk_cap);
         };
         let actual_len = expected_slice_len(file_info, local_idx, slice_size);
         let offset = (local_idx * slice_size) as u64;
@@ -1021,15 +1090,26 @@ fn verify_file_ifsc_slices(
     Ok(())
 }
 
-fn verify_file_full_md5(path: &Path, file_info: &FileInfo) -> Result<()> {
-    let actual_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+fn verify_file_full_md5(path: &Path, file_info: &FileInfo, chunk_cap: usize) -> Result<()> {
+    let mut file = open_for_reading(path)?;
+    let actual_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     if actual_len != file_info.file_length.as_u64() {
         return Err(RepairError::ByteCountMismatch {
             written: actual_len,
             expected: file_info.file_length.as_u64(),
         });
     }
-    let computed = calculate_file_md5(path)?;
+    let buf_len = (actual_len as usize).min(chunk_cap.max(1)).max(1);
+    let mut buf = vec![0u8; buf_len];
+    let mut md5 = Md5State::new();
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        md5.update(&buf[..n]);
+    }
+    let computed = md5.finalize();
     let expected = file_info.md5_hash;
     if computed != expected {
         return Err(RepairError::Md5MismatchAfterRepair {
@@ -1039,6 +1119,24 @@ fn verify_file_full_md5(path: &Path, file_info: &FileInfo) -> Result<()> {
         });
     }
     Ok(())
+}
+
+fn compute_verify_budget_params(
+    budget: usize,
+    threads: usize,
+    slice_size: usize,
+) -> (usize, usize) {
+    let max_chunk = if slice_size > 0 {
+        slice_size.min(STREAM_CHUNK_BYTES)
+    } else {
+        STREAM_CHUNK_BYTES
+    };
+    let verify_chunk_cap = max_chunk
+        .min((budget / threads.max(1)).max(4096))
+        .min(budget.max(1))
+        .max(1);
+    let verify_threads = (budget / verify_chunk_cap).clamp(1, threads.max(1));
+    (verify_chunk_cap, verify_threads)
 }
 
 /// Main entrypoint: reconstruct all missing slices and write back every target file.
@@ -1077,14 +1175,23 @@ pub(crate) fn reconstruct_and_write_files(
         });
     }
 
+    let budget = memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_BUDGET);
+
     // Fast path: no missing slices, only truncation / extra-file / displaced-block reassembly needed.
     if k == 0 {
-        return Ok(run_in_pool(threads, || {
-            if threads > 1 && targets.len() > 1 {
+        let (verify_chunk_cap, verify_threads) =
+            compute_verify_budget_params(budget, threads, slice_size);
+        return Ok(run_in_pool(verify_threads, || {
+            if verify_threads > 1 && targets.len() > 1 {
                 targets
                     .par_iter()
                     .map(|target| {
-                        let res = repair_no_missing_slices(base_path, recovery_set, target);
+                        let res = repair_no_missing_slices(
+                            base_path,
+                            recovery_set,
+                            target,
+                            verify_chunk_cap,
+                        );
                         FileRepairOutcome {
                             file_name: target.file_info.file_name.clone(),
                             result: res,
@@ -1095,7 +1202,12 @@ pub(crate) fn reconstruct_and_write_files(
                 targets
                     .iter()
                     .map(|target| {
-                        let res = repair_no_missing_slices(base_path, recovery_set, target);
+                        let res = repair_no_missing_slices(
+                            base_path,
+                            recovery_set,
+                            target,
+                            verify_chunk_cap,
+                        );
                         FileRepairOutcome {
                             file_name: target.file_info.file_name.clone(),
                             result: res,
@@ -1150,11 +1262,11 @@ pub(crate) fn reconstruct_and_write_files(
             &missing_targets,
             &empty_slices,
             threads,
+            budget,
         );
     }
 
     let kernel = KernelKind::detect();
-    let budget = memory_limit.unwrap_or(DEFAULT_REPAIR_MEMORY_BUDGET);
     let min_single_pass_bytes =
         (2usize.saturating_mul(k).saturating_add(8)).saturating_mul(slice_size);
 
@@ -1196,6 +1308,7 @@ pub(crate) fn reconstruct_and_write_files(
             &missing_targets,
             &reconstructed,
             threads,
+            budget,
         )
     } else {
         // MULTI-PASS STRIPED MODE: bounded strictly within `budget`, writing directly
@@ -2460,8 +2573,10 @@ fn writeback_single_pass(
     missing_targets: &[MissingTarget],
     reconstructed: &[Vec<u8>],
     threads: usize,
+    budget: usize,
 ) -> Result<Vec<FileRepairOutcome>> {
     let slice_size = recovery_set.slice_size.as_usize();
+    let (verify_chunk_cap, _) = compute_verify_budget_params(budget, threads, slice_size);
 
     // Group `missing_targets` indices by `target_idx`.
     let mut per_file_missing: Vec<Vec<usize>> = vec![Vec::new(); targets.len()];
@@ -2480,6 +2595,7 @@ fn writeback_single_pass(
             reconstructed,
             slice_size,
             threads,
+            verify_chunk_cap,
         );
         FileRepairOutcome {
             file_name: target.file_info.file_name.clone(),
@@ -2516,6 +2632,7 @@ fn write_single_target_file(
     reconstructed: &[Vec<u8>],
     slice_size: usize,
     threads: usize,
+    verify_chunk_cap: usize,
 ) -> Result<()> {
     let file_info = target.file_info;
     let target_path = base_path.join(&file_info.file_name);
@@ -2589,7 +2706,7 @@ fn write_single_target_file(
 
     // Full-file MD5 verification when IFSC is incomplete, slices were displaced, or in-place was disallowed.
     if !complete_ifsc || !aligned_valid || !target.allow_in_place {
-        verify_file_full_md5(&temp_path, file_info)?;
+        verify_file_full_md5(&temp_path, file_info, verify_chunk_cap)?;
     }
 
     preserve_permissions_if_regular(&target_path, &temp_path);
@@ -2659,6 +2776,7 @@ fn repair_no_missing_slices(
     base_path: &Path,
     recovery_set: &RecoverySetInfo,
     target: &RepairTarget<'_>,
+    verify_chunk_cap: usize,
 ) -> Result<()> {
     let file_info = target.file_info;
     let target_path = base_path.join(&file_info.file_name);
@@ -2696,7 +2814,7 @@ fn repair_no_missing_slices(
         aligned_valid,
     )?;
     drop(temp_file);
-    verify_file_full_md5(&temp_path, file_info)?;
+    verify_file_full_md5(&temp_path, file_info, verify_chunk_cap)?;
     preserve_permissions_if_regular(&target_path, &temp_path);
     rename_file(&temp_path, &target_path)?;
     temp_guard.keep = true;
@@ -2890,10 +3008,8 @@ fn run_multipass_repair(
     if let Some(cache) = output_cache {
         cache.clear();
     }
-    let verify_chunk_cap = slice_size
-        .clamp(1, STREAM_CHUNK_BYTES)
-        .min((budget / threads.max(1)).max(4096).min(slice_size.max(1)));
-    let verify_threads = (budget / verify_chunk_cap.max(1)).clamp(1, threads);
+    let (verify_chunk_cap, verify_threads) =
+        compute_verify_budget_params(budget, threads, slice_size);
 
     let verify_and_land = |target: &RepairTarget<'_>, temp: &mut TempTarget| -> Result<()> {
         if let Some(handle) = temp.file.take() {
@@ -2910,7 +3026,7 @@ fn run_multipass_repair(
                 verify_chunk_cap,
             )
         } else {
-            verify_file_full_md5(&temp.temp_path, target.file_info)
+            verify_file_full_md5(&temp.temp_path, target.file_info, verify_chunk_cap)
         };
         verify_res?;
         preserve_permissions_if_regular(&temp.target_path, &temp.temp_path);
@@ -3264,13 +3380,62 @@ mod tests {
             write_all_at_file(&handle, 4, &payload).expect("write");
             assert!(cache.cached_len() <= 2);
         }
+
+        // Concurrent multi-thread pressure with cap smaller than active writers/files.
+        run_in_pool(6, || {
+            (0..64usize).into_par_iter().for_each(|step| {
+                let idx = step % paths.len();
+                let handle = cache
+                    .get_or_open(idx, &paths[idx])
+                    .expect("concurrent open via cache");
+                assert!(cache.cached_len() <= 2);
+                let payload = [(idx as u8) + 10; 4];
+                write_all_at_file(&handle, 8, &payload).expect("concurrent write");
+            });
+        });
+
         cache.clear();
         assert_eq!(cache.cached_len(), 0);
 
         for (i, p) in paths.iter().enumerate() {
             let content = fs::read(p).expect("read back");
             assert_eq!(&content[4..8], &[(i as u8) + 1; 4]);
+            assert_eq!(&content[8..12], &[(i as u8) + 10; 4]);
         }
+    }
+
+    #[test]
+    fn verify_file_full_md5_streams_with_tight_chunk_budget() {
+        use crate::checksum::compute_md5;
+        use crate::domain::{BlockCount, FileId, FileSize, GlobalSliceIndex};
+
+        let temp = TempDir::new().expect("temp dir");
+        let path = temp.path().join("full.bin");
+        let mut data = vec![0u8; 300_000];
+        for (i, b) in data.iter_mut().enumerate() {
+            *b = ((i.wrapping_mul(37) ^ 0x5A) & 0xff) as u8;
+        }
+        fs::write(&path, &data).expect("write");
+
+        let file_info = FileInfo {
+            file_id: FileId::new([1u8; 16]),
+            file_name: "full.bin".to_string(),
+            file_length: FileSize::new(data.len() as u64),
+            md5_hash: compute_md5(&data),
+            md5_16k: Md5Hash::new([0u8; 16]),
+            slice_count: BlockCount::new(5),
+            global_slice_offset: GlobalSliceIndex::new(0),
+        };
+
+        let (chunk_cap, verify_threads) = compute_verify_budget_params(256 * 1024, 16, 65_536);
+        assert!(chunk_cap.saturating_mul(verify_threads) <= 256 * 1024);
+
+        // Streamed full-file MD5 works cleanly even with tiny 4 KiB chunks.
+        verify_file_full_md5(&path, &file_info, 4096).expect("bounded full md5 should pass");
+
+        data[250_000] ^= 0xff;
+        fs::write(&path, &data).expect("corrupt");
+        assert!(verify_file_full_md5(&path, &file_info, 4096).is_err());
     }
 
     #[test]

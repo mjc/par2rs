@@ -427,3 +427,54 @@ fn hardlinked_backup_retains_original_bytes_and_preexisting_par2_tmp_stays_intac
     );
     assert!(fs::symlink_metadata(&legacy_tmp).is_ok());
 }
+
+#[test]
+fn healthy_present_file_ignores_displaced_extra_file_match_during_repair() {
+    let slice_size = 32_768usize;
+    let healthy_orig = synthetic_bytes(91, slice_size * 2);
+    let broken_orig = synthetic_bytes(92, slice_size * 2);
+    let temp = TempDir::new().expect("temp dir");
+    let par2_path = create_par2_set(
+        temp.path(),
+        &[
+            ("healthy.bin", healthy_orig.clone()),
+            ("broken.bin", broken_orig.clone()),
+        ],
+        slice_size as u64,
+        2,
+    );
+
+    // Corrupt slice 0 of broken.bin while leaving healthy.bin intact (`Present`).
+    let broken_path = temp.path().join("broken.bin");
+    let mut broken_damaged = broken_orig.clone();
+    broken_damaged[128..192].fill(0xAA);
+    fs::write(&broken_path, &broken_damaged).expect("corrupt broken.bin");
+
+    // Provide an extra file containing slice 0 of healthy.bin at a displaced non-zero offset
+    // with garbage elsewhere so GlobalVerificationEngine overwrites healthy.bin's merged
+    // block_positions[0] with the displaced offset inside extra.bin.
+    let extra_path = temp.path().join("displaced_healthy_copy.bin");
+    let mut extra_data = vec![0xDEu8; 777];
+    extra_data.extend_from_slice(&healthy_orig[..slice_size]);
+    extra_data.extend_from_slice(&[0xADu8; 4096]);
+    fs::write(&extra_path, &extra_data).expect("write extra");
+
+    // If repair used the displaced extra-file offset against healthy.bin, slice 0 read from
+    // healthy.bin would be shifted by 777 bytes and corrupt RS reconstruction of broken.bin!
+    let cfg = VerificationConfig::for_repair(2, true);
+    let (_ctx, res) = repair_files_with_base_path_and_extra_files(
+        par2_path.to_str().expect("utf8 path"),
+        Box::new(SilentReporter::new()),
+        &cfg,
+        None,
+        &[extra_path],
+    )
+    .expect("repair");
+
+    assert!(matches!(res, RepairResult::Success { .. }));
+    assert_eq!(fs::read(&broken_path).expect("read broken"), broken_orig);
+    assert_eq!(
+        fs::read(temp.path().join("healthy.bin")).expect("read healthy"),
+        healthy_orig
+    );
+}

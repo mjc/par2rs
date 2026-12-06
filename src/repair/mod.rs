@@ -233,9 +233,6 @@ impl RepairContext {
 
             validation_cache.insert(file_result.file_id, valid_slices);
 
-            // Store block positions for this file (maps block_number -> file_offset)
-            block_positions_map.insert(file_result.file_id, file_result.block_positions);
-
             // Convert verify::FileStatus to repair::FileStatus
             let status = match file_result.status {
                 crate::verify::FileStatus::Present => FileStatus::Present,
@@ -243,6 +240,12 @@ impl RepairContext {
                 crate::verify::FileStatus::Corrupted => FileStatus::Corrupted,
                 crate::verify::FileStatus::Missing => FileStatus::Missing,
             };
+            // `Present` files verified their full-file MD5 on disk so all slices reside at
+            // canonical offsets; omit merged verifier offsets so extra-file matches cannot
+            // redirect reads away from the healthy target file.
+            if status != FileStatus::Present {
+                block_positions_map.insert(file_result.file_id, file_result.block_positions);
+            }
             debug!(
                 "  File {}: {} valid blocks out of {} (status: {:?})",
                 file_result.file_name,
@@ -388,11 +391,9 @@ impl RepairContext {
                     .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
                 let block_positions = block_positions_map.get(&file_info.file_id);
                 if *status == FileStatus::Present {
-                    effective_validation_cache
-                        .insert(file_info.file_id, valid_slice_indices.clone());
-                    if let Some(pos) = block_positions {
-                        effective_block_positions.insert(file_info.file_id, pos.clone());
-                    }
+                    let canonical_valid: HashSet<usize> =
+                        (0..file_info.slice_count.as_usize()).collect();
+                    effective_validation_cache.insert(file_info.file_id, canonical_valid);
                     continue;
                 }
                 let target_path = self.base_path.join(&file_info.file_name);
