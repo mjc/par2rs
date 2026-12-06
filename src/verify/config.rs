@@ -11,6 +11,8 @@ pub struct VerificationConfig {
     pub parallel: bool,
     /// Skip full file MD5 computation (for pre-repair verification where only block-level validation is needed)
     pub skip_full_file_md5: bool,
+    /// Force full-file MD5 verification even when complete IFSC slice checksums are present.
+    pub strict_full_file_md5: bool,
     /// Memory limit for repair/verification work, in bytes.
     pub memory_limit: Option<usize>,
     /// Number of file-level worker threads.
@@ -28,7 +30,8 @@ impl Default for VerificationConfig {
         Self {
             threads: 0, // Auto-detect CPU cores
             parallel: true,
-            skip_full_file_md5: false, // Default: compute full file MD5 for thorough verification
+            skip_full_file_md5: false,
+            strict_full_file_md5: false,
             memory_limit: None,
             file_threads: None,
             data_skipping: false,
@@ -44,6 +47,7 @@ impl VerificationConfig {
             threads,
             parallel,
             skip_full_file_md5: false,
+            strict_full_file_md5: false,
             memory_limit: None,
             file_threads: None,
             data_skipping: false,
@@ -58,6 +62,7 @@ impl VerificationConfig {
             threads,
             parallel,
             skip_full_file_md5: true, // Skip expensive full-file MD5 before repair
+            strict_full_file_md5: false,
             memory_limit: None,
             file_threads: None,
             data_skipping: false,
@@ -133,6 +138,12 @@ impl VerificationConfig {
             threads,
             parallel,
             skip_full_file_md5: false,
+            strict_full_file_md5: matches
+                .try_get_one::<bool>("strict_md5")
+                .ok()
+                .flatten()
+                .copied()
+                .unwrap_or(false),
             memory_limit,
             file_threads,
             data_skipping: skip.data_skipping,

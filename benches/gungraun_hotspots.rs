@@ -11,9 +11,11 @@ fn main() {
 #[cfg(target_os = "linux")]
 use gungraun::{library_benchmark, library_benchmark_group, main};
 #[cfg(target_os = "linux")]
-use par2rs::checksum::md5x2::Md5State;
+use par2rs::checksum::md5x2::{DualMd5, Md5State};
 #[cfg(target_os = "linux")]
 use par2rs::checksum::rolling_crc::RollingCrcTable;
+#[cfg(target_os = "linux")]
+use par2rs::checksum::{compute_md5_crc32_simultaneous, FileMd5Hasher};
 #[cfg(target_os = "linux")]
 use par2rs::reed_solomon::simd::bitsliced::{
     mul_add_tile_all_outputs, prepare_input_slot, BatchXorSchedule, BitSliceIsa, SLAB_PLANES,
@@ -64,6 +66,7 @@ fn bench_md5_current_2x(blocks: Vec<Vec<u8>>) -> [u8; 16] {
 
 #[cfg(target_os = "linux")]
 #[library_benchmark]
+#[bench::batch_8x16k(args = [8, 16 * 1024], setup = setup_md5_blocks)]
 #[bench::batch_16x16k(args = [16, 16 * 1024], setup = setup_md5_blocks)]
 fn bench_md5_md5mb(blocks: Vec<Vec<u8>>) -> [u8; 16] {
     use par2rs::checksum::md5mb::hash_many_equal_len;
@@ -81,6 +84,73 @@ fn bench_md5_md5mb(blocks: Vec<Vec<u8>>) -> [u8; 16] {
         }
     }
     black_box(acc)
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::batch_8x16k(args = [8, 16 * 1024], setup = setup_md5_blocks)]
+#[bench::batch_16x16k(args = [16, 16 * 1024], setup = setup_md5_blocks)]
+fn bench_md5_md5mb_and_crc(blocks: Vec<Vec<u8>>) -> ([u8; 16], u32) {
+    use par2rs::checksum::md5mb::hash_many_equal_len_md5_and_crc;
+    use par2rs::domain::{Crc32Value, Md5Hash};
+    let count = blocks.len().min(16);
+    let mut refs = [&[][..]; 16];
+    for (dst, src) in refs[..count].iter_mut().zip(blocks.iter()) {
+        *dst = src.as_slice();
+    }
+    let mut out = [(Md5Hash::new([0u8; 16]), Crc32Value::new(0)); 16];
+    hash_many_equal_len_md5_and_crc(black_box(&refs[..count]), &mut out[..count]);
+    let mut acc = [0u8; 16];
+    let mut crc_acc = 0u32;
+    for (m, c) in &out[..count] {
+        for i in 0..16 {
+            acc[i] ^= m.as_bytes()[i];
+        }
+        crc_acc ^= c.as_u32();
+    }
+    black_box((acc, crc_acc))
+}
+
+#[cfg(target_os = "linux")]
+fn setup_single_stream(len: usize) -> Vec<u8> {
+    make_bytes(len, 17)
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::stream_256k(args = [256 * 1024], setup = setup_single_stream)]
+fn bench_md5_file_hasher(data: Vec<u8>) -> [u8; 16] {
+    let mut hasher = FileMd5Hasher::new();
+    hasher.update(black_box(&data));
+    black_box(hasher.finalize_bytes())
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::batch_16x16k(args = [16, 16 * 1024], setup = setup_md5_blocks)]
+fn bench_md5_dual_stream(blocks: Vec<Vec<u8>>) -> [u8; 16] {
+    let mut dual = DualMd5::new();
+    let mut acc = [0u8; 16];
+    for blk in &blocks {
+        dual.update_both(black_box(blk));
+        let h = dual.finalize_lane1_and_reset();
+        for i in 0..16 {
+            acc[i] ^= h.as_bytes()[i];
+        }
+    }
+    let (h16k, hfull, _) = dual.finalize_lane0_with_16k();
+    for i in 0..16 {
+        acc[i] ^= h16k.as_bytes()[i] ^ hfull.as_bytes()[i];
+    }
+    black_box(acc)
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::stream_256k(args = [256 * 1024], setup = setup_single_stream)]
+fn bench_md5_simultaneous_crc(data: Vec<u8>) -> ([u8; 16], u32) {
+    let (md5, crc) = compute_md5_crc32_simultaneous(black_box(&data));
+    black_box((*md5.as_bytes(), crc.as_u32()))
 }
 
 // ------------------------------------------------------------------------
@@ -291,6 +361,10 @@ library_benchmark_group!(
     benchmarks = [
         bench_md5_current_2x,
         bench_md5_md5mb,
+        bench_md5_md5mb_and_crc,
+        bench_md5_file_hasher,
+        bench_md5_dual_stream,
+        bench_md5_simultaneous_crc,
         bench_shuffle2x_avx2_tile,
         bench_bitsliced_tile,
         bench_rolling_crc_slide,
@@ -304,6 +378,10 @@ library_benchmark_group!(
     benchmarks = [
         bench_md5_current_2x,
         bench_md5_md5mb,
+        bench_md5_md5mb_and_crc,
+        bench_md5_file_hasher,
+        bench_md5_dual_stream,
+        bench_md5_simultaneous_crc,
         bench_bitsliced_tile,
         bench_rolling_crc_slide,
         bench_rolling_crc_lookup,

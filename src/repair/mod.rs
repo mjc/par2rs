@@ -13,6 +13,7 @@
 //! See `docs/SIMD_OPTIMIZATION.md` and `docs/BENCHMARK_RESULTS.md` for detailed analysis.
 
 mod builder;
+pub mod column;
 mod context;
 mod error;
 pub mod error_helpers;
@@ -20,6 +21,7 @@ mod md5_writer;
 mod progress;
 mod recovery_loader;
 pub(crate) mod slice_provider;
+mod striped;
 mod types;
 pub mod validate;
 
@@ -43,14 +45,19 @@ pub use types::{
 // Expose validation helper moved here
 pub use validate::validate_blocks_md5_crc32;
 
-use crate::domain::{FileId, LocalSliceIndex, Md5Hash};
-use crate::RecoverySlicePacket;
-use error_helpers::*;
+// Re-export column repair API
+pub use column::{
+    column_repair_need, execute_column_repair, plan_column_repair, ColumnFileAccess,
+    ColumnRepairNeed, ColumnRepairOptions, ColumnRepairOutcome, ColumnRepairPlan, DamageMap,
+    DiskFileAccess, MemoryFileAccess, RepairCostEstimate,
+};
+
+use crate::domain::FileId;
+use error_helpers::rename_file;
 use log::debug;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fs;
-use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn calculate_repair_chunk_size(
@@ -234,9 +241,6 @@ impl RepairContext {
 
             validation_cache.insert(file_result.file_id, valid_slices);
 
-            // Store block positions for this file (maps block_number -> file_offset)
-            block_positions_map.insert(file_result.file_id, file_result.block_positions);
-
             // Convert verify::FileStatus to repair::FileStatus
             let status = match file_result.status {
                 crate::verify::FileStatus::Present => FileStatus::Present,
@@ -244,6 +248,12 @@ impl RepairContext {
                 crate::verify::FileStatus::Corrupted => FileStatus::Corrupted,
                 crate::verify::FileStatus::Missing => FileStatus::Missing,
             };
+            // `Present` files verified their full-file MD5 on disk so all slices reside at
+            // canonical offsets; omit merged verifier offsets so extra-file matches cannot
+            // redirect reads away from the healthy target file.
+            if status != FileStatus::Present {
+                block_positions_map.insert(file_result.file_id, file_result.block_positions);
+            }
             debug!(
                 "  File {}: {} valid blocks out of {} (status: {:?})",
                 file_result.file_name,
@@ -254,12 +264,32 @@ impl RepairContext {
             file_status.insert(file_result.file_name, status);
         }
 
-        // Recalculate total damaged blocks
+        // Recalculate total damaged blocks and whether any file still needs length/alignment repair.
         let mut total_damaged_blocks = 0;
+        let mut all_files_verified_on_disk = true;
         for file_info in &self.recovery_set.files {
             let valid_count = validation_cache.valid_count(&file_info.file_id);
-            let damaged_count = file_info.slice_count - valid_count;
+            let damaged_count = file_info.slice_count.as_usize() - valid_count;
             total_damaged_blocks += damaged_count;
+            if damaged_count == 0 {
+                let status = file_status
+                    .get(&file_info.file_name)
+                    .copied()
+                    .unwrap_or(FileStatus::Missing);
+                if status != FileStatus::Present {
+                    let valid_slice_indices = validation_cache.get(&file_info.file_id);
+                    let block_positions = block_positions_map.get(&file_info.file_id);
+                    if !self.is_file_verified_without_full_md5(
+                        file_info,
+                        valid_slice_indices,
+                        block_positions,
+                    ) {
+                        all_files_verified_on_disk = false;
+                    }
+                }
+            } else {
+                all_files_verified_on_disk = false;
+            }
         }
 
         debug!(
@@ -269,7 +299,7 @@ impl RepairContext {
         );
 
         // Check if repair is needed
-        if total_damaged_blocks == 0 {
+        if total_damaged_blocks == 0 && all_files_verified_on_disk {
             let verified_files: Vec<String> = file_status.keys().cloned().collect();
             let files_verified = verified_files.len();
             return Ok(RepairResult::NoRepairNeeded {
@@ -280,47 +310,63 @@ impl RepairContext {
         }
 
         // Report recovery block information
-        self.reporter().report_recovery_info(
-            self.recovery_set.recovery_slices_metadata.len(),
-            total_damaged_blocks,
-        );
+        if total_damaged_blocks > 0 {
+            self.reporter().report_recovery_info(
+                self.recovery_set.recovery_slices_metadata.len(),
+                total_damaged_blocks,
+            );
 
-        if total_damaged_blocks > self.recovery_set.recovery_slices_metadata.len() {
-            return Ok(RepairResult::Failed {
-                files_failed: file_status.keys().cloned().collect(),
-                files_verified: 0,
-                verified_files: Vec::new(),
-                message: format!(
-                    "Insufficient recovery data: need {} blocks but only have {}",
-                    total_damaged_blocks,
-                    self.recovery_set.recovery_slices_metadata.len()
-                ),
-            });
+            if total_damaged_blocks > self.recovery_set.recovery_slices_metadata.len() {
+                return Ok(RepairResult::Failed {
+                    files_failed: file_status.keys().cloned().collect(),
+                    files_verified: 0,
+                    verified_files: Vec::new(),
+                    message: format!(
+                        "Insufficient recovery data: need {} blocks but only have {}",
+                        total_damaged_blocks,
+                        self.recovery_set.recovery_slices_metadata.len()
+                    ),
+                });
+            }
         }
 
         // Perform the actual repair with validation cache from comprehensive verification
         self.perform_reed_solomon_repair(&file_status, &validation_cache, &block_positions_map)
     }
 
+    fn is_file_verified_without_full_md5(
+        &self,
+        file_info: &FileInfo,
+        valid_slice_indices: Option<&HashSet<usize>>,
+        block_positions: Option<&HashMap<u32, usize>>,
+    ) -> bool {
+        let file_path = self.base_path.join(&file_info.file_name);
+        let Ok(meta) = fs::symlink_metadata(&file_path) else {
+            return false;
+        };
+        if !meta.file_type().is_file() || meta.len() != file_info.file_length.as_u64() {
+            return false;
+        }
+        if self.extra_files.is_empty() && striped::has_complete_ifsc(&self.recovery_set, file_info)
+        {
+            let Some(valid) = valid_slice_indices else {
+                return false;
+            };
+            return valid.len() == file_info.slice_count.as_usize()
+                && striped::all_valid_blocks_aligned(
+                    valid,
+                    block_positions,
+                    self.recovery_set.slice_size.as_usize(),
+                );
+        }
+        crate::checksum::calculate_file_md5(&file_path)
+            .is_ok_and(|computed| computed == file_info.md5_hash)
+    }
+
     /// Perform Reed-Solomon repair
     ///
-    /// CRITICAL: This method uses a unified reconstruction approach for ALL files.
-    /// When multiple files have missing/damaged slices, we MUST reconstruct ALL
-    /// missing slices together in ONE Reed-Solomon operation. Reconstructing files
-    /// independently produces incorrect results because PAR2 recovery slices are
-    /// XOR'd across ALL data slices in the set.
-    ///
-    /// Example of why per-file reconstruction fails:
-    /// - file_a: slice 947 missing
-    /// - file_b: slice 1473 damaged
-    /// - If we reconstruct file_a alone: recovery_0 XOR (all slices except 947)
-    ///   This includes the DAMAGED slice 1473, producing: reconstructed_947 = actual_947 XOR damaged_1473 ❌
-    ///
-    /// Correct approach:
-    /// 1. Collect ALL missing slices: [947, 1473]
-    /// 2. Build input provider with ONLY valid slices
-    /// 3. ONE Reed-Solomon reconstruction for both
-    /// 4. Distribute results to respective files
+    /// Uses unified striped reconstruction across ALL files and missing slices so
+    /// PAR2 recovery equations remain coupled across the entire recovery set.
     fn perform_reed_solomon_repair(
         &self,
         file_status: &HashMap<String, FileStatus>,
@@ -335,24 +381,49 @@ impl RepairContext {
         // Report repair header
         self.reporter().report_repair_header();
 
-        debug!("File status check:");
-        for (idx, file_info) in self.recovery_set.files.iter().enumerate() {
-            let status = file_status
-                .get(&file_info.file_name)
-                .unwrap_or(&FileStatus::Missing);
-            debug!(
-                "  FileInfo[{}]: {} - offset: {}, slices: {}, status: {:?}",
-                idx,
-                file_info.file_name,
-                file_info.global_slice_offset.as_usize(),
-                file_info.slice_count,
-                status
-            );
+        // STEP 1: Identify all files needing repair and collect their missing slices.
+        // When extra files were scanned, resolve true per-slice source provenance first so
+        // corrupt target bytes are never read or left in place when a valid slice came from
+        // an extra file.
+        let mut resolved_provenance: HashMap<FileId, striped::ResolvedFileProvenance> =
+            HashMap::default();
+        let mut effective_validation_cache = ValidationCache::new();
+        let mut effective_block_positions = HashMap::default();
+        if !self.extra_files.is_empty() {
+            for file_info in &self.recovery_set.files {
+                let status = file_status
+                    .get(&file_info.file_name)
+                    .unwrap_or(&FileStatus::Missing);
+                let valid_slice_indices = validation_cache
+                    .get(&file_info.file_id)
+                    .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
+                let block_positions = block_positions_map.get(&file_info.file_id);
+                if *status == FileStatus::Present {
+                    let canonical_valid: HashSet<usize> =
+                        (0..file_info.slice_count.as_usize()).collect();
+                    effective_validation_cache.insert(file_info.file_id, canonical_valid);
+                    continue;
+                }
+                let target_path = self.base_path.join(&file_info.file_name);
+                let resolved = striped::resolve_extra_file_provenance(
+                    &target_path,
+                    file_info,
+                    valid_slice_indices,
+                    block_positions,
+                    &self.recovery_set,
+                    &self.extra_files,
+                )?;
+                effective_validation_cache
+                    .insert(file_info.file_id, resolved.valid_on_target.clone());
+                effective_block_positions
+                    .insert(file_info.file_id, resolved.target_block_positions.clone());
+                resolved_provenance.insert(file_info.file_id, resolved);
+            }
         }
 
-        // STEP 1: Identify all files needing repair and collect their missing slices
-        let mut files_to_repair: Vec<(&FileInfo, Vec<usize>)> = Vec::new();
+        let mut repair_targets: Vec<striped::RepairTarget<'_>> = Vec::new();
         let mut verified_files = Vec::new();
+        let slice_size = self.recovery_set.slice_size.as_usize();
 
         for file_info in &self.recovery_set.files {
             let status = file_status
@@ -364,23 +435,50 @@ impl RepairContext {
                 continue;
             }
 
-            // Determine which slices are missing for this file
+            if let Some(resolved) = resolved_provenance.get(&file_info.file_id) {
+                let target_valid = effective_validation_cache
+                    .get(&file_info.file_id)
+                    .expect("inserted above");
+                let target_positions = effective_block_positions.get(&file_info.file_id);
+                if resolved.missing_local_slices.is_empty()
+                    && resolved.override_slice_sources.is_empty()
+                    && self.is_file_verified_without_full_md5(
+                        file_info,
+                        Some(target_valid),
+                        target_positions,
+                    )
+                {
+                    verified_files.push(file_info.file_name.clone());
+                    continue;
+                }
+
+                repair_targets.push(striped::RepairTarget {
+                    file_info,
+                    missing_local_slices: resolved.missing_local_slices.clone(),
+                    valid_slice_indices: target_valid,
+                    block_positions: target_positions,
+                    override_slice_sources: resolved.override_slice_sources.clone(),
+                    allow_in_place: false,
+                });
+                continue;
+            }
+
             let valid_slice_indices = validation_cache
                 .get(&file_info.file_id)
                 .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
+            let block_positions = block_positions_map.get(&file_info.file_id);
 
             let missing_slices: Vec<usize> = (0..file_info.slice_count.as_usize())
                 .filter(|idx| !valid_slice_indices.contains(idx))
                 .collect();
 
-            if missing_slices.is_empty() {
-                // All slices validated, but file status says not Present
-                if *status == FileStatus::Corrupted {
-                    debug!(
-                        "File {} has all valid slices but MD5 doesn't match",
-                        file_info.file_name
-                    );
-                }
+            if missing_slices.is_empty()
+                && self.is_file_verified_without_full_md5(
+                    file_info,
+                    Some(valid_slice_indices),
+                    block_positions,
+                )
+            {
                 verified_files.push(file_info.file_name.clone());
                 continue;
             }
@@ -390,10 +488,19 @@ impl RepairContext {
                 file_info.file_name,
                 missing_slices.len()
             );
-            files_to_repair.push((file_info, missing_slices));
+            let aligned_valid =
+                striped::all_valid_blocks_aligned(valid_slice_indices, block_positions, slice_size);
+            repair_targets.push(striped::RepairTarget {
+                file_info,
+                missing_local_slices: missing_slices,
+                valid_slice_indices,
+                block_positions,
+                override_slice_sources: HashMap::default(),
+                allow_in_place: self.extra_files.is_empty() && aligned_valid,
+            });
         }
 
-        if files_to_repair.is_empty() {
+        if repair_targets.is_empty() {
             return Ok(RepairResult::NoRepairNeeded {
                 files_verified: verified_files.len(),
                 verified_files,
@@ -401,58 +508,49 @@ impl RepairContext {
             });
         }
 
-        // STEP 2: Reconstruct ALL missing slices across ALL files in ONE operation
-        let mut reconstructed_data: HashMap<usize, Vec<u8>> = self.reconstruct_all_missing_slices(
-            &files_to_repair,
-            validation_cache,
-            block_positions_map,
+        let active_validation_cache = if self.extra_files.is_empty() {
+            validation_cache
+        } else {
+            &effective_validation_cache
+        };
+        let active_block_positions = if self.extra_files.is_empty() {
+            block_positions_map
+        } else {
+            &effective_block_positions
+        };
+
+        // STEP 2 & 3: Reconstruct missing slices in bounded-memory striped passes,
+        // verify reconstructed slices in memory against IFSC, and write back.
+        let threads = self
+            .threads
+            .unwrap_or_else(rayon::current_num_threads)
+            .max(1);
+        let outcomes = striped::reconstruct_and_write_files(
+            &self.base_path,
+            &self.recovery_set,
+            &repair_targets,
+            active_validation_cache,
+            active_block_positions,
+            self.memory_limit,
+            threads,
+            self.reporter(),
         )?;
 
-        // STEP 3: Write reconstructed data to each file
         let mut repaired_files = Vec::new();
         let mut files_failed = Vec::new();
 
-        for (file_info, missing_slices) in &files_to_repair {
-            self.reporter().report_repair_start(&file_info.file_name);
-
-            // Move this file's reconstructed slices out of the combined map without cloning.
-            let mut file_reconstructed = ReconstructedSlices::new();
-            for &local_idx in missing_slices {
-                let global_idx = file_info.local_to_global(LocalSliceIndex::new(local_idx));
-                if let Some(data) = reconstructed_data.remove(&global_idx.as_usize()) {
-                    file_reconstructed.insert(local_idx, data);
-                }
-            }
-
-            let valid_slice_indices = validation_cache
-                .get(&file_info.file_id)
-                .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
-
-            // Get block positions for this file (maps block_number -> file_offset)
-            let block_positions = block_positions_map.get(&file_info.file_id);
-
-            let file_path = self.base_path.join(&file_info.file_name);
-            match self.write_repaired_file(
-                &file_path,
-                file_info,
-                valid_slice_indices,
-                &file_reconstructed,
-                block_positions,
-            ) {
+        for outcome in outcomes {
+            self.reporter().report_repair_start(&outcome.file_name);
+            match outcome.result {
                 Ok(()) => {
                     self.reporter()
-                        .report_repair_complete(&file_info.file_name, true);
-                    repaired_files.push(file_info.file_name.clone());
-                    debug!("Successfully repaired: {}", file_info.file_name);
+                        .report_repair_complete(&outcome.file_name, true);
+                    repaired_files.push(outcome.file_name);
                 }
                 Err(e) => {
                     self.reporter()
-                        .report_repair_failed(&file_info.file_name, &e.to_string());
-                    files_failed.push(file_info.file_name.clone());
-                    debug!(
-                        "Failed to write repaired file {}: {}",
-                        file_info.file_name, e
-                    );
+                        .report_repair_failed(&outcome.file_name, &e.to_string());
+                    files_failed.push(outcome.file_name);
                 }
             }
         }
@@ -475,18 +573,9 @@ impl RepairContext {
             });
         }
 
-        // NOTE: No need to re-verify repaired files here.
-        // write_repaired_file() already computes MD5 during streaming write
-        // and validates it before returning success. If MD5 didn't match,
-        // write_repaired_file() would have returned an error and the file
-        // would be in files_failed, not repaired_files.
-        //
-        // This avoids redundant full-file MD5 computation (saves massive I/O).
-
         if files_repaired_count > 0 {
             self.reporter().report_verification_header();
 
-            // Report all repaired files as verified (they were validated during write)
             for repaired_file in &repaired_files {
                 let file_info = self
                     .recovery_set
@@ -504,7 +593,6 @@ impl RepairContext {
                     .report_verification(&file_info.file_name, VerificationResult::Verified);
             }
 
-            // Success: all repaired files verified during write
             let total_verified = verified_files.len() + repaired_files.len();
             let result = RepairResult::Success {
                 files_repaired: files_repaired_count,
@@ -517,262 +605,11 @@ impl RepairContext {
             return Ok(result);
         }
 
-        // No files needed repair
         Ok(RepairResult::NoRepairNeeded {
             files_verified: files_verified_count,
             verified_files,
             message: format!("All {} file(s) verified as intact", files_verified_count),
         })
-    }
-
-    /// Reconstruct ALL missing slices across ALL files in a single Reed-Solomon operation
-    ///
-    /// This is the core fix for the multifile repair bug. We collect ALL missing/damaged
-    /// slices from ALL files and reconstruct them together, ensuring the Reed-Solomon
-    /// matrix uses only valid slices as input.
-    ///
-    /// Returns a HashMap mapping global slice index -> reconstructed data
-    fn reconstruct_all_missing_slices(
-        &self,
-        files_to_repair: &[(&FileInfo, Vec<usize>)],
-        validation_cache: &ValidationCache,
-        block_positions_map: &HashMap<FileId, HashMap<u32, usize>>,
-    ) -> Result<HashMap<usize, Vec<u8>>> {
-        use self::slice_provider::{ChunkedSliceProvider, RecoverySliceProvider, SliceLocation};
-        use std::io::Cursor;
-
-        // Collect all global missing indices
-        let mut all_missing_global: Vec<usize> = Vec::new();
-        for (file_info, missing_local) in files_to_repair {
-            for &local_idx in missing_local {
-                let global_idx = file_info.local_to_global(LocalSliceIndex::new(local_idx));
-                all_missing_global.push(global_idx.as_usize());
-            }
-        }
-        all_missing_global.sort();
-
-        debug!(
-            "Reconstructing {} total missing slices across {} files",
-            all_missing_global.len(),
-            files_to_repair.len()
-        );
-
-        // Check if we have enough recovery blocks
-        if all_missing_global.len() > self.recovery_set.recovery_slices_metadata.len() {
-            return Err(RepairError::InsufficientRecovery {
-                missing: all_missing_global.len(),
-                available: self.recovery_set.recovery_slices_metadata.len(),
-            });
-        }
-
-        // Build slice provider with ONLY valid slices (excludes ALL missing/damaged)
-        let mut input_provider = ChunkedSliceProvider::new(self.recovery_set.slice_size.as_usize());
-
-        debug!("Building input provider (excluding ALL missing/damaged slices):");
-        for file_info in &self.recovery_set.files {
-            let file_path = self.base_path.join(&file_info.file_name);
-
-            let valid_slices = validation_cache
-                .get(&file_info.file_id)
-                .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
-
-            if valid_slices.is_empty() {
-                debug!(
-                    "  File {} - no valid slices (skipping)",
-                    file_info.file_name
-                );
-                continue;
-            }
-
-            debug!(
-                "  File {} - using {} valid slices",
-                file_info.file_name,
-                valid_slices.len()
-            );
-
-            // CRITICAL FIX: Get actual file size to handle truncated files
-            // If the file is shorter than expected (e.g., truncated), we need to
-            // use the ACTUAL file size, not the expected size from PAR2 metadata.
-            // Otherwise we'll try to read past EOF when adding slices to the provider.
-            let actual_file_size = if file_path.exists() {
-                fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0)
-            } else {
-                0
-            };
-
-            // Get block positions for this file (maps block_number -> actual file_offset)
-            let file_block_positions = block_positions_map.get(&file_info.file_id);
-
-            for slice_index in 0..file_info.slice_count.as_usize() {
-                if !valid_slices.contains(&slice_index) {
-                    continue; // Skip invalid slices
-                }
-
-                let global_index = file_info.local_to_global(LocalSliceIndex::new(slice_index));
-
-                // CRITICAL: Use actual block position from verification if available (handles displaced blocks)
-                // Otherwise fall back to expected position
-                let offset = file_block_positions
-                    .and_then(|positions| positions.get(&(slice_index as u32)))
-                    .map(|&pos| pos as u64)
-                    .unwrap_or_else(|| {
-                        (slice_index * self.recovery_set.slice_size.as_usize()) as u64
-                    });
-
-                // Calculate expected slice size based on PAR2 metadata
-                let expected_slice_size = if slice_index == file_info.slice_count.as_usize() - 1 {
-                    let remaining = file_info.file_length % self.recovery_set.slice_size;
-                    if remaining == 0 {
-                        self.recovery_set.slice_size.as_usize()
-                    } else {
-                        remaining as usize
-                    }
-                } else {
-                    self.recovery_set.slice_size.as_usize()
-                };
-
-                // CRITICAL FIX: Calculate ACTUAL available bytes in the file for this slice
-                // Handles truncated files where actual_file_size < expected file_length
-                let actual_size = if offset >= actual_file_size {
-                    // Slice is entirely beyond EOF (file severely truncated)
-                    debug!(
-                        "  Slice {} is beyond EOF (offset {} >= file size {}), skipping",
-                        slice_index, offset, actual_file_size
-                    );
-                    continue; // Skip this slice entirely
-                } else {
-                    let bytes_available = (actual_file_size - offset) as usize;
-                    bytes_available.min(expected_slice_size)
-                };
-
-                let expected_crc = self
-                    .recovery_set
-                    .file_slice_checksums
-                    .get(&file_info.file_id)
-                    .and_then(|checksums| checksums.slice_checksums.get(slice_index))
-                    .map(|(_, crc)| *crc);
-
-                input_provider.add_slice(
-                    global_index.as_usize(),
-                    SliceLocation {
-                        file_path: file_path.clone(),
-                        offset,
-                        actual_size: ActualDataSize::new(actual_size),
-                        logical_size: LogicalSliceSize::new(
-                            self.recovery_set.slice_size.as_usize(),
-                        ),
-                        expected_crc,
-                    },
-                );
-            }
-        }
-
-        // Build recovery slice provider
-        let mut recovery_provider =
-            RecoverySliceProvider::new(self.recovery_set.slice_size.as_usize());
-
-        for metadata in &self.recovery_set.recovery_slices_metadata {
-            recovery_provider.add_recovery_metadata(metadata.exponent as usize, metadata.clone());
-        }
-
-        // Create reconstruction engine
-        let dummy_recovery_slices: Vec<RecoverySlicePacket> = self
-            .recovery_set
-            .recovery_slices_metadata
-            .iter()
-            .map(|metadata| RecoverySlicePacket {
-                length: 68,
-                md5: Md5Hash::new([0u8; 16]),
-                set_id: metadata.set_id,
-                type_of_packet: *b"PAR 2.0\0RecvSlic",
-                exponent: metadata.exponent,
-                recovery_data: Vec::new(),
-            })
-            .collect();
-
-        let total_input_slices: usize = self
-            .recovery_set
-            .files
-            .iter()
-            .map(|f| f.slice_count.as_usize())
-            .sum();
-        let reconstruction_engine = crate::reed_solomon::ReconstructionEngine::new(
-            self.recovery_set.slice_size.as_usize(),
-            total_input_slices,
-            dummy_recovery_slices,
-        );
-
-        // Create output buffers for all missing slices pre-sized to slice_size
-        let slice_size = self.recovery_set.slice_size.as_usize();
-        let mut output_buffers: HashMap<usize, Cursor<Vec<u8>>> = HashMap::default();
-        for &global_idx in &all_missing_global {
-            output_buffers.insert(global_idx, Cursor::new(Vec::with_capacity(slice_size)));
-        }
-
-        // Perform reconstruction
-        let optimal_chunk_size = calculate_repair_chunk_size(
-            self.recovery_set.slice_size.as_usize(),
-            self.memory_limit,
-        )?;
-        let result = if let Some(thread_count) = self.threads {
-            let thread_count = thread_count.max(1);
-            if thread_count == rayon::current_num_threads() {
-                reconstruction_engine.reconstruct_missing_slices_chunked(
-                    &mut input_provider,
-                    &recovery_provider,
-                    &all_missing_global,
-                    &mut output_buffers,
-                    optimal_chunk_size,
-                )
-            } else {
-                match rayon::ThreadPoolBuilder::new()
-                    .num_threads(thread_count)
-                    .build()
-                {
-                    Ok(pool) => pool.install(|| {
-                        reconstruction_engine.reconstruct_missing_slices_chunked(
-                            &mut input_provider,
-                            &recovery_provider,
-                            &all_missing_global,
-                            &mut output_buffers,
-                            optimal_chunk_size,
-                        )
-                    }),
-                    Err(_) => reconstruction_engine.reconstruct_missing_slices_chunked(
-                        &mut input_provider,
-                        &recovery_provider,
-                        &all_missing_global,
-                        &mut output_buffers,
-                        optimal_chunk_size,
-                    ),
-                }
-            }
-        } else {
-            reconstruction_engine.reconstruct_missing_slices_chunked(
-                &mut input_provider,
-                &recovery_provider,
-                &all_missing_global,
-                &mut output_buffers,
-                optimal_chunk_size,
-            )
-        };
-
-        if !result.success {
-            return Err(RepairError::ReconstructionFailed(
-                result
-                    .error_message
-                    .unwrap_or_else(|| "Reconstruction failed".to_string()),
-            ));
-        }
-
-        // Convert cursors to Vec<u8>
-        let reconstructed: HashMap<usize, Vec<u8>> = output_buffers
-            .into_iter()
-            .map(|(idx, cursor)| (idx, cursor.into_inner()))
-            .collect();
-
-        debug!("Successfully reconstructed {} slices", reconstructed.len());
-        Ok(reconstructed)
     }
 
     /// Validate slices from an existing file
@@ -824,277 +661,6 @@ impl RepairContext {
         );
 
         Ok(valid_slices)
-    }
-
-    /// Write repaired file by streaming slices from disk and reconstructed data
-    fn write_repaired_file(
-        &self,
-        file_path: &Path,
-        file_info: &FileInfo,
-        valid_slice_indices: &HashSet<usize>,
-        reconstructed_slices: &ReconstructedSlices,
-        block_positions: Option<&HashMap<u32, usize>>,
-    ) -> Result<()> {
-        debug!("Writing repaired file with streaming I/O: {:?}", file_path);
-
-        // Write to temp file first, then rename to avoid corrupting source while reading
-        let temp_path = file_path.with_extension("par2_tmp");
-
-        // Guard to clean up temp file on error
-        struct TempFileGuard {
-            path: std::path::PathBuf,
-            keep: bool,
-        }
-
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                if !self.keep && self.path.exists() {
-                    let _ = std::fs::remove_file(&self.path);
-                    debug!("Cleaned up temporary file: {:?}", self.path);
-                }
-            }
-        }
-
-        let mut temp_guard = TempFileGuard {
-            path: temp_path.clone(),
-            keep: false,
-        };
-
-        // Open source file for reading valid slices
-        let source_path = self.base_path.join(&file_info.file_name);
-        let mut source_file = if source_path.exists() {
-            Some(open_for_reading(&source_path)?)
-        } else {
-            None
-        };
-
-        // Create temp output file. Stream in bounded 1 MiB double-buffered chunks
-        // instead of allocating a full `slice_size` (50+ MiB) buffer and copying
-        // through a 1 MiB BufWriter, overlapping disk read, write, and MD5 hashing.
-        const REPAIR_WRITE_CHUNK_BYTES: usize = 1024 * 1024;
-        const PARALLEL_HASH_WRITE_THRESHOLD: usize = 64 * 1024;
-        let raw_out_file = create_file(&temp_path)?;
-        // `BufWriter` coalesces small-slice writes up to 1 MiB and bypasses its
-        // buffer for direct zero-copy writes when empty and `data.len() >= 1 MiB`.
-        let mut out_file =
-            std::io::BufWriter::with_capacity(REPAIR_WRITE_CHUNK_BYTES, raw_out_file);
-        let mut md5_hasher = crate::checksum::FileMd5Hasher::new();
-
-        let slice_size = self.recovery_set.slice_size.as_usize();
-        let buf_cap = slice_size.clamp(1, REPAIR_WRITE_CHUNK_BYTES);
-        let mut cur_buf = vec![0u8; buf_cap];
-        let mut next_buf = vec![0u8; buf_cap];
-        let mut bytes_written = 0u64;
-        let mut next_expected_offset: Option<u64> = Some(0);
-
-        let mut write_body = |allow_overlap: bool| -> Result<()> {
-            for slice_index in 0..file_info.slice_count.as_usize() {
-                let actual_size = if slice_index == file_info.slice_count - 1 {
-                    let remaining = file_info.file_length % self.recovery_set.slice_size;
-                    if remaining == 0 {
-                        slice_size
-                    } else {
-                        remaining as usize
-                    }
-                } else {
-                    slice_size
-                };
-
-                // Get slice data from either reconstructed or source file
-                if let Some(reconstructed_data) = reconstructed_slices.get(slice_index) {
-                    // Write reconstructed slice, overlapping MD5 with disk write for large slices
-                    debug!(
-                        "Writing reconstructed slice {} (size: {}, first 8 bytes: {:02x?})",
-                        slice_index,
-                        actual_size,
-                        &reconstructed_data[..8.min(reconstructed_data.len())]
-                    );
-                    let data = &reconstructed_data[..actual_size];
-                    if allow_overlap && actual_size >= PARALLEL_HASH_WRITE_THRESHOLD {
-                        let ((), write_res) = rayon::join(
-                            || md5_hasher.update(data),
-                            || write_slice_all(&mut out_file, data, &temp_path, slice_index),
-                        );
-                        write_res?;
-                    } else {
-                        md5_hasher.update(data);
-                        write_slice_all(&mut out_file, data, &temp_path, slice_index)?;
-                    }
-                    bytes_written += actual_size as u64;
-                    // Mark that we've broken the sequential read pattern
-                    next_expected_offset = None;
-                } else if valid_slice_indices.contains(&slice_index) {
-                    // Read from source file
-                    if let Some(ref mut src_file) = source_file {
-                        // CRITICAL: Use actual block position from verification if available.
-                        // Comprehensive verification finds blocks via byte-by-byte scanning,
-                        // so blocks may be at DISPLACED positions (not at expected aligned offsets).
-                        // block_positions maps block_number -> actual_file_offset where the block was found.
-                        let offset = block_positions
-                            .and_then(|positions| positions.get(&(slice_index as u32)))
-                            .map(|&pos| pos as u64)
-                            .unwrap_or_else(|| (slice_index * slice_size) as u64);
-
-                        debug!(
-                            "Reading slice {} from offset {} ({})",
-                            slice_index,
-                            offset,
-                            if block_positions.is_some_and(|positions| {
-                                positions.contains_key(&(slice_index as u32))
-                            }) {
-                                "displaced position from verification"
-                            } else {
-                                "expected aligned position"
-                            }
-                        );
-
-                        // Only seek if we're not already at the right position (optimize sequential reads)
-                        if next_expected_offset != Some(offset) {
-                            seek_file(src_file, SeekFrom::Start(offset), file_path)?;
-                        }
-
-                        let use_overlap =
-                            allow_overlap && actual_size >= PARALLEL_HASH_WRITE_THRESHOLD;
-                        let first_len = actual_size.min(buf_cap);
-                        read_slice_exact(
-                            src_file,
-                            &mut cur_buf[..first_len],
-                            file_path,
-                            slice_index,
-                        )?;
-                        let mut cur_len = first_len;
-                        let mut remaining = actual_size - first_len;
-
-                        while remaining > 0 {
-                            let next_len = remaining.min(buf_cap);
-                            if use_overlap {
-                                let cur_slice = &cur_buf[..cur_len];
-                                let ((), (write_res, read_res)) = rayon::join(
-                                    || md5_hasher.update(cur_slice),
-                                    || {
-                                        rayon::join(
-                                            || {
-                                                write_slice_all(
-                                                    &mut out_file,
-                                                    cur_slice,
-                                                    &temp_path,
-                                                    slice_index,
-                                                )
-                                            },
-                                            || {
-                                                read_slice_exact(
-                                                    src_file,
-                                                    &mut next_buf[..next_len],
-                                                    file_path,
-                                                    slice_index,
-                                                )
-                                            },
-                                        )
-                                    },
-                                );
-                                write_res?;
-                                read_res?;
-                            } else {
-                                md5_hasher.update(&cur_buf[..cur_len]);
-                                write_slice_all(
-                                    &mut out_file,
-                                    &cur_buf[..cur_len],
-                                    &temp_path,
-                                    slice_index,
-                                )?;
-                                read_slice_exact(
-                                    src_file,
-                                    &mut next_buf[..next_len],
-                                    file_path,
-                                    slice_index,
-                                )?;
-                            }
-                            std::mem::swap(&mut cur_buf, &mut next_buf);
-                            cur_len = next_len;
-                            remaining -= next_len;
-                        }
-
-                        if use_overlap {
-                            let cur_slice = &cur_buf[..cur_len];
-                            let ((), write_res) = rayon::join(
-                                || md5_hasher.update(cur_slice),
-                                || {
-                                    write_slice_all(
-                                        &mut out_file,
-                                        cur_slice,
-                                        &temp_path,
-                                        slice_index,
-                                    )
-                                },
-                            );
-                            write_res?;
-                        } else {
-                            md5_hasher.update(&cur_buf[..cur_len]);
-                            write_slice_all(
-                                &mut out_file,
-                                &cur_buf[..cur_len],
-                                &temp_path,
-                                slice_index,
-                            )?;
-                        }
-
-                        bytes_written += actual_size as u64;
-                        next_expected_offset = Some(offset + actual_size as u64);
-                    } else {
-                        return Err(RepairError::ValidSliceMissingSource(slice_index));
-                    }
-                } else {
-                    return Err(RepairError::SliceNotAvailable(slice_index));
-                }
-            }
-            Ok(())
-        };
-
-        match self.threads {
-            Some(t) if t <= 1 => write_body(false)?,
-            Some(t) if t != rayon::current_num_threads() => {
-                match rayon::ThreadPoolBuilder::new().num_threads(t).build() {
-                    Ok(pool) => pool.install(|| write_body(true))?,
-                    Err(_) => write_body(false)?,
-                }
-            }
-            _ => write_body(rayon::current_num_threads() > 1)?,
-        }
-
-        flush_writer(&mut out_file, &temp_path)?;
-        let computed_md5 = md5_hasher.finalize_bytes();
-        drop(out_file); // Close the file before rename
-        drop(source_file); // Close source file before rename
-
-        if bytes_written != file_info.file_length.as_u64() {
-            return Err(RepairError::ByteCountMismatch {
-                written: bytes_written,
-                expected: file_info.file_length.as_u64(),
-            });
-        }
-
-        // Rename temp file to final destination
-        rename_file(&temp_path, file_path)?;
-
-        // Mark temp file as successfully renamed (no cleanup needed)
-        temp_guard.keep = true;
-
-        // Verify the MD5 hash matches expected (no re-read needed!)
-        let expected_md5 = file_info.md5_hash.as_bytes();
-        if computed_md5 != *expected_md5 {
-            return Err(RepairError::Md5MismatchAfterRepair {
-                file: file_path.to_path_buf(),
-                expected: *expected_md5,
-                computed: computed_md5,
-            });
-        }
-
-        debug!(
-            "✓ Wrote {} bytes to {:?}, MD5 verified: {:02x?}",
-            bytes_written, file_path, computed_md5
-        );
-
-        Ok(())
     }
 }
 
@@ -1182,22 +748,32 @@ pub fn repair_files_with_base_path_and_extra_files(
     // OPTIMIZATION: Skip full file MD5 computation during pre-repair verification.
     // We only need block-level validation here - the full file MD5 will be computed
     // during the streaming write in write_repaired_file(), avoiding redundant I/O.
+    let filtered_extra_files =
+        filter_extra_files_for_repair(&initial_packet_set, &base_path, extra_files);
+    let complete_ifsc = packet_set_has_complete_ifsc(&initial_packet_set);
+
     let mut repair_verify_config = crate::verify::VerificationConfig::for_repair(
         verify_config.threads,
         verify_config.parallel,
     );
+    repair_verify_config.memory_limit = verify_config.memory_limit;
     repair_verify_config.file_threads = verify_config.file_threads;
     repair_verify_config.data_skipping = verify_config.data_skipping;
     repair_verify_config.skip_leeway = verify_config.skip_leeway;
     repair_verify_config.rename_only = verify_config.rename_only;
-    if !extra_files.is_empty() || verify_config.rename_only {
+    if !filtered_extra_files.is_empty() || verify_config.rename_only || !complete_ifsc {
         repair_verify_config.skip_full_file_md5 = false;
     }
+    let verification_extra = if verify_config.rename_only {
+        extra_files
+    } else {
+        &filtered_extra_files
+    };
     let mut verification_results = run_repair_verification(
         &initial_packet_set,
         &repair_verify_config,
         &base_path,
-        extra_files,
+        verification_extra,
     );
 
     // Create repair context using builder, reusing the already-validated packet set.
@@ -1210,7 +786,8 @@ pub fn repair_files_with_base_path_and_extra_files(
     if let Some(memory_limit) = verify_config.memory_limit {
         repair_builder = repair_builder.memory_limit(memory_limit);
     }
-    let repair_context = repair_builder.build()?;
+    let mut repair_context = repair_builder.build()?;
+    repair_context.set_extra_files(filtered_extra_files.clone());
 
     // Report statistics before starting
     repair_context
@@ -1224,7 +801,7 @@ pub fn repair_files_with_base_path_and_extra_files(
             &reloaded_packets,
             &repair_verify_config,
             &base_path,
-            extra_files,
+            verification_extra,
         );
 
         if repair_verification_is_complete(&verification_results) {
@@ -1258,6 +835,75 @@ pub fn repair_files_with_base_path_and_extra_files(
     let result = repair_context.repair(verification_results)?;
 
     Ok((repair_context, result))
+}
+
+fn packet_set_has_complete_ifsc(packet_set: &crate::par2_files::PacketSet) -> bool {
+    let Some(main) = crate::packets::processing::extract_main_packet(&packet_set.packets) else {
+        return false;
+    };
+    if main.slice_size == 0 {
+        return false;
+    }
+    let fds = crate::packets::processing::extract_file_descriptions(&packet_set.packets);
+    let ifscs = crate::packets::processing::extract_slice_checksums(&packet_set.packets);
+    let fd_map: HashMap<FileId, &crate::packets::FileDescriptionPacket> =
+        fds.into_iter().map(|fd| (fd.file_id, fd)).collect();
+
+    for file_id in &main.file_ids {
+        let Some(fd) = fd_map.get(file_id) else {
+            return false;
+        };
+        let slice_count = fd.file_length.div_ceil(main.slice_size) as usize;
+        if slice_count == 0 {
+            continue;
+        }
+        let Some(ifsc) = ifscs.get(file_id) else {
+            return false;
+        };
+        if ifsc.len() < slice_count {
+            return false;
+        }
+    }
+    true
+}
+
+fn filter_extra_files_for_repair(
+    packet_set: &crate::par2_files::PacketSet,
+    base_path: &Path,
+    extra_files: &[PathBuf],
+) -> Vec<PathBuf> {
+    if extra_files.is_empty() {
+        return Vec::new();
+    }
+    let fds = crate::packets::processing::extract_file_descriptions(&packet_set.packets);
+    let mut protected_keys = HashSet::default();
+    for fd in fds {
+        let name = String::from_utf8_lossy(&fd.file_name)
+            .trim_end_matches('\0')
+            .to_string();
+        let target = base_path.join(name);
+        if let Ok(canon) = fs::canonicalize(&target) {
+            protected_keys.insert(canon);
+        }
+    }
+
+    extra_files
+        .iter()
+        .filter(|path| {
+            let is_par2 = path
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("par2"));
+            if is_par2 {
+                return false;
+            }
+            match fs::canonicalize(path) {
+                Ok(canon) => !protected_keys.contains(&canon),
+                Err(_) => true,
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 fn run_repair_verification(
@@ -1354,5 +1000,67 @@ mod tests {
     fn repair_chunk_size_never_exceeds_small_slice_limit() {
         assert_eq!(calculate_repair_chunk_size(1024, Some(1023)).unwrap(), 1020);
         assert_eq!(calculate_repair_chunk_size(3, Some(3)).unwrap(), 3);
+    }
+
+    #[test]
+    fn filter_extra_files_drops_targets_and_par2_volumes() {
+        use crate::domain::{Crc32Value, FileId, Md5Hash, RecoverySetId};
+        use crate::packets::{
+            FileDescriptionPacket, InputFileSliceChecksumPacket, MainPacket, Packet,
+        };
+        use tempfile::TempDir;
+
+        let temp = TempDir::new().expect("temp dir");
+        let target_path = temp.path().join("data.bin");
+        let par2_path = temp.path().join("data.par2");
+        let extra_path = temp.path().join("renamed_extra.bin");
+        std::fs::write(&target_path, b"abc").expect("write target");
+        std::fs::write(&par2_path, b"par2").expect("write par2");
+        std::fs::write(&extra_path, b"xyz").expect("write extra");
+
+        let file_id = FileId::new([1u8; 16]);
+        let set_id = RecoverySetId::new([2u8; 16]);
+        let packet_set = crate::par2_files::PacketSet {
+            packets: vec![
+                Packet::Main(MainPacket {
+                    length: 88,
+                    md5: Md5Hash::new([0u8; 16]),
+                    set_id,
+                    slice_size: 4,
+                    file_count: 1,
+                    file_ids: vec![file_id],
+                    non_recovery_file_ids: Vec::new(),
+                }),
+                Packet::FileDescription(FileDescriptionPacket {
+                    length: 128,
+                    md5: Md5Hash::new([0u8; 16]),
+                    set_id,
+                    packet_type: *b"PAR 2.0\0FileDesc",
+                    file_id,
+                    md5_hash: Md5Hash::new([0u8; 16]),
+                    md5_16k: Md5Hash::new([0u8; 16]),
+                    file_length: 3,
+                    file_name: b"data.bin".to_vec(),
+                }),
+                Packet::InputFileSliceChecksum(InputFileSliceChecksumPacket {
+                    length: 100,
+                    md5: Md5Hash::new([0u8; 16]),
+                    set_id,
+                    file_id,
+                    slice_checksums: vec![(Md5Hash::new([0u8; 16]), Crc32Value::new(0))],
+                }),
+            ],
+            recovery_block_count: 0,
+            base_dir: temp.path().to_path_buf(),
+        };
+
+        assert!(packet_set_has_complete_ifsc(&packet_set));
+
+        let filtered = filter_extra_files_for_repair(
+            &packet_set,
+            temp.path(),
+            &[target_path, par2_path, extra_path.clone()],
+        );
+        assert_eq!(filtered, vec![extra_path]);
     }
 }

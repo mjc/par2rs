@@ -12,7 +12,7 @@ use super::source_file::{normalize_packet_path, packet_name_from_path, SourceFil
 use super::types::{CreateConfig, RecoveryFileScheme};
 use crate::checksum::md5x2::Md5State;
 use crate::create::backend::{BatchInputSlot, CreateRecoveryBackend};
-use crate::domain::{BlockSize, ChunkSize, RecoverySetId, SourceBlockCount};
+use crate::domain::{BlockSize, ChunkSize, Crc32Value, Md5Hash, RecoverySetId, SourceBlockCount};
 use crate::reed_solomon::AlignedVec;
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -653,6 +653,339 @@ fn compute_critical_packets_len(
     Ok(prefix.len() as u64 + ifsc_total)
 }
 
+#[inline]
+fn block_bytes_at_offset(
+    file_size: u64,
+    block_size: u64,
+    block_idx: u32,
+    block_count: u32,
+    block_offset: u64,
+    chunk_len: usize,
+) -> usize {
+    let is_last = block_idx == block_count - 1;
+    let block_actual = if is_last && !file_size.is_multiple_of(block_size) {
+        (file_size % block_size) as usize
+    } else {
+        block_size as usize
+    };
+    let bytes_available = if block_offset >= block_actual as u64 {
+        0
+    } else {
+        block_actual - block_offset as usize
+    };
+    bytes_available.min(chunk_len)
+}
+
+#[cfg(unix)]
+#[derive(Clone, Copy)]
+struct SingleChunkReadItem {
+    f_idx: usize,
+    file_pos: u64,
+    bytes_to_read: usize,
+}
+
+#[cfg(unix)]
+struct SingleChunkBatchScheduler {
+    next_block_in_file: Vec<u32>,
+    active_files: VecDeque<usize>,
+    takes_scratch: Vec<usize>,
+    read_plan: Vec<SingleChunkReadItem>,
+    file_runs: Vec<(usize, usize, usize)>,
+}
+
+#[cfg(unix)]
+impl SingleChunkBatchScheduler {
+    fn new(file_block_meta: &[(u32, u32)], batch_cap: usize) -> Self {
+        let active_files = file_block_meta
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &(block_count, _))| (block_count > 0).then_some(idx))
+            .collect();
+        Self {
+            next_block_in_file: vec![0; file_block_meta.len()],
+            active_files,
+            takes_scratch: Vec::with_capacity(file_block_meta.len().min(batch_cap)),
+            read_plan: Vec::with_capacity(batch_cap),
+            file_runs: Vec::with_capacity(batch_cap),
+        }
+    }
+
+    /// Schedule up to `batch.len()` blocks interleaved across active source files
+    /// so every active file in the batch owns a contiguous run of slots in
+    /// ascending block order.
+    fn plan_batch(
+        &mut self,
+        batch: &mut [BatchInputSlot],
+        source_files: &[SourceFileInfo],
+        file_block_meta: &[(u32, u32)],
+        block_size: u64,
+    ) -> usize {
+        self.read_plan.clear();
+        self.file_runs.clear();
+        let cap = batch.len();
+        if cap == 0 || self.active_files.is_empty() {
+            return 0;
+        }
+
+        if self.active_files.len() >= cap {
+            for (slot_idx, slot) in batch.iter_mut().enumerate() {
+                let Some(f_idx) = self.active_files.pop_front() else {
+                    break;
+                };
+                let (block_count, global_offset) = file_block_meta[f_idx];
+                let block_idx = self.next_block_in_file[f_idx];
+                self.next_block_in_file[f_idx] = block_idx + 1;
+                if self.next_block_in_file[f_idx] < block_count {
+                    self.active_files.push_back(f_idx);
+                }
+
+                let bytes_to_read = block_bytes_at_offset(
+                    source_files[f_idx].size,
+                    block_size,
+                    block_idx,
+                    block_count,
+                    0,
+                    block_size as usize,
+                );
+                slot.source_idx = (global_offset + block_idx) as usize;
+                self.read_plan.push(SingleChunkReadItem {
+                    f_idx,
+                    file_pos: block_idx as u64 * block_size,
+                    bytes_to_read,
+                });
+                self.file_runs.push((f_idx, slot_idx, slot_idx + 1));
+            }
+            return self.read_plan.len();
+        }
+
+        let active_len = self.active_files.len();
+        self.takes_scratch.clear();
+        self.takes_scratch.resize(active_len, 0);
+        let mut remaining_cap = cap;
+        loop {
+            let mut eligible = 0usize;
+            for (pos, &f_idx) in self.active_files.iter().enumerate() {
+                let avail = (file_block_meta[f_idx].0 - self.next_block_in_file[f_idx]) as usize;
+                if avail > self.takes_scratch[pos] {
+                    eligible += 1;
+                }
+            }
+            if eligible == 0 || remaining_cap == 0 {
+                break;
+            }
+            let share = (remaining_cap / eligible).max(1);
+            for (pos, &f_idx) in self.active_files.iter().enumerate() {
+                if remaining_cap == 0 {
+                    break;
+                }
+                let avail = (file_block_meta[f_idx].0 - self.next_block_in_file[f_idx]) as usize;
+                let room = avail - self.takes_scratch[pos];
+                if room > 0 {
+                    let add = room.min(share).min(remaining_cap);
+                    self.takes_scratch[pos] += add;
+                    remaining_cap -= add;
+                }
+            }
+        }
+
+        for (pos, &f_idx) in self.active_files.iter().enumerate() {
+            let take = self.takes_scratch[pos];
+            if take == 0 {
+                continue;
+            }
+            let (block_count, global_offset) = file_block_meta[f_idx];
+            let file_size = source_files[f_idx].size;
+            let start_slot = self.read_plan.len();
+            let first_block = self.next_block_in_file[f_idx];
+            self.next_block_in_file[f_idx] = first_block + take as u32;
+
+            for offset in 0..take {
+                let block_idx = first_block + offset as u32;
+                let slot_idx = start_slot + offset;
+                let bytes_to_read = block_bytes_at_offset(
+                    file_size,
+                    block_size,
+                    block_idx,
+                    block_count,
+                    0,
+                    block_size as usize,
+                );
+                batch[slot_idx].source_idx = (global_offset + block_idx) as usize;
+                self.read_plan.push(SingleChunkReadItem {
+                    f_idx,
+                    file_pos: block_idx as u64 * block_size,
+                    bytes_to_read,
+                });
+            }
+            self.file_runs
+                .push((f_idx, start_slot, self.read_plan.len()));
+        }
+
+        self.active_files
+            .retain(|&f_idx| self.next_block_in_file[f_idx] < file_block_meta[f_idx].0);
+
+        self.read_plan.len()
+    }
+}
+
+#[cfg(unix)]
+const MIN_SIMD_FILE_STREAMS: usize = if cfg!(target_arch = "x86_64") { 8 } else { 4 };
+
+#[cfg(unix)]
+enum SingleChunkFileMd5States {
+    PerFileHasher(Vec<FileMd5Hasher>),
+    SimdStates(Vec<Md5State>),
+}
+
+#[cfg(unix)]
+impl SingleChunkFileMd5States {
+    fn new(file_count: usize) -> Self {
+        if file_count >= MIN_SIMD_FILE_STREAMS {
+            Self::SimdStates((0..file_count).map(|_| Md5State::new()).collect())
+        } else {
+            Self::PerFileHasher((0..file_count).map(|_| FileMd5Hasher::new()).collect())
+        }
+    }
+
+    fn update_batch(
+        &mut self,
+        batch: &[BatchInputSlot],
+        read_plan: &[SingleChunkReadItem],
+        file_runs: &[(usize, usize, usize)],
+        chunk_len: usize,
+        scratch_hashers: &mut Vec<FileMd5Hasher>,
+        scratch_states: &mut Vec<Md5State>,
+    ) {
+        match self {
+            Self::PerFileHasher(hashers) => {
+                if file_runs.len() == 1 {
+                    let &(f_idx, start_slot, end_slot) = &file_runs[0];
+                    let hasher = &mut hashers[f_idx];
+                    for slot_idx in start_slot..end_slot {
+                        let bytes = read_plan[slot_idx].bytes_to_read;
+                        if bytes > 0 {
+                            hasher.update(&batch[slot_idx].data[..bytes]);
+                        }
+                    }
+                    return;
+                }
+                scratch_hashers.clear();
+                for &(f_idx, _, _) in file_runs {
+                    scratch_hashers.push(std::mem::take(&mut hashers[f_idx]));
+                }
+                scratch_hashers
+                    .par_iter_mut()
+                    .zip(file_runs.par_iter())
+                    .for_each(|(hasher, &(_, start_slot, end_slot))| {
+                        for slot_idx in start_slot..end_slot {
+                            let bytes = read_plan[slot_idx].bytes_to_read;
+                            if bytes > 0 {
+                                hasher.update(&batch[slot_idx].data[..bytes]);
+                            }
+                        }
+                    });
+                for (&(f_idx, _, _), hasher) in file_runs.iter().zip(scratch_hashers.drain(..)) {
+                    hashers[f_idx] = hasher;
+                }
+            }
+            Self::SimdStates(states) => {
+                if file_runs.len() == 1 {
+                    let &(f_idx, start_slot, end_slot) = &file_runs[0];
+                    let st = &mut states[f_idx];
+                    for slot_idx in start_slot..end_slot {
+                        let bytes = read_plan[slot_idx].bytes_to_read;
+                        if bytes > 0 {
+                            st.update(&batch[slot_idx].data[..bytes]);
+                        }
+                    }
+                    return;
+                }
+
+                scratch_states.clear();
+                for &(f_idx, _, _) in file_runs {
+                    scratch_states.push(std::mem::take(&mut states[f_idx]));
+                }
+
+                let max_steps = file_runs.iter().map(|&(_, s, e)| e - s).max().unwrap_or(0);
+                let lanes = crate::checksum::md5mb::active_md5_lanes().min(16);
+
+                for step in 0..max_steps {
+                    let all_full_equal = file_runs.len() >= MIN_SIMD_FILE_STREAMS
+                        && file_runs.iter().all(|&(_, s, e)| {
+                            s + step < e && read_plan[s + step].bytes_to_read == chunk_len
+                        });
+                    if all_full_equal {
+                        scratch_states
+                            .par_chunks_mut(lanes)
+                            .zip(file_runs.par_chunks(lanes))
+                            .for_each(|(chunk_states, runs)| {
+                                let count = runs.len();
+                                let mut slice_refs = [&[][..]; 16];
+                                for (j, &(_, s, _)) in runs.iter().enumerate() {
+                                    slice_refs[j] = &batch[s + step].data[..chunk_len];
+                                }
+                                crate::checksum::md5mb::update_many_equal_len(
+                                    chunk_states,
+                                    &slice_refs[..count],
+                                );
+                            });
+                    } else {
+                        scratch_states
+                            .par_iter_mut()
+                            .zip(file_runs.par_iter())
+                            .for_each(|(st, &(_, s, e))| {
+                                let slot_idx = s + step;
+                                if slot_idx < e {
+                                    let bytes = read_plan[slot_idx].bytes_to_read;
+                                    if bytes > 0 {
+                                        st.update(&batch[slot_idx].data[..bytes]);
+                                    }
+                                }
+                            });
+                    }
+                }
+
+                for (&(f_idx, _, _), st) in file_runs.iter().zip(scratch_states.drain(..)) {
+                    states[f_idx] = st;
+                }
+            }
+        }
+    }
+
+    fn finalize_all(self) -> Vec<[u8; 16]> {
+        match self {
+            Self::PerFileHasher(hashers) => hashers
+                .into_iter()
+                .map(FileMd5Hasher::finalize_bytes)
+                .collect(),
+            Self::SimdStates(states) => states.into_iter().map(Md5State::finalize_bytes).collect(),
+        }
+    }
+}
+
+#[inline]
+fn hash_single_chunk_batch_blocks(
+    batch_checksums: &mut [(Md5Hash, Crc32Value)],
+    active_slots: &[BatchInputSlot],
+    chunk_len: usize,
+) {
+    let lanes = crate::checksum::md5mb::active_md5_lanes().min(16);
+    batch_checksums[..active_slots.len()]
+        .par_chunks_mut(lanes)
+        .zip(active_slots.par_chunks(lanes))
+        .for_each(|(out_chunk, slots)| {
+            let count = slots.len();
+            let mut slice_refs = [&[][..]; 16];
+            for i in 0..count {
+                slice_refs[i] = &slots[i].data[..chunk_len];
+            }
+            crate::checksum::md5mb::hash_many_equal_len_md5_and_crc(
+                &slice_refs[..count],
+                out_chunk,
+            );
+        });
+}
+
 /// Encode all source files into recovery blocks, streaming each completed recovery
 /// chunk directly to pre-opened volume files while maintaining per-block MD5s and
 /// computing source file/block hashes in bounded RAM.
@@ -687,30 +1020,50 @@ fn encode_and_stream_recovery_files(
         .build()
         .map_err(|err| CreateError::Other(format!("failed to create thread pool: {err}")))?;
 
+    let single_chunk_pass = (chunk_size as u64) >= block_size;
     let mut file_positions: Vec<u64> = vec![0; source_files.len()];
-    let mut file_md5_states: Vec<FileMd5Hasher> = (0..source_files.len())
-        .map(|_| FileMd5Hasher::new())
-        .collect();
-
-    let mut block_md5_states: Vec<Md5State> = Vec::with_capacity(source_block_count as usize);
-    let mut block_crc32_states: Vec<Crc32Hasher> = Vec::with_capacity(source_block_count as usize);
+    let mut file_md5_states: Vec<FileMd5Hasher> =
+        if cfg!(unix) && single_chunk_pass && thread_count > 1 {
+            Vec::new()
+        } else {
+            (0..source_files.len())
+                .map(|_| FileMd5Hasher::new())
+                .collect()
+        };
 
     // Per-file metadata: (block_count, global_block_offset)
     let mut file_block_meta: Vec<(u32, u32)> = Vec::with_capacity(source_files.len());
     for file in source_files {
         file_block_meta.push((file.block_count, file.global_block_offset));
-        for _ in 0..file.block_count {
-            block_md5_states.push(Md5State::new());
-            block_crc32_states.push(Crc32Hasher::new());
-        }
     }
+
+    let mut block_md5_states: Vec<Md5State> = if single_chunk_pass {
+        Vec::new()
+    } else {
+        vec![Md5State::new(); source_block_count as usize]
+    };
+    let mut block_crc32_states: Vec<Crc32Hasher> = if single_chunk_pass {
+        Vec::new()
+    } else {
+        (0..source_block_count as usize)
+            .map(|_| Crc32Hasher::new())
+            .collect()
+    };
+    let mut single_chunk_checksums: Vec<(Md5Hash, Crc32Value)> = if single_chunk_pass {
+        vec![(Md5Hash::new([0; 16]), Crc32Value::new(0)); source_block_count as usize]
+    } else {
+        Vec::new()
+    };
+
+    #[cfg(unix)]
+    let mut single_chunk_file_md5s = (single_chunk_pass && thread_count > 1)
+        .then(|| SingleChunkFileMd5States::new(source_files.len()));
 
     let mut recovery_md5_states: Vec<FileMd5Hasher> = recovery_targets
         .iter()
         .map(|target| seed_recovery_packet_hasher(target.exponent, recovery_set_id))
         .collect();
 
-    let single_chunk_pass = (chunk_size as u64) >= block_size;
     pool.install(|| {
         let mut backend = CreateRecoveryBackend::new(
             base_values,
@@ -752,6 +1105,18 @@ fn encode_and_stream_recovery_files(
             .collect();
         #[cfg(unix)]
         let mut read_plan: Vec<(usize, u64, usize, bool)> = Vec::with_capacity(batch_cap);
+        #[cfg(unix)]
+        let mut single_chunk_scheduler = (single_chunk_pass && thread_count > 1)
+            .then(|| SingleChunkBatchScheduler::new(&file_block_meta, batch_cap));
+        #[cfg(unix)]
+        let mut scratch_hashers: Vec<FileMd5Hasher> = Vec::with_capacity(batch_cap);
+        #[cfg(unix)]
+        let mut scratch_states: Vec<Md5State> = Vec::with_capacity(batch_cap);
+        let mut batch_checksums: Vec<(Md5Hash, Crc32Value)> = if single_chunk_pass {
+            vec![(Md5Hash::new([0; 16]), Crc32Value::new(0)); batch_cap]
+        } else {
+            Vec::new()
+        };
 
         // Main chunk loop
         let mut block_offset = 0u64;
@@ -764,6 +1129,54 @@ fn encode_and_stream_recovery_files(
             let mut cur_global_block_idx = 0usize;
 
             let mut fill_batch = |batch: &mut [BatchInputSlot]| -> CreateResult<usize> {
+                #[cfg(unix)]
+                if let (Some(scheduler), Some(file_md5s)) = (
+                    single_chunk_scheduler.as_mut(),
+                    single_chunk_file_md5s.as_mut(),
+                ) {
+                    let filled =
+                        scheduler.plan_batch(batch, source_files, &file_block_meta, block_size);
+                    if filled == 0 {
+                        return Ok(0);
+                    }
+                    batch[..filled]
+                        .par_iter_mut()
+                        .zip(scheduler.read_plan[..filled].par_iter())
+                        .try_for_each(|(slot, item)| {
+                            let chunk = &mut slot.data[..chunk_len];
+                            if item.bytes_to_read > 0 {
+                                read_exact_at_full(
+                                    &file_handles[item.f_idx],
+                                    item.file_pos,
+                                    &mut chunk[..item.bytes_to_read],
+                                )
+                                .map_err(|e| {
+                                    CreateError::FileReadError {
+                                        file: source_files[item.f_idx]
+                                            .path
+                                            .to_string_lossy()
+                                            .to_string(),
+                                        source: e,
+                                    }
+                                })?;
+                            }
+                            if item.bytes_to_read < chunk_len {
+                                chunk[item.bytes_to_read..].fill(0);
+                            }
+                            Ok::<_, CreateError>(())
+                        })?;
+
+                    file_md5s.update_batch(
+                        &batch[..filled],
+                        &scheduler.read_plan[..filled],
+                        &scheduler.file_runs,
+                        chunk_len,
+                        &mut scratch_hashers,
+                        &mut scratch_states,
+                    );
+                    return Ok(filled);
+                }
+
                 #[cfg(unix)]
                 if !single_chunk_pass && thread_count > 1 {
                     read_plan.clear();
@@ -782,18 +1195,14 @@ fn encode_and_stream_recovery_files(
                         cur_block_in_file += 1;
                         cur_global_block_idx += 1;
 
-                        let is_last = block_idx == block_count - 1;
-                        let block_actual = if is_last && file.size % block_size != 0 {
-                            (file.size % block_size) as usize
-                        } else {
-                            block_size as usize
-                        };
-                        let bytes_available = if block_offset >= block_actual as u64 {
-                            0
-                        } else {
-                            block_actual - block_offset as usize
-                        };
-                        let bytes_to_read = bytes_available.min(chunk_len);
+                        let bytes_to_read = block_bytes_at_offset(
+                            file.size,
+                            block_size,
+                            block_idx,
+                            block_count,
+                            block_offset,
+                            chunk_len,
+                        );
                         let file_pos = block_idx as u64 * block_size + block_offset;
 
                         batch[filled].source_idx = global_idx;
@@ -858,18 +1267,14 @@ fn encode_and_stream_recovery_files(
                     cur_block_in_file += 1;
                     cur_global_block_idx += 1;
 
-                    let is_last = block_idx == block_count - 1;
-                    let block_actual = if is_last && file.size % block_size != 0 {
-                        (file.size % block_size) as usize
-                    } else {
-                        block_size as usize
-                    };
-                    let bytes_available = if block_offset >= block_actual as u64 {
-                        0
-                    } else {
-                        block_actual - block_offset as usize
-                    };
-                    let bytes_to_read = bytes_available.min(chunk_len);
+                    let bytes_to_read = block_bytes_at_offset(
+                        file.size,
+                        block_size,
+                        block_idx,
+                        block_count,
+                        block_offset,
+                        chunk_len,
+                    );
 
                     let slot = &mut batch[filled];
                     slot.source_idx = global_idx;
@@ -910,28 +1315,80 @@ fn encode_and_stream_recovery_files(
 
             let mut cur_len = fill_batch(&mut cur_batch)?;
             while cur_len > 0 {
-                let base_idx = cur_batch[0].source_idx;
-                let active_slots = &cur_batch[..cur_len];
-                let md5_slice = &mut block_md5_states[base_idx..base_idx + cur_len];
-                let crc_slice = &mut block_crc32_states[base_idx..base_idx + cur_len];
-                if needs_double_buffer {
-                    let (next_res, ((), ())) = rayon::join(
-                        || fill_batch(&mut next_batch),
-                        || {
-                            rayon::join(
-                                || hash_batch_blocks(md5_slice, crc_slice, active_slots, chunk_len),
-                                || backend.process_batch_slots(active_slots),
-                            )
-                        },
-                    );
-                    cur_len = next_res?;
-                    std::mem::swap(&mut cur_batch, &mut next_batch);
+                if single_chunk_pass {
+                    let active_slots = &cur_batch[..cur_len];
+                    if needs_double_buffer {
+                        let (next_res, ((), ())) = rayon::join(
+                            || fill_batch(&mut next_batch),
+                            || {
+                                rayon::join(
+                                    || {
+                                        hash_single_chunk_batch_blocks(
+                                            &mut batch_checksums,
+                                            active_slots,
+                                            chunk_len,
+                                        )
+                                    },
+                                    || backend.process_batch_slots(active_slots),
+                                )
+                            },
+                        );
+                        for (slot, &(md5, crc)) in
+                            active_slots.iter().zip(&batch_checksums[..cur_len])
+                        {
+                            single_chunk_checksums[slot.source_idx] = (md5, crc);
+                        }
+                        cur_len = next_res?;
+                        std::mem::swap(&mut cur_batch, &mut next_batch);
+                    } else {
+                        rayon::join(
+                            || {
+                                hash_single_chunk_batch_blocks(
+                                    &mut batch_checksums,
+                                    active_slots,
+                                    chunk_len,
+                                )
+                            },
+                            || backend.process_batch_slots(active_slots),
+                        );
+                        for (slot, &(md5, crc)) in
+                            active_slots.iter().zip(&batch_checksums[..cur_len])
+                        {
+                            single_chunk_checksums[slot.source_idx] = (md5, crc);
+                        }
+                        cur_len = 0;
+                    }
                 } else {
-                    rayon::join(
-                        || hash_batch_blocks(md5_slice, crc_slice, active_slots, chunk_len),
-                        || backend.process_batch_slots(active_slots),
-                    );
-                    cur_len = 0;
+                    let base_idx = cur_batch[0].source_idx;
+                    let active_slots = &cur_batch[..cur_len];
+                    let md5_slice = &mut block_md5_states[base_idx..base_idx + cur_len];
+                    let crc_slice = &mut block_crc32_states[base_idx..base_idx + cur_len];
+                    if needs_double_buffer {
+                        let (next_res, ((), ())) = rayon::join(
+                            || fill_batch(&mut next_batch),
+                            || {
+                                rayon::join(
+                                    || {
+                                        hash_batch_blocks(
+                                            md5_slice,
+                                            crc_slice,
+                                            active_slots,
+                                            chunk_len,
+                                        )
+                                    },
+                                    || backend.process_batch_slots(active_slots),
+                                )
+                            },
+                        );
+                        cur_len = next_res?;
+                        std::mem::swap(&mut cur_batch, &mut next_batch);
+                    } else {
+                        rayon::join(
+                            || hash_batch_blocks(md5_slice, crc_slice, active_slots, chunk_len),
+                            || backend.process_batch_slots(active_slots),
+                        );
+                        cur_len = 0;
+                    }
                 }
             }
 
@@ -983,10 +1440,22 @@ fn encode_and_stream_recovery_files(
     // bounded sequential read buffers that stay within `memory_limit` (encoder
     // buffers above have already been dropped).
     let finalized_file_md5s: Vec<[u8; 16]> = if single_chunk_pass {
-        file_md5_states
-            .into_iter()
-            .map(FileMd5Hasher::finalize_bytes)
-            .collect()
+        #[cfg(unix)]
+        if let Some(file_md5s) = single_chunk_file_md5s {
+            file_md5s.finalize_all()
+        } else {
+            file_md5_states
+                .into_iter()
+                .map(FileMd5Hasher::finalize_bytes)
+                .collect()
+        }
+        #[cfg(not(unix))]
+        {
+            file_md5_states
+                .into_iter()
+                .map(FileMd5Hasher::finalize_bytes)
+                .collect()
+        }
     } else {
         let (reread_buf_len, max_reread_workers) =
             plan_md5_reread_budget(memory_limit, thread_count);
@@ -1116,30 +1585,50 @@ fn encode_and_stream_recovery_files(
         let full_md5 = crate::domain::Md5Hash::new(finalized_file_md5s[file_idx]);
 
         let mut checksums = Vec::with_capacity(block_count as usize);
-        for block_idx in 0..block_count {
-            let md5_bytes = block_md5_iter
-                .next()
-                .expect("block_md5_states length matches source_block_count")
-                .finalize_bytes();
-            let crc32 = block_crc32_iter
-                .next()
-                .expect("block_crc32_states length matches source_block_count")
-                .finalize();
+        if single_chunk_pass {
+            for block_idx in 0..block_count {
+                let (hash, crc32_val) = single_chunk_checksums[global_block_idx];
+                let crc32 = crc32_val.as_u32();
+                log::debug!(
+                    "Block {}: MD5={:02x}{:02x}..., CRC32={:08x}",
+                    global_block_idx,
+                    hash.as_bytes()[0],
+                    hash.as_bytes()[1],
+                    crc32
+                );
+                checksums.push(BlockChecksum {
+                    crc32,
+                    hash,
+                    global_index: g_offset + block_idx,
+                });
+                global_block_idx += 1;
+            }
+        } else {
+            for block_idx in 0..block_count {
+                let md5_bytes = block_md5_iter
+                    .next()
+                    .expect("block_md5_states length matches source_block_count")
+                    .finalize_bytes();
+                let crc32 = block_crc32_iter
+                    .next()
+                    .expect("block_crc32_states length matches source_block_count")
+                    .finalize();
 
-            log::debug!(
-                "Block {}: MD5={:02x}{:02x}..., CRC32={:08x}",
-                global_block_idx,
-                md5_bytes[0],
-                md5_bytes[1],
-                crc32
-            );
+                log::debug!(
+                    "Block {}: MD5={:02x}{:02x}..., CRC32={:08x}",
+                    global_block_idx,
+                    md5_bytes[0],
+                    md5_bytes[1],
+                    crc32
+                );
 
-            checksums.push(BlockChecksum {
-                crc32,
-                hash: crate::domain::Md5Hash::new(md5_bytes),
-                global_index: g_offset + block_idx,
-            });
-            global_block_idx += 1;
+                checksums.push(BlockChecksum {
+                    crc32,
+                    hash: crate::domain::Md5Hash::new(md5_bytes),
+                    global_index: g_offset + block_idx,
+                });
+                global_block_idx += 1;
+            }
         }
 
         reporter.report_file_hashing(file.packet_name(), file.size, file.size);
@@ -2590,6 +3079,347 @@ mod tests {
                     prop_assert_eq!(std::fs::read(s_path).unwrap(), std::fs::read(m_path).unwrap());
                 }
             }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_chunk_batch_scheduler_covers_all_blocks_in_ascending_file_order() {
+        let block_size = 1024u64;
+        let sizes = [500usize, 1024, 3500, 1024 * 20 + 7, 4096, 1024 * 9 + 1];
+        let mut source_files = Vec::new();
+        let mut file_block_meta = Vec::new();
+        let mut global_offset = 0u32;
+        for (idx, &size) in sizes.iter().enumerate() {
+            let mut info = SourceFileInfo::new_with_packet_name(
+                PathBuf::from(format!("f_{idx}.bin")),
+                format!("f_{idx}.bin"),
+                size as u64,
+                idx,
+            );
+            let block_count = info.calculate_block_count(block_size);
+            info.block_count = block_count;
+            info.global_block_offset = global_offset;
+            file_block_meta.push((block_count, global_offset));
+            global_offset += block_count;
+            source_files.push(info);
+        }
+
+        for batch_cap in [1usize, 3, 4, 6, 12, 64] {
+            let mut scheduler = SingleChunkBatchScheduler::new(&file_block_meta, batch_cap);
+            let mut batch: Vec<BatchInputSlot> = (0..batch_cap)
+                .map(|_| BatchInputSlot {
+                    source_idx: 0,
+                    data: AlignedVec::new_zeroed(block_size as usize),
+                })
+                .collect();
+
+            let mut seen = vec![false; global_offset as usize];
+            let mut next_expected_in_file = vec![0u32; sizes.len()];
+
+            loop {
+                let filled =
+                    scheduler.plan_batch(&mut batch, &source_files, &file_block_meta, block_size);
+                if filled == 0 {
+                    break;
+                }
+                let mut covered_slots = 0usize;
+                for &(f_idx, start_slot, end_slot) in &scheduler.file_runs {
+                    assert_eq!(start_slot, covered_slots);
+                    assert!(end_slot > start_slot);
+                    for slot in &batch[start_slot..end_slot] {
+                        let global_idx = slot.source_idx;
+                        assert!(!seen[global_idx], "duplicate global block {global_idx}");
+                        seen[global_idx] = true;
+
+                        let expected_global =
+                            (file_block_meta[f_idx].1 + next_expected_in_file[f_idx]) as usize;
+                        assert_eq!(
+                            global_idx, expected_global,
+                            "out-of-order block for file {f_idx}"
+                        );
+                        next_expected_in_file[f_idx] += 1;
+                    }
+                    covered_slots = end_slot;
+                }
+                assert_eq!(covered_slots, filled);
+            }
+
+            assert!(seen.into_iter().all(|v| v), "missing scheduled block");
+            for (f_idx, &(block_count, _)) in file_block_meta.iter().enumerate() {
+                assert_eq!(next_expected_in_file[f_idx], block_count);
+            }
+        }
+    }
+
+    #[test]
+    fn single_chunk_multifile_parallel_matches_single_thread_and_verifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let block_size = 4096u64;
+        // 16 files totaling >70 blocks so both active_files >= batch_cap (on 12/16/64 caps)
+        // and double-buffered multi-batch rounds are exercised.
+        let mut src_paths = Vec::with_capacity(16);
+        for f_idx in 0..16usize {
+            let path = tmp.path().join(format!("multi_{f_idx:02}.bin"));
+            let len = match f_idx % 4 {
+                0 => 4096 * 6,
+                1 => 4096 * 5 + 317 + f_idx * 19,
+                2 => 4096 * 3 + 1,
+                _ => 4096 + 123,
+            };
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(31 + f_idx * 7) ^ (i >> 4) ^ (i >> 12)) & 0xFF) as u8)
+                .collect();
+            std::fs::write(&path, data).unwrap();
+            src_paths.push(path);
+        }
+
+        let dir_t1 = tmp.path().join("t1");
+        let dir_t4 = tmp.path().join("t4");
+        std::fs::create_dir_all(&dir_t1).unwrap();
+        std::fs::create_dir_all(&dir_t4).unwrap();
+
+        let par2_t1 = dir_t1.join("set.par2");
+        let par2_t4 = dir_t4.join("set.par2");
+
+        let mut ctx_t1 = crate::create::CreateContextBuilder::new()
+            .output_name(par2_t1.to_str().unwrap())
+            .base_path(tmp.path().to_path_buf())
+            .source_files(src_paths.clone())
+            .block_size(block_size)
+            .recovery_block_count(10)
+            .recovery_file_count(3)
+            .thread_count(1)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx_t1.create().unwrap();
+
+        let mut ctx_t4 = crate::create::CreateContextBuilder::new()
+            .output_name(par2_t4.to_str().unwrap())
+            .base_path(tmp.path().to_path_buf())
+            .source_files(src_paths)
+            .block_size(block_size)
+            .recovery_block_count(10)
+            .recovery_file_count(3)
+            .thread_count(4)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx_t4.create().unwrap();
+
+        assert_eq!(ctx_t1.output_files().len(), ctx_t4.output_files().len());
+        for (p1, p4) in ctx_t1
+            .output_files()
+            .iter()
+            .zip(ctx_t4.output_files().iter())
+        {
+            assert_eq!(
+                std::fs::read(p1).unwrap(),
+                std::fs::read(p4).unwrap(),
+                "parallel single-chunk output {p4} must match single-thread {p1}"
+            );
+        }
+
+        let par2_paths: Vec<PathBuf> = ctx_t4.output_files().iter().map(PathBuf::from).collect();
+        let packet_set = crate::par2_files::load_par2_packets(&par2_paths, true, false);
+        let verify_config = crate::verify::VerificationConfig::default();
+        let reporter = crate::reporters::SilentVerificationReporter;
+        let verify_res = crate::verify::comprehensive_verify_files(
+            packet_set,
+            &verify_config,
+            &reporter,
+            tmp.path(),
+        );
+        assert_eq!(
+            verify_res.present_file_count,
+            16,
+            "present={} missing={} corrupted={} renamed={} missing_blocks={} files={:?}",
+            verify_res.present_file_count,
+            verify_res.missing_file_count,
+            verify_res.corrupted_file_count,
+            verify_res.renamed_file_count,
+            verify_res.missing_block_count,
+            verify_res
+                .files
+                .iter()
+                .map(|f| (&f.file_name, &f.status, f.blocks_available, f.total_blocks))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(verify_res.missing_file_count, 0);
+        assert_eq!(verify_res.corrupted_file_count, 0);
+        assert_eq!(verify_res.missing_block_count, 0);
+        assert!(verify_res.repair_possible);
+    }
+
+    #[test]
+    fn single_chunk_multifile_edge_cases_match_single_thread_and_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let work_dir = tmp.path().join("files");
+        std::fs::create_dir_all(&work_dir).unwrap();
+
+        // Non-64-byte-aligned block size (multiple of 4) with small files,
+        // empty (0-byte) file, and multi-block files.
+        let block_size = 4100u64;
+        let file_specs: [(&str, usize); 11] = [
+            ("empty.bin", 0),
+            ("one_byte.bin", 1),
+            ("sub_64.bin", 63),
+            ("exact_64.bin", 64),
+            ("over_64.bin", 65),
+            ("exact_block.bin", 4100),
+            ("over_block.bin", 4101),
+            ("under_16k.bin", 16383),
+            ("exact_16k.bin", 16384),
+            ("over_16k.bin", 16385),
+            ("multi_block.bin", 4100 * 7 + 555),
+        ];
+
+        let mut src_paths = Vec::new();
+        let mut original_multi = Vec::new();
+        for (idx, &(name, size)) in file_specs.iter().enumerate() {
+            let path = work_dir.join(name);
+            let data: Vec<u8> = (0..size)
+                .map(|i| ((i.wrapping_mul(43 + idx * 11) ^ (i >> 3)) & 0xFF) as u8)
+                .collect();
+            if name == "multi_block.bin" {
+                original_multi = data.clone();
+            }
+            std::fs::write(&path, data).unwrap();
+            src_paths.push(path);
+        }
+
+        let dir_t1 = tmp.path().join("t1");
+        let dir_t4 = tmp.path().join("t4");
+        std::fs::create_dir_all(&dir_t1).unwrap();
+        std::fs::create_dir_all(&dir_t4).unwrap();
+
+        let mut ctx_t1 = crate::create::CreateContextBuilder::new()
+            .output_name(dir_t1.join("edge.par2").to_str().unwrap())
+            .base_path(work_dir.clone())
+            .source_files(src_paths.clone())
+            .block_size(block_size)
+            .recovery_block_count(10)
+            .recovery_file_count(2)
+            .thread_count(1)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx_t1.create().unwrap();
+
+        let mut ctx_t4 = crate::create::CreateContextBuilder::new()
+            .output_name(dir_t4.join("edge.par2").to_str().unwrap())
+            .base_path(work_dir.clone())
+            .source_files(src_paths)
+            .block_size(block_size)
+            .recovery_block_count(10)
+            .recovery_file_count(2)
+            .thread_count(4)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx_t4.create().unwrap();
+
+        assert_eq!(ctx_t1.output_files().len(), ctx_t4.output_files().len());
+        for (p1, p4) in ctx_t1
+            .output_files()
+            .iter()
+            .zip(ctx_t4.output_files().iter())
+        {
+            assert_eq!(std::fs::read(p1).unwrap(), std::fs::read(p4).unwrap());
+        }
+
+        // Delete multi_block.bin (8 blocks) and corrupt one_byte.bin (1 block), then repair
+        // using the created PAR2 recovery files (10 recovery blocks available).
+        let multi_path = work_dir.join("multi_block.bin");
+        let one_path = work_dir.join("one_byte.bin");
+        let orig_one = std::fs::read(&one_path).unwrap();
+        std::fs::remove_file(&multi_path).unwrap();
+        std::fs::write(&one_path, [orig_one[0] ^ 0xFF]).unwrap();
+
+        let verify_config = crate::verify::VerificationConfig::default();
+        let (_, repair_result) = crate::repair::repair_files_with_base_path(
+            dir_t4.join("edge.par2").to_str().unwrap(),
+            Box::new(crate::repair::SilentReporter::new()),
+            &verify_config,
+            Some(work_dir.as_path()),
+        )
+        .unwrap();
+        assert!(matches!(
+            repair_result,
+            crate::repair::RepairResult::Success { .. }
+        ));
+        assert_eq!(std::fs::read(&multi_path).unwrap(), original_multi);
+        assert_eq!(std::fs::read(&one_path).unwrap(), orig_one);
+    }
+
+    #[test]
+    fn single_chunk_multifile_shrunk_batch_budget_matches_unbounded_single_thread() {
+        let tmp = tempfile::tempdir().unwrap();
+        let block_size = 4096usize;
+        let recovery_count = 3usize;
+        let file_count = 20usize;
+        let mut src_paths = Vec::with_capacity(file_count);
+        for f_idx in 0..file_count {
+            let path = tmp.path().join(format!("b_{f_idx:02}.bin"));
+            let len = block_size * 4 + (f_idx * 97) % block_size;
+            let data: Vec<u8> = (0..len)
+                .map(|i| ((i.wrapping_mul(17 + f_idx) ^ (i >> 2) ^ (i / block_size)) & 0xFF) as u8)
+                .collect();
+            std::fs::write(&path, data).unwrap();
+            src_paths.push(path);
+        }
+
+        let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+        let stream_write_slots = recovery_count.min(MAX_STREAM_WRITE_SLOTS);
+        let fixed_slots = recovery_count + staging_slots + stream_write_slots;
+        // Budget enough slots for single-chunk mode with batch_cap == 4 (< active_batch_capacity()).
+        let target_batch_cap = 4usize;
+        let tight_limit = block_size * (fixed_slots + target_batch_cap * 2);
+        let (planned_chunk, planned_batch) =
+            plan_create_chunk_and_batch(block_size, file_count * 5, recovery_count, tight_limit);
+        assert_eq!(planned_chunk, block_size);
+        assert!(planned_batch <= target_batch_cap);
+
+        let dir_t1 = tmp.path().join("t1");
+        let dir_tight = tmp.path().join("tight");
+        std::fs::create_dir_all(&dir_t1).unwrap();
+        std::fs::create_dir_all(&dir_tight).unwrap();
+
+        let mut ctx_t1 = crate::create::CreateContextBuilder::new()
+            .output_name(dir_t1.join("mem.par2").to_str().unwrap())
+            .base_path(tmp.path().to_path_buf())
+            .source_files(src_paths.clone())
+            .block_size(block_size as u64)
+            .recovery_block_count(recovery_count as u32)
+            .recovery_file_count(1)
+            .thread_count(1)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx_t1.create().unwrap();
+
+        let mut ctx_tight = crate::create::CreateContextBuilder::new()
+            .output_name(dir_tight.join("mem.par2").to_str().unwrap())
+            .base_path(tmp.path().to_path_buf())
+            .source_files(src_paths)
+            .block_size(block_size as u64)
+            .recovery_block_count(recovery_count as u32)
+            .recovery_file_count(1)
+            .memory_limit(tight_limit)
+            .thread_count(4)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx_tight.create().unwrap();
+
+        assert_eq!(ctx_t1.output_files().len(), ctx_tight.output_files().len());
+        for (p1, pt) in ctx_t1
+            .output_files()
+            .iter()
+            .zip(ctx_tight.output_files().iter())
+        {
+            assert_eq!(std::fs::read(p1).unwrap(), std::fs::read(pt).unwrap());
         }
     }
 }
