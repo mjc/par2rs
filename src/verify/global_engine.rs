@@ -214,9 +214,7 @@ fn compute_block_pair_md5_and_crc_2x(
         .chunks(CHUNK_BLOCKS)
         .zip(chunks1.chunks(CHUNK_BLOCKS))
     {
-        for (c0, c1) in grp0.iter().zip(grp1.iter()) {
-            crate::checksum::md5x2::compress_2x(&mut state0, c0, &mut state1, c1);
-        }
+        crate::checksum::md5x2::Md5State::compress_pair_blocks(&mut state0, grp0, &mut state1, grp1);
         crc0.update(grp0.as_flattened());
         crc1.update(grp1.as_flattened());
     }
