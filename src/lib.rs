@@ -38,6 +38,11 @@ pub use packets::{
     parse_packets, parse_packets_with_options, InputFileSliceChecksumPacket, Packet,
     RecoverySliceMetadata, RecoverySlicePacket,
 };
+pub use repair::{
+    column_repair_need, execute_column_repair, plan_column_repair, ColumnFileAccess,
+    ColumnRepairNeed, ColumnRepairOptions, ColumnRepairOutcome, ColumnRepairPlan, DamageMap,
+    DiskFileAccess, MemoryFileAccess, RepairCostEstimate,
+};
 
 pub fn print_long_version() {
     println!(

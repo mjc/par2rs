@@ -13,6 +13,7 @@
 //! See `docs/SIMD_OPTIMIZATION.md` and `docs/BENCHMARK_RESULTS.md` for detailed analysis.
 
 mod builder;
+pub mod column;
 mod context;
 mod error;
 pub mod error_helpers;
@@ -42,6 +43,13 @@ pub use types::{
 
 // Expose validation helper moved here
 pub use validate::validate_blocks_md5_crc32;
+
+// Re-export column repair API
+pub use column::{
+    column_repair_need, execute_column_repair, plan_column_repair, ColumnFileAccess,
+    ColumnRepairNeed, ColumnRepairOptions, ColumnRepairOutcome, ColumnRepairPlan, DamageMap,
+    DiskFileAccess, MemoryFileAccess, RepairCostEstimate,
+};
 
 use crate::domain::{FileId, LocalSliceIndex, Md5Hash};
 use crate::RecoverySlicePacket;
