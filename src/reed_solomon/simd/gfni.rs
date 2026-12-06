@@ -242,9 +242,17 @@ pub unsafe fn finish_gfni_avx512(src: &[u8], dst: &mut [u8]) {
 
 /// Sweep all recovery outputs for one 1 KiB tile (`GFNI_TILE_VECTORS = 8` vector pairs)
 /// keeping all 16 output accumulators resident in `zmm0..zmm15` across the full batch.
+///
+/// # Safety
+/// Requires AVX-512F, AVX-512BW, and GFNI CPU support. `out_tile.len()` must be a
+/// multiple of `GFNI_TILE_BYTES`, `slab_tile.len() >= batch_len * GFNI_TILE_BYTES`,
+/// `source_indices.len() >= batch_len`, every index in `source_indices[..batch_len]`
+/// must be `< source_count`, `coeffs.len() >= output_count * source_count`, and
+/// `batch_tables.len() >= output_count * slab_stride` with `batch_len <= slab_stride`.
+#[doc(hidden)]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
+pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
     slab_tile: &[u8],
     batch_len: usize,
     slab_stride: usize,

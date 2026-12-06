@@ -1,0 +1,242 @@
+//! Gungraun (Valgrind/Callgrind) deterministic instruction & cache microbenchmarks.
+//!
+//! Linux-only runner (`gungraun-runner 0.19.4` + `valgrind`). Run on Linux (e.g. `tali`):
+//!   PATH="$HOME/.cargo/bin:$PATH" cargo bench --bench gungraun_hotspots
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("gungraun_hotspots requires Linux with valgrind and gungraun-runner 0.19.4");
+}
+
+#[cfg(target_os = "linux")]
+use gungraun::{library_benchmark, library_benchmark_group, main};
+#[cfg(target_os = "linux")]
+use par2rs::checksum::md5x2::Md5State;
+#[cfg(target_os = "linux")]
+use par2rs::checksum::rolling_crc::RollingCrcTable;
+#[cfg(target_os = "linux")]
+use par2rs::reed_solomon::simd::bitsliced::{
+    mul_add_tile_all_outputs, prepare_input_slot, BatchXorSchedule, BitSliceIsa, SLAB_PLANES,
+    TILE_BYTES, TILE_PLANE_WORDS, TILE_TOTAL_WORDS,
+};
+#[cfg(target_os = "linux")]
+use std::hint::black_box;
+
+#[cfg(target_os = "linux")]
+fn make_bytes(len: usize, seed: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| {
+            ((i.wrapping_mul(31)
+                .wrapping_add(seed.wrapping_mul(53))
+                .wrapping_add(11))
+                & 0xFF) as u8
+        })
+        .collect()
+}
+
+// ------------------------------------------------------------------------
+// Multi-buffer MD5
+// ------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn setup_md5_blocks(count: usize, block_len: usize) -> Vec<Vec<u8>> {
+    (0..count).map(|s| make_bytes(block_len, s + 1)).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::pair_128k(args = [2, 128 * 1024], setup = setup_md5_blocks)]
+#[bench::batch_16x16k(args = [16, 16 * 1024], setup = setup_md5_blocks)]
+fn bench_md5_current_2x(blocks: Vec<Vec<u8>>) -> [u8; 16] {
+    let mut acc = [0u8; 16];
+    for pair in blocks.chunks_exact(2) {
+        let mut h0 = Md5State::new();
+        let mut h1 = Md5State::new();
+        Md5State::update_pair_distinct(&mut h0, black_box(&pair[0]), &mut h1, black_box(&pair[1]));
+        let d0 = h0.finalize_bytes();
+        let d1 = h1.finalize_bytes();
+        for i in 0..16 {
+            acc[i] ^= d0[i] ^ d1[i];
+        }
+    }
+    black_box(acc)
+}
+
+// ------------------------------------------------------------------------
+// GF(2^16) AVX2 Shuffle2x full-tile kernel (runs under Valgrind CPUID)
+// ------------------------------------------------------------------------
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+struct Shuffle2xTileFixture {
+    slab_tile: Vec<u8>,
+    source_indices: Vec<usize>,
+    coeffs: Vec<u16>,
+    batch_tables: Vec<par2rs::reed_solomon::simd::pshufb::Shuffle2xTable>,
+    out_tile: Vec<u8>,
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn setup_shuffle2x_tile(output_count: usize) -> Option<Shuffle2xTileFixture> {
+    use par2rs::reed_solomon::simd::pshufb::{
+        prepare_shuffle2x_avx2, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
+    };
+    if !(std::arch::is_x86_feature_detected!("avx2")
+        && std::arch::is_x86_feature_detected!("ssse3"))
+    {
+        return None;
+    }
+    let batch_len = SHUFFLE2X_BATCH_CAP;
+    let source_indices: Vec<usize> = (0..batch_len).collect();
+    let mut slab_tile = vec![0u8; batch_len * SHUFFLE2X_TILE_BYTES];
+    for slot in 0..batch_len {
+        let src = make_bytes(SHUFFLE2X_TILE_BYTES, slot + 3);
+        unsafe {
+            prepare_shuffle2x_avx2(
+                &src,
+                &mut slab_tile[slot * SHUFFLE2X_TILE_BYTES..(slot + 1) * SHUFFLE2X_TILE_BYTES],
+            );
+        }
+    }
+    let coeffs: Vec<u16> = (0..output_count * batch_len)
+        .map(|i| (((i * 97 + 13) % 65533) + 2) as u16)
+        .collect();
+    let batch_tables: Vec<Shuffle2xTable> = coeffs
+        .iter()
+        .map(|&c| Shuffle2xTable::from_coeff(c))
+        .collect();
+    let out_tile = vec![0u8; output_count * SHUFFLE2X_TILE_BYTES];
+    Some(Shuffle2xTileFixture {
+        slab_tile,
+        source_indices,
+        coeffs,
+        batch_tables,
+        out_tile,
+    })
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[library_benchmark]
+#[bench::outputs_64(args = [64], setup = setup_shuffle2x_tile)]
+#[bench::outputs_200(args = [200], setup = setup_shuffle2x_tile)]
+fn bench_shuffle2x_avx2_tile(fixture: Option<Shuffle2xTileFixture>) -> u8 {
+    use par2rs::reed_solomon::simd::pshufb::{
+        mul_add_shuffle2x_tile_all_outputs_avx2, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
+    };
+    let Some(mut f) = fixture else {
+        return 0;
+    };
+    unsafe {
+        mul_add_shuffle2x_tile_all_outputs_avx2(
+            black_box(&f.slab_tile),
+            SHUFFLE2X_TILE_BYTES,
+            SHUFFLE2X_BATCH_CAP,
+            SHUFFLE2X_BATCH_CAP,
+            black_box(&f.source_indices),
+            SHUFFLE2X_BATCH_CAP,
+            black_box(&f.coeffs),
+            black_box(&f.batch_tables),
+            black_box(&mut f.out_tile),
+        );
+    }
+    black_box(f.out_tile[0])
+}
+
+// ------------------------------------------------------------------------
+// GF(2^16) BitSliced tile kernel
+// ------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+struct BitSlicedTileFixture {
+    isa: BitSliceIsa,
+    slab: Vec<u64>,
+    schedules: Vec<BatchXorSchedule>,
+    out_tiles: Vec<u64>,
+}
+
+#[cfg(target_os = "linux")]
+fn setup_bitsliced_tile(output_count: usize) -> BitSlicedTileFixture {
+    let isa = BitSliceIsa::detect();
+    let batch_len = 16usize;
+    let mut slab = vec![0u64; TILE_PLANE_WORDS * SLAB_PLANES];
+    for slot in 0..batch_len {
+        let src = make_bytes(TILE_BYTES, slot + 11);
+        prepare_input_slot(&src, &mut slab, slot, isa);
+    }
+    let schedules: Vec<BatchXorSchedule> = (0..output_count)
+        .map(|o| {
+            let coeffs: Vec<u16> = (0..batch_len)
+                .map(|s| (((o * 97 + s * 251 + 17) % 65533) + 2) as u16)
+                .collect();
+            BatchXorSchedule::from_coeffs(&coeffs)
+        })
+        .collect();
+    let out_tiles = vec![0u64; output_count * TILE_TOTAL_WORDS];
+    BitSlicedTileFixture {
+        isa,
+        slab,
+        schedules,
+        out_tiles,
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::outputs_64(args = [64], setup = setup_bitsliced_tile)]
+fn bench_bitsliced_tile(mut f: BitSlicedTileFixture) -> u64 {
+    mul_add_tile_all_outputs(
+        black_box(&f.schedules),
+        black_box(&f.slab),
+        TILE_PLANE_WORDS,
+        black_box(&mut f.out_tiles),
+        f.isa,
+    );
+    black_box(f.out_tiles[0])
+}
+
+// ------------------------------------------------------------------------
+// Rolling CRC32 slide
+// ------------------------------------------------------------------------
+
+#[cfg(target_os = "linux")]
+fn setup_rolling_crc(scan_bytes: usize) -> (RollingCrcTable, Vec<u8>, usize) {
+    let window_size = 16 * 1024;
+    let table = RollingCrcTable::new(window_size);
+    let buf = make_bytes(window_size + scan_bytes, 23);
+    (table, buf, scan_bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::scan_64k(args = [64 * 1024], setup = setup_rolling_crc)]
+fn bench_rolling_crc_slide((table, buf, scan_bytes): (RollingCrcTable, Vec<u8>, usize)) -> u32 {
+    let window_size = table.window_size();
+    let mut crc = 0x1234_5678u32;
+    for pos in 0..scan_bytes {
+        crc = table.slide(crc, black_box(buf[pos + window_size]), black_box(buf[pos]));
+    }
+    black_box(crc)
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+library_benchmark_group!(
+    name = hotspot_group,
+    benchmarks = [
+        bench_md5_current_2x,
+        bench_shuffle2x_avx2_tile,
+        bench_bitsliced_tile,
+        bench_rolling_crc_slide,
+    ]
+);
+
+#[cfg(all(target_os = "linux", not(target_arch = "x86_64")))]
+library_benchmark_group!(
+    name = hotspot_group,
+    benchmarks = [
+        bench_md5_current_2x,
+        bench_bitsliced_tile,
+        bench_rolling_crc_slide,
+    ]
+);
+
+#[cfg(target_os = "linux")]
+main!(library_benchmark_groups = hotspot_group);
