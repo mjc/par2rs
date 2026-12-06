@@ -4711,4 +4711,136 @@ mod tests {
         );
         assert_eq!(res_max.reconstructed_slices[&2], all_slices[2]);
     }
+
+    #[test]
+    fn transform_chunked_repair_rounds_down_odd_chunk_cap_to_word_boundary() {
+        use crate::reed_solomon::encoder::RecoveryBlockEncoder;
+        use crate::reed_solomon::transform::{choose_eval_plan, EvalPlan, TransformSyndromeAcc};
+        use crate::repair::slice_provider::{
+            ChunkData, RecoverySliceProvider, Result as SliceProviderResult, SliceProvider,
+        };
+
+        struct MemProvider {
+            slices: Vec<Vec<u8>>,
+            available: Vec<usize>,
+            slice_size: usize,
+        }
+        impl SliceProvider for MemProvider {
+            fn read_chunk(
+                &mut self,
+                slice_index: usize,
+                offset: usize,
+                size: usize,
+            ) -> SliceProviderResult<ChunkData> {
+                let end = (offset + size).min(self.slice_size);
+                Ok(ChunkData::new(
+                    self.slices[slice_index][offset..end].to_vec(),
+                ))
+            }
+            fn is_slice_available(&self, slice_index: usize) -> bool {
+                self.available.contains(&slice_index)
+            }
+            fn available_slices(&self) -> Vec<usize> {
+                self.available.clone()
+            }
+            fn get_slice_size(&self, _slice_index: usize) -> Option<usize> {
+                Some(self.slice_size)
+            }
+            fn verify_slice(&mut self, _slice_index: usize) -> SliceProviderResult<Option<bool>> {
+                Ok(None)
+            }
+        }
+
+        // Transform-eligible (N, M) pair with a 16,384-byte slice and an odd
+        // 8,193-byte requested chunk cap that must round down to an even word boundary.
+        let total_slices = 2_304usize;
+        let num_missing = 256usize;
+        let slice_size = 16_384usize;
+        let odd_cap = 8_193usize;
+
+        let exponents: Vec<u16> = (0..num_missing as u16).collect();
+        let plan = choose_eval_plan(total_slices - num_missing, &exponents);
+        assert_ne!(plan, EvalPlan::Dense, "test expects transform path");
+
+        let all_slices: Vec<Vec<u8>> = (0..total_slices)
+            .map(|s| {
+                (0..slice_size)
+                    .map(|i| ((i.wrapping_mul(29) ^ s.wrapping_mul(17) ^ (i >> 5)) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = all_slices.iter().map(|v| v.as_slice()).collect();
+        let encoder = RecoveryBlockEncoder::new(slice_size, total_slices);
+        let generated = encoder
+            .encode_recovery_blocks_parallel(&exponents, &refs)
+            .expect("encode");
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut recovery_provider = RecoverySliceProvider::new(slice_size);
+        let mut packets = Vec::with_capacity(exponents.len());
+        for (exp, data) in generated {
+            let rec_path = dir.path().join(format!("rec_{exp}.bin"));
+            std::fs::write(&rec_path, &data).expect("write recovery");
+            recovery_provider.add_recovery_metadata(
+                exp as usize,
+                crate::RecoverySliceMetadata::from_file(
+                    exp as u32,
+                    crate::domain::RecoverySetId::new([0u8; 16]),
+                    rec_path,
+                    0,
+                    data.len(),
+                ),
+            );
+            packets.push(RecoverySlicePacket {
+                length: (68 + data.len()) as u64,
+                md5: crate::domain::Md5Hash::new([0u8; 16]),
+                set_id: crate::domain::RecoverySetId::new([0u8; 16]),
+                type_of_packet: *b"PAR 2.0\0RecvSlic",
+                exponent: exp as u32,
+                recovery_data: data,
+            });
+        }
+
+        let engine = ReconstructionEngine::new(slice_size, total_slices, packets);
+        let missing: Vec<usize> = (0..num_missing).map(|i| i * 8 + 1).collect();
+        let available: Vec<usize> = (0..total_slices).filter(|i| !missing.contains(i)).collect();
+
+        // Direct TransformSyndromeAcc check: chosen chunk must be even and <= odd_cap.
+        let (_acc, chosen_chunk) = TransformSyndromeAcc::new(
+            &engine.base_values,
+            &available,
+            &exponents,
+            odd_cap,
+            slice_size,
+            plan,
+        );
+        assert_eq!(chosen_chunk % 2, 0);
+        assert!(chosen_chunk <= odd_cap);
+
+        let mut provider = MemProvider {
+            slices: all_slices.clone(),
+            available,
+            slice_size,
+        };
+        let mut writers: HashMap<usize, Vec<u8>> = missing
+            .iter()
+            .map(|&idx| (idx, Vec::with_capacity(slice_size)))
+            .collect();
+
+        let res = engine.reconstruct_missing_slices_chunked(
+            &mut provider,
+            &recovery_provider,
+            &missing,
+            &mut writers,
+            odd_cap,
+        );
+        assert!(
+            res.success,
+            "odd-cap transform chunked repair failed: {:?}",
+            res.error_message
+        );
+        for &m in &missing {
+            assert_eq!(writers[&m], all_slices[m]);
+        }
+    }
 }

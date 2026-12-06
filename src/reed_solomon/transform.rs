@@ -1909,7 +1909,13 @@ impl TransformSyndromeAcc {
             .iter()
             .map(|&idx| base_values[idx])
             .collect();
-        let caller_cap = requested_chunk_size.min(slice_size).max(1);
+        let caller_cap = if requested_chunk_size < slice_size {
+            // Keep interior chunk boundaries 2-byte aligned so no GF(2^16) word
+            // is ever split across adjacent chunks while honoring the caller cap.
+            (requested_chunk_size & !1).max(2)
+        } else {
+            slice_size.max(1)
+        };
 
         // When M is large or memory budget for tree stack exceeds ~96 MiB at >= 32 KiB chunks,
         // prefer streaming CRT buckets whose working buffer is independent of N and M.
