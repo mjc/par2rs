@@ -1,0 +1,2025 @@
+//! Additive and Good-Thomas CRT Reed-Solomon transforms over GF(2^16) (`0x1100B`).
+//!
+//! Provides two fast transforms that operate on contiguous data strips kept in the
+//! backend's split-byte representation (GFNI AVX-512, AVX2 `shuffle2x`, or interleaved
+//! fallback) to avoid packing/unpacking inside inner butterflies:
+//! - Transposed Vandermonde power-sum binary product tree using Cantor-basis LCH
+//!   additive FFT polynomial multiplication (`O(N log^2 M)`).
+//! - Good-Thomas `255 x 257` CRT DFT with a `3 x 5 x 17` pruned 255-point DFT and
+//!   Rader-257 cyclic convolution accelerated by a 512-point LCH additive FFT.
+
+use std::sync::OnceLock;
+
+use rayon::prelude::*;
+
+#[cfg(target_arch = "aarch64")]
+use super::simd::neon::process_slice_multiply_add_coeff_neon;
+#[cfg(not(target_arch = "aarch64"))]
+use super::simd::common::process_slice_multiply_add_coeff_scalar;
+use super::simd::common::process_slice_xor;
+#[cfg(target_arch = "x86_64")]
+use super::simd::gfni::{
+    finish_gfni_avx512, is_gfni_avx512_supported, prepare_gfni_avx512, GfniTable, GFNI_PAIR_BYTES,
+};
+#[cfg(target_arch = "x86_64")]
+use super::simd::pshufb::{
+    finish_shuffle2x_avx2, mul_add_shuffle2x_avx2_x1, prepare_shuffle2x_avx2, Shuffle2xTable,
+};
+use super::galois::{Galois16, GaloisTable};
+
+const GF_LIMIT: usize = 65535;
+const STRIP_BYTES: usize = 8192;
+
+/// Selection of the evaluation strategy for multiplying a source set against Vandermonde rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvalPlan {
+    Dense,
+    PowerSumTree { first_exp: u16, count: usize },
+    Crt255x257,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BandSimd {
+    #[cfg(target_arch = "x86_64")]
+    Gfni512,
+    #[cfg(target_arch = "x86_64")]
+    Avx2Shuffle2x,
+    #[cfg(target_arch = "aarch64")]
+    Neon,
+    Scalar,
+}
+
+impl BandSimd {
+    #[inline]
+    fn detect() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if is_gfni_avx512_supported() {
+                return Self::Gfni512;
+            }
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+                return Self::Avx2Shuffle2x;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return Self::Neon;
+            }
+        }
+        Self::Scalar
+    }
+
+    #[inline]
+    fn padded_bytes(self, byte_len: usize) -> usize {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => byte_len.div_ceil(GFNI_PAIR_BYTES) * GFNI_PAIR_BYTES,
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Shuffle2x => byte_len.div_ceil(32) * 32,
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => byte_len.div_ceil(2) * 2,
+            Self::Scalar => byte_len.div_ceil(2) * 2,
+        }
+    }
+
+    fn prepare_band(self, src: &[u8], dst: &mut [u8]) {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => unsafe { prepare_gfni_avx512(src, dst) },
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Shuffle2x => {
+                unsafe { prepare_shuffle2x_avx2(src, dst) };
+                let written = src.len().div_ceil(32) * 32;
+                if written < dst.len() {
+                    dst[written..].fill(0);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => {
+                dst[..src.len()].copy_from_slice(src);
+                if src.len() < dst.len() {
+                    dst[src.len()..].fill(0);
+                }
+            }
+            Self::Scalar => {
+                dst[..src.len()].copy_from_slice(src);
+                if src.len() < dst.len() {
+                    dst[src.len()..].fill(0);
+                }
+            }
+        }
+    }
+
+    fn finish_band(self, src: &[u8], dst: &mut [u8]) {
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => unsafe { finish_gfni_avx512(src, dst) },
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Shuffle2x => unsafe { finish_shuffle2x_avx2(src, dst) },
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => dst.copy_from_slice(&src[..dst.len()]),
+            Self::Scalar => dst.copy_from_slice(&src[..dst.len()]),
+        }
+    }
+
+    #[inline]
+    fn xor_into(self, src: &[u8], dst: &mut [u8]) {
+        debug_assert_eq!(src.len(), dst.len());
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => unsafe { xor_band_avx512(src, dst) },
+            _ => process_slice_xor(src, dst),
+        }
+    }
+
+    fn mul_add(self, src: &[u8], coeff: u16, dst: &mut [u8]) {
+        if coeff == 0 {
+            return;
+        }
+        if coeff == 1 {
+            self.xor_into(src, dst);
+            return;
+        }
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => unsafe { mul_add_band_gfni(src, coeff, dst) },
+            #[cfg(target_arch = "x86_64")]
+            Self::Avx2Shuffle2x => unsafe {
+                let tbl = Shuffle2xTable::from_coeff(coeff);
+                mul_add_shuffle2x_avx2_x1(src, &tbl, dst);
+            },
+            #[cfg(target_arch = "aarch64")]
+            Self::Neon => process_slice_multiply_add_coeff_neon(src, dst, coeff),
+            Self::Scalar => process_slice_multiply_add_coeff_scalar(src, dst, coeff),
+        }
+    }
+
+    fn lch_butterfly_fwd(self, left: &mut [u8], right: &mut [u8], twiddle: u16) {
+        if twiddle == 0 {
+            self.xor_into(left, right);
+            return;
+        }
+        if twiddle == 1 {
+            self.xor_into(right, left);
+            self.xor_into(left, right);
+            return;
+        }
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => unsafe { lch_butterfly_fwd_gfni(left, right, twiddle) },
+            _ => {
+                self.mul_add(right, twiddle, left);
+                self.xor_into(left, right);
+            }
+        }
+    }
+
+    fn lch_butterfly_inv(self, left: &mut [u8], right: &mut [u8], twiddle: u16) {
+        if twiddle == 0 {
+            self.xor_into(left, right);
+            return;
+        }
+        if twiddle == 1 {
+            self.xor_into(left, right);
+            self.xor_into(right, left);
+            return;
+        }
+        match self {
+            #[cfg(target_arch = "x86_64")]
+            Self::Gfni512 => unsafe { lch_butterfly_inv_gfni(left, right, twiddle) },
+            _ => {
+                self.xor_into(left, right);
+                self.mul_add(right, twiddle, left);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+#[inline]
+unsafe fn xor_band_avx512(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{__m512i, _mm512_loadu_si512, _mm512_storeu_si512, _mm512_xor_si512};
+    let len = dst.len();
+    debug_assert_eq!(len % 64, 0);
+    let s = src.as_ptr();
+    let d = dst.as_mut_ptr();
+    let mut off = 0usize;
+    while off < len {
+        let a = _mm512_loadu_si512(s.add(off) as *const __m512i);
+        let b = _mm512_loadu_si512(d.add(off) as *const __m512i);
+        _mm512_storeu_si512(d.add(off) as *mut __m512i, _mm512_xor_si512(a, b));
+        off += 64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,gfni")]
+#[inline]
+unsafe fn mul_add_band_gfni(src: &[u8], coeff: u16, dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m512i, _mm512_gf2p8affine_epi64_epi8, _mm512_loadu_si512, _mm512_set1_epi64,
+        _mm512_storeu_si512, _mm512_ternarylogic_epi32,
+    };
+    let len = dst.len();
+    debug_assert_eq!(len % GFNI_PAIR_BYTES, 0);
+    let half = len / 2;
+    let t = GfniTable::from_coeff(coeff);
+    let m_ll = _mm512_set1_epi64(t.ll as i64);
+    let m_lh = _mm512_set1_epi64(t.lh as i64);
+    let m_hl = _mm512_set1_epi64(t.hl as i64);
+    let m_hh = _mm512_set1_epi64(t.hh as i64);
+
+    let s_lo = src.as_ptr();
+    let s_hi = s_lo.add(half);
+    let d_lo = dst.as_mut_ptr();
+    let d_hi = d_lo.add(half);
+
+    let mut off = 0usize;
+    while off < half {
+        let in_lo = _mm512_loadu_si512(s_lo.add(off) as *const __m512i);
+        let in_hi = _mm512_loadu_si512(s_hi.add(off) as *const __m512i);
+        let acc_lo = _mm512_loadu_si512(d_lo.add(off) as *const __m512i);
+        let acc_hi = _mm512_loadu_si512(d_hi.add(off) as *const __m512i);
+
+        let r_lo = _mm512_ternarylogic_epi32::<0x96>(
+            acc_lo,
+            _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_ll),
+            _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_lh),
+        );
+        let r_hi = _mm512_ternarylogic_epi32::<0x96>(
+            acc_hi,
+            _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_hl),
+            _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_hh),
+        );
+        _mm512_storeu_si512(d_lo.add(off) as *mut __m512i, r_lo);
+        _mm512_storeu_si512(d_hi.add(off) as *mut __m512i, r_hi);
+        off += 64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,gfni")]
+#[inline]
+unsafe fn lch_butterfly_fwd_gfni(left: &mut [u8], right: &mut [u8], twiddle: u16) {
+    use std::arch::x86_64::{
+        __m512i, _mm512_gf2p8affine_epi64_epi8, _mm512_loadu_si512, _mm512_set1_epi64,
+        _mm512_storeu_si512, _mm512_ternarylogic_epi32, _mm512_xor_si512,
+    };
+    let len = left.len();
+    debug_assert_eq!(right.len(), len);
+    debug_assert_eq!(len % GFNI_PAIR_BYTES, 0);
+    let half = len / 2;
+    let t = GfniTable::from_coeff(twiddle);
+    let m_ll = _mm512_set1_epi64(t.ll as i64);
+    let m_lh = _mm512_set1_epi64(t.lh as i64);
+    let m_hl = _mm512_set1_epi64(t.hl as i64);
+    let m_hh = _mm512_set1_epi64(t.hh as i64);
+
+    let l_lo = left.as_mut_ptr();
+    let l_hi = l_lo.add(half);
+    let r_lo = right.as_mut_ptr();
+    let r_hi = r_lo.add(half);
+
+    let mut off = 0usize;
+    while off < half {
+        let lv_lo = _mm512_loadu_si512(l_lo.add(off) as *const __m512i);
+        let lv_hi = _mm512_loadu_si512(l_hi.add(off) as *const __m512i);
+        let rv_lo = _mm512_loadu_si512(r_lo.add(off) as *const __m512i);
+        let rv_hi = _mm512_loadu_si512(r_hi.add(off) as *const __m512i);
+
+        let nl_lo = _mm512_ternarylogic_epi32::<0x96>(
+            lv_lo,
+            _mm512_gf2p8affine_epi64_epi8::<0>(rv_lo, m_ll),
+            _mm512_gf2p8affine_epi64_epi8::<0>(rv_hi, m_lh),
+        );
+        let nl_hi = _mm512_ternarylogic_epi32::<0x96>(
+            lv_hi,
+            _mm512_gf2p8affine_epi64_epi8::<0>(rv_lo, m_hl),
+            _mm512_gf2p8affine_epi64_epi8::<0>(rv_hi, m_hh),
+        );
+        _mm512_storeu_si512(l_lo.add(off) as *mut __m512i, nl_lo);
+        _mm512_storeu_si512(l_hi.add(off) as *mut __m512i, nl_hi);
+        _mm512_storeu_si512(r_lo.add(off) as *mut __m512i, _mm512_xor_si512(rv_lo, nl_lo));
+        _mm512_storeu_si512(r_hi.add(off) as *mut __m512i, _mm512_xor_si512(rv_hi, nl_hi));
+        off += 64;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512bw,gfni")]
+#[inline]
+unsafe fn lch_butterfly_inv_gfni(left: &mut [u8], right: &mut [u8], twiddle: u16) {
+    use std::arch::x86_64::{
+        __m512i, _mm512_gf2p8affine_epi64_epi8, _mm512_loadu_si512, _mm512_set1_epi64,
+        _mm512_storeu_si512, _mm512_ternarylogic_epi32, _mm512_xor_si512,
+    };
+    let len = left.len();
+    debug_assert_eq!(right.len(), len);
+    debug_assert_eq!(len % GFNI_PAIR_BYTES, 0);
+    let half = len / 2;
+    let t = GfniTable::from_coeff(twiddle);
+    let m_ll = _mm512_set1_epi64(t.ll as i64);
+    let m_lh = _mm512_set1_epi64(t.lh as i64);
+    let m_hl = _mm512_set1_epi64(t.hl as i64);
+    let m_hh = _mm512_set1_epi64(t.hh as i64);
+
+    let l_lo = left.as_mut_ptr();
+    let l_hi = l_lo.add(half);
+    let r_lo = right.as_mut_ptr();
+    let r_hi = r_lo.add(half);
+
+    let mut off = 0usize;
+    while off < half {
+        let lv_lo = _mm512_loadu_si512(l_lo.add(off) as *const __m512i);
+        let lv_hi = _mm512_loadu_si512(l_hi.add(off) as *const __m512i);
+        let rv_lo = _mm512_loadu_si512(r_lo.add(off) as *const __m512i);
+        let rv_hi = _mm512_loadu_si512(r_hi.add(off) as *const __m512i);
+
+        let nr_lo = _mm512_xor_si512(rv_lo, lv_lo);
+        let nr_hi = _mm512_xor_si512(rv_hi, lv_hi);
+        let nl_lo = _mm512_ternarylogic_epi32::<0x96>(
+            lv_lo,
+            _mm512_gf2p8affine_epi64_epi8::<0>(nr_lo, m_ll),
+            _mm512_gf2p8affine_epi64_epi8::<0>(nr_hi, m_lh),
+        );
+        let nl_hi = _mm512_ternarylogic_epi32::<0x96>(
+            lv_hi,
+            _mm512_gf2p8affine_epi64_epi8::<0>(nr_lo, m_hl),
+            _mm512_gf2p8affine_epi64_epi8::<0>(nr_hi, m_hh),
+        );
+        _mm512_storeu_si512(l_lo.add(off) as *mut __m512i, nl_lo);
+        _mm512_storeu_si512(l_hi.add(off) as *mut __m512i, nl_hi);
+        _mm512_storeu_si512(r_lo.add(off) as *mut __m512i, nr_lo);
+        _mm512_storeu_si512(r_hi.add(off) as *mut __m512i, nr_hi);
+        off += 64;
+    }
+}
+
+/// Contiguous `rows x band_padded` workspace avoiding per-term heap allocations.
+struct BandMatrix {
+    data: Vec<u8>,
+    stride: usize,
+}
+
+impl BandMatrix {
+    #[inline]
+    fn new(rows: usize, stride: usize) -> Self {
+        Self {
+            data: vec![0u8; rows * stride],
+            stride,
+        }
+    }
+
+    #[inline]
+    fn rows(&self) -> usize {
+        if self.stride == 0 {
+            0
+        } else {
+            self.data.len() / self.stride
+        }
+    }
+
+    #[inline]
+    fn clear_prefix(&mut self, rows: usize) {
+        self.data[..rows * self.stride].fill(0);
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> &[u8] {
+        let start = idx * self.stride;
+        &self.data[start..start + self.stride]
+    }
+
+    #[inline]
+    fn row_mut(&mut self, idx: usize) -> &mut [u8] {
+        let start = idx * self.stride;
+        &mut self.data[start..start + self.stride]
+    }
+
+    #[inline]
+    fn row_pair_mut(&mut self, i: usize, j: usize) -> (&mut [u8], &mut [u8]) {
+        debug_assert_ne!(i, j);
+        let s = self.stride;
+        if i < j {
+            let (lo, hi) = self.data.split_at_mut(j * s);
+            (&mut lo[i * s..(i + 1) * s], &mut hi[..s])
+        } else {
+            let (lo, hi) = self.data.split_at_mut(i * s);
+            (&mut hi[..s], &mut lo[j * s..(j + 1) * s])
+        }
+    }
+}
+
+#[inline]
+fn gf_mul(table: &GaloisTable, a: u16, b: u16) -> u16 {
+    if a == 0 || b == 0 {
+        return 0;
+    }
+    let mut sum = table.log[a as usize] as usize + table.log[b as usize] as usize;
+    if sum >= GF_LIMIT {
+        sum -= GF_LIMIT;
+    }
+    table.antilog[sum]
+}
+
+#[inline]
+fn gf_pow_log(table: &GaloisTable, base: u16, exp: u32) -> u16 {
+    if base == 0 {
+        return 0;
+    }
+    if exp == 0 {
+        return 1;
+    }
+    let log_b = table.log[base as usize] as u64;
+    table.antilog[((log_b * exp as u64) % GF_LIMIT as u64) as usize]
+}
+
+/// Cantor basis and CRT tables for GF(2^16) (`0x1100B`), built once per process.
+struct TransformTables {
+    /// Cantor basis elements `v_0..v_15` where `v_0 = 1` and `v_i^2 + v_i = v_{i-1}`.
+    cantor_basis: [u16; 16],
+    /// Evaluation points `omega[i] = sum_{b} bit_b(i) * v_b` for `i < 512`.
+    omega: [u16; 512],
+    /// Order-255 roots: `omega_255[p] = g^(32896 * p mod 65535)`.
+    omega_255: [u16; 255],
+    /// Order-257 roots: `omega_257[q] = g^(32640 * q mod 65535)`.
+    omega_257: [u16; 257],
+    /// Primitive root powers `3^k mod 257` and inverse exponents for Rader-257.
+    rader_pow3: [usize; 256],
+    rader_log3: [usize; 257],
+    /// Scalar LCH-512 evaluation of Rader-257 cyclic convolution kernel.
+    rader_257_kernel_eval: [u16; 512],
+}
+
+fn transform_tables() -> &'static TransformTables {
+    static TABLES: OnceLock<TransformTables> = OnceLock::new();
+    TABLES.get_or_init(build_transform_tables)
+}
+
+fn build_transform_tables() -> TransformTables {
+    let table = Galois16::table();
+
+    let mut sq_plus_self = [0u16; 16];
+    for bit in 0..16 {
+        let e = 1u16 << bit;
+        sq_plus_self[bit] = gf_mul(table, e, e) ^ e;
+    }
+
+    let solve_s = |rhs: u16| -> u16 {
+        let mut rows = [0u32; 16];
+        for col in 0..16 {
+            let y = sq_plus_self[col];
+            for row in 0..16 {
+                if (y >> row) & 1 != 0 {
+                    rows[row] |= 1u32 << col;
+                }
+            }
+        }
+        for row in 0..16 {
+            if (rhs >> row) & 1 != 0 {
+                rows[row] |= 1u32 << 16;
+            }
+        }
+        let mut pivot_cols = [usize::MAX; 16];
+        let mut r = 0usize;
+        for c in 0..16 {
+            if let Some(p) = (r..16).find(|&i| (rows[i] >> c) & 1 != 0) {
+                rows.swap(r, p);
+                for i in 0..16 {
+                    if i != r && (rows[i] >> c) & 1 != 0 {
+                        rows[i] ^= rows[r];
+                    }
+                }
+                pivot_cols[r] = c;
+                r += 1;
+            }
+        }
+        let mut sol = 0u16;
+        for i in 0..r {
+            let pc = pivot_cols[i];
+            if (rows[i] >> 16) & 1 != 0 {
+                sol |= 1u16 << pc;
+            }
+        }
+        sol
+    };
+
+    let mut cantor_basis = [0u16; 16];
+    cantor_basis[0] = 1;
+    for i in 1..16 {
+        let cand = solve_s(cantor_basis[i - 1]);
+        debug_assert_eq!(gf_mul(table, cand, cand) ^ cand, cantor_basis[i - 1]);
+        cantor_basis[i] = cand;
+    }
+
+    let mut omega = [0u16; 512];
+    for (idx, val) in omega.iter_mut().enumerate() {
+        let mut acc = 0u16;
+        for bit in 0..9 {
+            if (idx >> bit) & 1 != 0 {
+                acc ^= cantor_basis[bit];
+            }
+        }
+        *val = acc;
+    }
+
+    let mut omega_255 = [0u16; 255];
+    for (p, dst) in omega_255.iter_mut().enumerate() {
+        *dst = table.antilog[(p * 32896) % GF_LIMIT];
+    }
+
+    let mut omega_257 = [0u16; 257];
+    for (q, dst) in omega_257.iter_mut().enumerate() {
+        *dst = table.antilog[(q * 32640) % GF_LIMIT];
+    }
+
+    let mut rader_pow3 = [0usize; 256];
+    let mut rader_log3 = [0usize; 257];
+    let mut cur = 1usize;
+    for (k, slot) in rader_pow3.iter_mut().enumerate() {
+        *slot = cur;
+        rader_log3[cur] = k;
+        cur = (cur * 3) % 257;
+    }
+
+    let mut rader_b_mon = vec![0u16; 512];
+    for k in 0..256 {
+        rader_b_mon[k] = omega_257[rader_pow3[k]];
+    }
+    scalar_monomial_to_novel(&mut rader_b_mon);
+    scalar_lch_forward(&mut rader_b_mon, &omega, table);
+    let mut rader_257_kernel_eval = [0u16; 512];
+    rader_257_kernel_eval.copy_from_slice(&rader_b_mon);
+
+    TransformTables {
+        cantor_basis,
+        omega,
+        omega_255,
+        omega_257,
+        rader_pow3,
+        rader_log3,
+        rader_257_kernel_eval,
+    }
+}
+
+fn scalar_monomial_to_novel(coeffs: &mut [u16]) {
+    let n = coeffs.len();
+    debug_assert!(n.is_power_of_two());
+    let log_n = n.trailing_zeros() as usize;
+    for level in 0..log_n.saturating_sub(1) {
+        let elem_stride = 1usize << level;
+        let sub_len = n >> level;
+        for offset in 0..elem_stride {
+            let mut h = sub_len >> 2;
+            while h >= 1 {
+                let group_span = h << 2;
+                let mut g = 0usize;
+                while g < sub_len {
+                    for k in 0..h {
+                        let i1 = offset + (g + h + k) * elem_stride;
+                        let i2 = offset + (g + 2 * h + k) * elem_stride;
+                        let i3 = offset + (g + 3 * h + k) * elem_stride;
+                        coeffs[i2] ^= coeffs[i3];
+                        coeffs[i1] ^= coeffs[i2];
+                    }
+                    g += group_span;
+                }
+                h >>= 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+fn scalar_novel_to_monomial(coeffs: &mut [u16]) {
+    let n = coeffs.len();
+    debug_assert!(n.is_power_of_two());
+    let log_n = n.trailing_zeros() as usize;
+    for level in (0..log_n.saturating_sub(1)).rev() {
+        let elem_stride = 1usize << level;
+        let sub_len = n >> level;
+        for offset in 0..elem_stride {
+            let mut h = 1usize;
+            while h <= (sub_len >> 2) {
+                let group_span = h << 2;
+                let mut g = 0usize;
+                while g < sub_len {
+                    for k in 0..h {
+                        let i1 = offset + (g + h + k) * elem_stride;
+                        let i2 = offset + (g + 2 * h + k) * elem_stride;
+                        let i3 = offset + (g + 3 * h + k) * elem_stride;
+                        coeffs[i1] ^= coeffs[i2];
+                        coeffs[i2] ^= coeffs[i3];
+                    }
+                    g += group_span;
+                }
+                h <<= 1;
+            }
+        }
+    }
+}
+
+fn scalar_lch_forward(data: &mut [u16], omega: &[u16], table: &GaloisTable) {
+    let n = data.len();
+    debug_assert!(n.is_power_of_two());
+    let k = n.trailing_zeros() as usize;
+    for b in (0..k).rev() {
+        let stride = 1usize << b;
+        let mut start = 0usize;
+        while start < n {
+            let twiddle = omega[start >> b];
+            for i in 0..stride {
+                let r = data[start + stride + i];
+                let nl = data[start + i] ^ gf_mul(table, r, twiddle);
+                data[start + i] = nl;
+                data[start + stride + i] = r ^ nl;
+            }
+            start += stride << 1;
+        }
+    }
+}
+
+fn scalar_lch_inverse(data: &mut [u16], omega: &[u16], table: &GaloisTable) {
+    let n = data.len();
+    debug_assert!(n.is_power_of_two());
+    let k = n.trailing_zeros() as usize;
+    for b in 0..k {
+        let stride = 1usize << b;
+        let mut start = 0usize;
+        while start < n {
+            let twiddle = omega[start >> b];
+            for i in 0..stride {
+                let l = data[start + i];
+                let nr = data[start + stride + i] ^ l;
+                data[start + stride + i] = nr;
+                data[start + i] = l ^ gf_mul(table, nr, twiddle);
+            }
+            start += stride << 1;
+        }
+    }
+}
+
+fn band_monomial_to_novel(bands: &mut BandMatrix, count: usize, ops: BandSimd) {
+    debug_assert!(count.is_power_of_two());
+    let log_n = count.trailing_zeros() as usize;
+    for level in 0..log_n.saturating_sub(1) {
+        let elem_stride = 1usize << level;
+        let sub_len = count >> level;
+        for offset in 0..elem_stride {
+            let mut h = sub_len >> 2;
+            while h >= 1 {
+                let group_span = h << 2;
+                let mut g = 0usize;
+                while g < sub_len {
+                    for k in 0..h {
+                        let i1 = offset + (g + h + k) * elem_stride;
+                        let i2 = offset + (g + 2 * h + k) * elem_stride;
+                        let i3 = offset + (g + 3 * h + k) * elem_stride;
+                        let (r2, r3) = bands.row_pair_mut(i2, i3);
+                        ops.xor_into(r3, r2);
+                        let (r1, r2) = bands.row_pair_mut(i1, i2);
+                        ops.xor_into(r2, r1);
+                    }
+                    g += group_span;
+                }
+                h >>= 1;
+            }
+        }
+    }
+}
+
+fn band_novel_to_monomial(bands: &mut BandMatrix, count: usize, ops: BandSimd) {
+    debug_assert!(count.is_power_of_two());
+    let log_n = count.trailing_zeros() as usize;
+    for level in (0..log_n.saturating_sub(1)).rev() {
+        let elem_stride = 1usize << level;
+        let sub_len = count >> level;
+        for offset in 0..elem_stride {
+            let mut h = 1usize;
+            while h <= (sub_len >> 2) {
+                let group_span = h << 2;
+                let mut g = 0usize;
+                while g < sub_len {
+                    for k in 0..h {
+                        let i1 = offset + (g + h + k) * elem_stride;
+                        let i2 = offset + (g + 2 * h + k) * elem_stride;
+                        let i3 = offset + (g + 3 * h + k) * elem_stride;
+                        let (r1, r2) = bands.row_pair_mut(i1, i2);
+                        ops.xor_into(r2, r1);
+                        let (r2, r3) = bands.row_pair_mut(i2, i3);
+                        ops.xor_into(r3, r2);
+                    }
+                    g += group_span;
+                }
+                h <<= 1;
+            }
+        }
+    }
+}
+
+fn band_lch_forward(bands: &mut BandMatrix, count: usize, omega: &[u16], ops: BandSimd) {
+    debug_assert!(count.is_power_of_two());
+    debug_assert!(count <= omega.len());
+    let k = count.trailing_zeros() as usize;
+    let stride_bytes = bands.stride;
+    for b in (0..k).rev() {
+        let span = 1usize << b;
+        let byte_span = span * stride_bytes;
+        let mut start = 0usize;
+        while start < count {
+            let twiddle = omega[start >> b];
+            let base_byte = start * stride_bytes;
+            let (left_slice, right_slice) =
+                bands.data[base_byte..base_byte + 2 * byte_span].split_at_mut(byte_span);
+            for i in 0..span {
+                let off = i * stride_bytes;
+                ops.lch_butterfly_fwd(
+                    &mut left_slice[off..off + stride_bytes],
+                    &mut right_slice[off..off + stride_bytes],
+                    twiddle,
+                );
+            }
+            start += span << 1;
+        }
+    }
+}
+
+fn band_lch_inverse(bands: &mut BandMatrix, count: usize, omega: &[u16], ops: BandSimd) {
+    debug_assert!(count.is_power_of_two());
+    debug_assert!(count <= omega.len());
+    let k = count.trailing_zeros() as usize;
+    let stride_bytes = bands.stride;
+    for b in 0..k {
+        let span = 1usize << b;
+        let byte_span = span * stride_bytes;
+        let mut start = 0usize;
+        while start < count {
+            let twiddle = omega[start >> b];
+            let base_byte = start * stride_bytes;
+            let (left_slice, right_slice) =
+                bands.data[base_byte..base_byte + 2 * byte_span].split_at_mut(byte_span);
+            for i in 0..span {
+                let off = i * stride_bytes;
+                ops.lch_butterfly_inv(
+                    &mut left_slice[off..off + stride_bytes],
+                    &mut right_slice[off..off + stride_bytes],
+                    twiddle,
+                );
+            }
+            start += span << 1;
+        }
+    }
+}
+
+/// Multiply band polynomial `a[0..a_len]` by scalar polynomial `b_scalar[0..b_len]`
+/// and XOR-accumulate into `dst[dst_row_off .. dst_row_off + dst_limit]`.
+#[allow(clippy::too_many_arguments)]
+fn band_poly_mul_scalar_acc(
+    a: &BandMatrix,
+    a_start: usize,
+    a_len: usize,
+    b_scalar: &[u16],
+    dst: &mut BandMatrix,
+    dst_start: usize,
+    dst_limit: usize,
+    scratch: &mut BandMatrix,
+    tables: &TransformTables,
+    ops: BandSimd,
+    gf_table: &GaloisTable,
+) {
+    let a_len = a_len.min(dst_limit);
+    let b_len = b_scalar.len().min(dst_limit);
+    if a_len == 0 || b_len == 0 || dst_limit == 0 {
+        return;
+    }
+
+    if a_len.min(b_len) < 16 || dst_limit < 24 {
+        for i in 0..a_len {
+            let a_row = a.row(a_start + i);
+            let max_j = (dst_limit - i).min(b_len);
+            for (j, &c) in b_scalar[..max_j].iter().enumerate() {
+                ops.mul_add(a_row, c, dst.row_mut(dst_start + i + j));
+            }
+        }
+        return;
+    }
+
+    let prod_len = (a_len + b_len - 1).min(dst_limit);
+    let fft_len = (a_len + b_len - 1).next_power_of_two();
+    if fft_len <= 512 {
+        let band_stride = a.stride;
+        if scratch.rows() <= fft_len {
+            *scratch = BandMatrix::new(fft_len + 1, band_stride);
+        } else {
+            scratch.clear_prefix(fft_len);
+        }
+        let copy_bytes = a_len * band_stride;
+        let src_start = a_start * band_stride;
+        scratch.data[..copy_bytes].copy_from_slice(&a.data[src_start..src_start + copy_bytes]);
+
+        band_monomial_to_novel(scratch, fft_len, ops);
+        band_lch_forward(scratch, fft_len, &tables.omega, ops);
+
+        let mut b_eval = [0u16; 512];
+        b_eval[..b_len].copy_from_slice(&b_scalar[..b_len]);
+        scalar_monomial_to_novel(&mut b_eval[..fft_len]);
+        scalar_lch_forward(&mut b_eval[..fft_len], &tables.omega, gf_table);
+
+        for (i, &c) in b_eval[..fft_len].iter().enumerate() {
+            if c == 0 {
+                scratch.row_mut(i).fill(0);
+            } else if c != 1 {
+                let (row_i, tmp_row) = scratch.row_pair_mut(i, fft_len);
+                tmp_row.fill(0);
+                ops.mul_add(row_i, c, tmp_row);
+                row_i.swap_with_slice(tmp_row);
+            }
+        }
+
+        band_lch_inverse(scratch, fft_len, &tables.omega, ops);
+        band_novel_to_monomial(scratch, fft_len, ops);
+        for k in 0..prod_len {
+            ops.xor_into(scratch.row(k), dst.row_mut(dst_start + k));
+        }
+        return;
+    }
+
+    let half = fft_len >> 1;
+    let a0_len = a_len.min(half);
+    let a1_len = a_len.saturating_sub(half);
+    let b0 = &b_scalar[..b_len.min(half)];
+    let b1 = if b_len > half { &b_scalar[half..b_len] } else { &[] };
+
+    band_poly_mul_scalar_acc(
+        a,
+        a_start,
+        a0_len,
+        b0,
+        dst,
+        dst_start,
+        dst_limit,
+        scratch,
+        tables,
+        ops,
+        gf_table,
+    );
+    if a1_len > 0 && dst_limit > half {
+        band_poly_mul_scalar_acc(
+            a,
+            a_start + half,
+            a1_len,
+            b0,
+            dst,
+            dst_start + half,
+            dst_limit - half,
+            scratch,
+            tables,
+            ops,
+            gf_table,
+        );
+    }
+    if !b1.is_empty() && dst_limit > half {
+        band_poly_mul_scalar_acc(
+            a,
+            a_start,
+            a0_len,
+            b1,
+            dst,
+            dst_start + half,
+            dst_limit - half,
+            scratch,
+            tables,
+            ops,
+            gf_table,
+        );
+    }
+    if a1_len > 0 && !b1.is_empty() && dst_limit > half * 2 {
+        band_poly_mul_scalar_acc(
+            a,
+            a_start + half,
+            a1_len,
+            b1,
+            dst,
+            dst_start + half * 2,
+            dst_limit - half * 2,
+            scratch,
+            tables,
+            ops,
+            gf_table,
+        );
+    }
+}
+
+fn scalar_poly_mul_trunc(a: &[u16], b: &[u16], max_len: usize, table: &GaloisTable) -> Vec<u16> {
+    let out_len = (a.len() + b.len() - 1).min(max_len);
+    let mut out = vec![0u16; out_len];
+    for (i, &av) in a.iter().enumerate() {
+        if av == 0 {
+            continue;
+        }
+        let max_j = (out_len - i).min(b.len());
+        for (j, &bv) in b[..max_j].iter().enumerate() {
+            if bv != 0 {
+                out[i + j] ^= gf_mul(table, av, bv);
+            }
+        }
+    }
+    out
+}
+
+fn scalar_poly_inv_trunc(q: &[u16], max_len: usize, table: &GaloisTable) -> Vec<u16> {
+    debug_assert_eq!(q[0], 1);
+    let mut inv = vec![0u16; max_len];
+    inv[0] = 1;
+    let q_limit = q.len().min(max_len);
+    for i in 1..max_len {
+        let mut acc = 0u16;
+        let k_max = i.min(q_limit - 1);
+        for k in 1..=k_max {
+            let qk = q[k];
+            if qk != 0 {
+                acc ^= gf_mul(table, qk, inv[i - k]);
+            }
+        }
+        inv[i] = acc;
+    }
+    inv
+}
+
+struct ScalarTreeStep {
+    left_len: usize,
+    right_len: usize,
+}
+
+/// Precomputed scalar denominators and merge plan across all binary tree merges.
+struct PowerSumPrecompute {
+    leaf_scales: Vec<u16>,
+    active_bases: Vec<u16>,
+    dens: Vec<Vec<u16>>,
+    inv_q: Vec<u16>,
+    merge_steps: Vec<(usize, usize, ScalarTreeStep)>,
+    final_pairs: Vec<(usize, usize, usize)>,
+}
+
+fn precompute_power_sum(active_bases: &[u16], first_exp: u16, m: usize) -> PowerSumPrecompute {
+    let gf_table = Galois16::table();
+    let leaf_scales: Vec<u16> = if first_exp == 0 {
+        Vec::new()
+    } else {
+        active_bases
+            .iter()
+            .map(|&b| gf_pow_log(gf_table, b, first_exp as u32))
+            .collect()
+    };
+
+    // Simulate stack push/pop order deterministically to precompute every scalar `den` once.
+    let mut dens: Vec<Vec<u16>> = Vec::with_capacity(active_bases.len().saturating_mul(2));
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut merge_steps = Vec::with_capacity(active_bases.len());
+
+    for (idx, &base) in active_bases.iter().enumerate() {
+        let den_idx = dens.len();
+        dens.push(if m > 1 { vec![1, base] } else { vec![1] });
+        let mut cur_den = den_idx;
+        let mut cur_level = 0usize;
+        while let Some((top_level, _)) = stack.last() {
+            if *top_level != cur_level {
+                break;
+            }
+            let (_, left_den) = stack.pop().expect("non-empty stack");
+            let merged_den = scalar_poly_mul_trunc(&dens[left_den], &dens[cur_den], m + 1, gf_table);
+            let out_den = dens.len();
+            let step = ScalarTreeStep {
+                left_len: left_den,
+                right_len: cur_den,
+            };
+            dens.push(merged_den);
+            merge_steps.push((idx, out_den, step));
+            cur_den = out_den;
+            cur_level += 1;
+        }
+        stack.push((cur_level, cur_den));
+    }
+
+    let mut final_pairs = Vec::new();
+    while stack.len() > 1 {
+        let (_, r_den) = stack.pop().expect("right");
+        let (_, l_den) = stack.pop().expect("left");
+        let merged_den = scalar_poly_mul_trunc(&dens[l_den], &dens[r_den], m + 1, gf_table);
+        let out_den = dens.len();
+        dens.push(merged_den);
+        final_pairs.push((l_den, r_den, out_den));
+        stack.push((0, out_den));
+    }
+
+    let (_, root_den_idx) = stack.pop().expect("root");
+    let inv_q = scalar_poly_inv_trunc(&dens[root_den_idx], m, gf_table);
+
+    PowerSumPrecompute {
+        leaf_scales,
+        active_bases: active_bases.to_vec(),
+        dens,
+        inv_q,
+        merge_steps,
+        final_pairs,
+    }
+}
+
+#[inline]
+fn est_poly_mul_cost(deg: usize) -> usize {
+    if deg <= 1 {
+        1
+    } else if deg < 16 {
+        deg * deg
+    } else {
+        let n = (2 * deg).next_power_of_two().min(512);
+        let log_n = n.trailing_zeros() as usize;
+        n * (log_n + 1)
+    }
+}
+
+fn est_power_sum_tree_folds(source_count: usize, out_count: usize) -> usize {
+    let mut total = source_count;
+    let mut nodes = source_count;
+    let mut deg = 1usize;
+    while nodes > 1 {
+        let pairs = nodes / 2;
+        let out_deg = (deg * 2).min(out_count);
+        total += pairs * 2 * est_poly_mul_cost(out_deg.min(deg * 2));
+        nodes = nodes.div_ceil(2);
+        deg = out_deg;
+    }
+    total + est_poly_mul_cost(out_count)
+}
+
+fn est_crt_255x257_folds(source_count: usize, exponents: &[u16]) -> (usize, bool) {
+    let mut p_seen = [false; 255];
+    let mut q_seen = [false; 257];
+    let mut p_cnt = 0usize;
+    let mut q_cnt = 0usize;
+    for &e in exponents {
+        let p = (e as usize) % 255;
+        if !p_seen[p] {
+            p_seen[p] = true;
+            p_cnt += 1;
+        }
+        let q = (e as usize) % 257;
+        if !q_seen[q] {
+            q_seen[q] = true;
+            q_cnt += 1;
+        }
+    }
+    let active_u = source_count.min(128);
+    let active_v = source_count.min(256);
+
+    let avg_kv = source_count.div_ceil(active_v.max(1));
+    let per_v = (avg_kv * p_cnt).min(1760);
+    let cost_a = active_v * per_v + active_v * exponents.len();
+
+    let avg_mu = source_count.div_ceil(active_u.max(1));
+    let per_u = (avg_mu * q_cnt).min(4800);
+    let stage2_direct = active_u * exponents.len();
+    let stage2_255 = q_cnt * 1760;
+    let cost_b = active_u * per_u + stage2_direct.min(stage2_255);
+
+    if cost_a <= cost_b {
+        (cost_a, false)
+    } else {
+        (cost_b, true)
+    }
+}
+
+/// Choose the lowest-cost Reed-Solomon evaluation strategy for `(source_count, exponents)`.
+pub(crate) fn choose_eval_plan(source_count: usize, exponents: &[u16]) -> EvalPlan {
+    let m = exponents.len();
+    if source_count < 512 || m < 64 {
+        return EvalPlan::Dense;
+    }
+
+    let dense_cost = source_count.saturating_mul(m);
+    let is_contiguous = exponents
+        .windows(2)
+        .all(|w| w[1] == w[0].wrapping_add(1))
+        && (exponents[0] as usize + m) <= 65535;
+
+    let tree_cost = if is_contiguous {
+        est_power_sum_tree_folds(source_count, m)
+    } else {
+        usize::MAX
+    };
+    let (crt_cost, _) = est_crt_255x257_folds(source_count, exponents);
+
+    let (best_plan, best_cost) = if tree_cost <= crt_cost {
+        (
+            EvalPlan::PowerSumTree {
+                first_exp: exponents[0],
+                count: m,
+            },
+            tree_cost,
+        )
+    } else {
+        (EvalPlan::Crt255x257, crt_cost)
+    };
+
+    if best_cost.saturating_mul(9) <= dense_cost.saturating_mul(5) {
+        best_plan
+    } else {
+        EvalPlan::Dense
+    }
+}
+
+/// Compute `out[r] = sum_{s in source_indices} base_values[s]^exponents[r] * input_slices[idx]`
+/// using the selected transform plan, parallelized across cache-resident strips when enabled.
+pub(crate) fn eval_vandermonde_transform(
+    base_values: &[u16],
+    source_indices: &[usize],
+    input_slices: &[&[u8]],
+    exponents: &[u16],
+    output_slices: &mut [&mut [u8]],
+    plan: EvalPlan,
+) {
+    debug_assert_eq!(source_indices.len(), input_slices.len());
+    debug_assert_eq!(exponents.len(), output_slices.len());
+    if source_indices.is_empty() || exponents.is_empty() {
+        return;
+    }
+    let slice_len = output_slices[0].len();
+    if slice_len == 0 {
+        return;
+    }
+    for s in input_slices {
+        debug_assert_eq!(s.len(), slice_len);
+    }
+    for o in output_slices.iter() {
+        debug_assert_eq!(o.len(), slice_len);
+    }
+
+    let ops = BandSimd::detect();
+    let tables = transform_tables();
+    let gf_table = Galois16::table();
+    let active_bases: Vec<u16> = source_indices.iter().map(|&idx| base_values[idx]).collect();
+    let num_strips = slice_len.div_ceil(STRIP_BYTES);
+
+    match plan {
+        EvalPlan::PowerSumTree { first_exp, count } => {
+            debug_assert_eq!(count, exponents.len());
+            let pre = precompute_power_sum(&active_bases, first_exp, count);
+            if num_strips > 1 && rayon::current_num_threads() > 1 {
+                let mut strip_outputs: Vec<Vec<Vec<u8>>> = (0..num_strips)
+                    .into_par_iter()
+                    .map(|strip_idx| {
+                        let strip_off = strip_idx * STRIP_BYTES;
+                        let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                        let band_padded = ops.padded_bytes(strip_len);
+                        let out_bands = eval_strip_power_sum_tree(
+                            &pre,
+                            input_slices,
+                            strip_off,
+                            strip_len,
+                            band_padded,
+                            count,
+                            tables,
+                            ops,
+                            gf_table,
+                        );
+                        finish_strip_outputs(ops, &out_bands, count, strip_len)
+                    })
+                    .collect();
+
+                for (strip_idx, strip_res) in strip_outputs.drain(..).enumerate() {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                    for (out_slice, raw) in output_slices.iter_mut().zip(strip_res.iter()) {
+                        out_slice[strip_off..strip_off + strip_len].copy_from_slice(raw);
+                    }
+                }
+            } else {
+                for strip_idx in 0..num_strips {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                    let band_padded = ops.padded_bytes(strip_len);
+                    let out_bands = eval_strip_power_sum_tree(
+                        &pre,
+                        input_slices,
+                        strip_off,
+                        strip_len,
+                        band_padded,
+                        count,
+                        tables,
+                        ops,
+                        gf_table,
+                    );
+                    for (r, out_slice) in output_slices.iter_mut().enumerate() {
+                        ops.finish_band(
+                            out_bands.row(r),
+                            &mut out_slice[strip_off..strip_off + strip_len],
+                        );
+                    }
+                }
+            }
+        }
+        EvalPlan::Crt255x257 => {
+            let pre_crt = CrtPrecompute::new(&active_bases, exponents, gf_table);
+            if num_strips > 1 && rayon::current_num_threads() > 1 {
+                let mut strip_outputs: Vec<Vec<Vec<u8>>> = (0..num_strips)
+                    .into_par_iter()
+                    .map(|strip_idx| {
+                        let strip_off = strip_idx * STRIP_BYTES;
+                        let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                        let band_padded = ops.padded_bytes(strip_len);
+                        let out_bands = eval_strip_crt_255x257(
+                            &pre_crt,
+                            input_slices,
+                            strip_off,
+                            strip_len,
+                            band_padded,
+                            exponents,
+                            tables,
+                            ops,
+                            gf_table,
+                        );
+                        finish_strip_outputs(ops, &out_bands, exponents.len(), strip_len)
+                    })
+                    .collect();
+
+                for (strip_idx, strip_res) in strip_outputs.drain(..).enumerate() {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                    for (out_slice, raw) in output_slices.iter_mut().zip(strip_res.iter()) {
+                        out_slice[strip_off..strip_off + strip_len].copy_from_slice(raw);
+                    }
+                }
+            } else {
+                for strip_idx in 0..num_strips {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (slice_len - strip_off).min(STRIP_BYTES);
+                    let band_padded = ops.padded_bytes(strip_len);
+                    let out_bands = eval_strip_crt_255x257(
+                        &pre_crt,
+                        input_slices,
+                        strip_off,
+                        strip_len,
+                        band_padded,
+                        exponents,
+                        tables,
+                        ops,
+                        gf_table,
+                    );
+                    for (r, out_slice) in output_slices.iter_mut().enumerate() {
+                        ops.finish_band(
+                            out_bands.row(r),
+                            &mut out_slice[strip_off..strip_off + strip_len],
+                        );
+                    }
+                }
+            }
+        }
+        EvalPlan::Dense => unreachable!("Dense plan should not call eval_vandermonde_transform"),
+    }
+}
+
+fn finish_strip_outputs(
+    ops: BandSimd,
+    out_bands: &BandMatrix,
+    m: usize,
+    strip_len: usize,
+) -> Vec<Vec<u8>> {
+    let mut out = vec![vec![0u8; strip_len]; m];
+    for (r, dst) in out.iter_mut().enumerate() {
+        ops.finish_band(out_bands.row(r), dst);
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_strip_power_sum_tree(
+    pre: &PowerSumPrecompute,
+    input_slices: &[&[u8]],
+    strip_off: usize,
+    strip_len: usize,
+    band_padded: usize,
+    m: usize,
+    tables: &TransformTables,
+    ops: BandSimd,
+    gf_table: &GaloisTable,
+) -> BandMatrix {
+    let mut scratch = BandMatrix::new(0, band_padded);
+    let mut stack: Vec<(usize, BandMatrix, usize)> = Vec::new();
+    let mut tmp_in = vec![0u8; band_padded];
+    let mut step_cursor = 0usize;
+
+    for (idx, src_slice) in input_slices.iter().enumerate() {
+        let mut leaf_band = BandMatrix::new(1, band_padded);
+        if pre.leaf_scales.is_empty() {
+            ops.prepare_band(&src_slice[strip_off..strip_off + strip_len], leaf_band.row_mut(0));
+        } else {
+            ops.prepare_band(&src_slice[strip_off..strip_off + strip_len], &mut tmp_in);
+            ops.mul_add(&tmp_in, pre.leaf_scales[idx], leaf_band.row_mut(0));
+        }
+        let _ = pre.active_bases[idx];
+        let mut cur_num = leaf_band;
+        let mut cur_level = 0usize;
+        let mut cur_den_idx = if step_cursor < pre.merge_steps.len() && pre.merge_steps[step_cursor].0 == idx {
+            pre.merge_steps[step_cursor].2.right_len
+        } else if let Some((_, _r, _)) = pre.final_pairs.first() {
+            idx
+        } else {
+            0
+        };
+        let _ = cur_den_idx;
+
+        while step_cursor < pre.merge_steps.len() && pre.merge_steps[step_cursor].0 == idx {
+            let (_, out_den, ref step) = pre.merge_steps[step_cursor];
+            step_cursor += 1;
+            let (_, left_num, _) = stack.pop().expect("left stack item");
+            let l_den = &pre.dens[step.left_len];
+            let r_den = &pre.dens[step.right_len];
+            let num_len = (left_num.rows() + r_den.len() - 1)
+                .max(cur_num.rows() + l_den.len() - 1)
+                .min(m);
+            let mut merged = BandMatrix::new(num_len, band_padded);
+            band_poly_mul_scalar_acc(
+                &left_num,
+                0,
+                left_num.rows(),
+                r_den,
+                &mut merged,
+                0,
+                num_len,
+                &mut scratch,
+                tables,
+                ops,
+                gf_table,
+            );
+            band_poly_mul_scalar_acc(
+                &cur_num,
+                0,
+                cur_num.rows(),
+                l_den,
+                &mut merged,
+                0,
+                num_len,
+                &mut scratch,
+                tables,
+                ops,
+                gf_table,
+            );
+            cur_num = merged;
+            cur_den_idx = out_den;
+            cur_level += 1;
+        }
+        stack.push((cur_level, cur_num, cur_den_idx));
+    }
+
+    for &(l_den_idx, r_den_idx, out_den_idx) in &pre.final_pairs {
+        let (_, right_num, _) = stack.pop().expect("right");
+        let (_, left_num, _) = stack.pop().expect("left");
+        let l_den = &pre.dens[l_den_idx];
+        let r_den = &pre.dens[r_den_idx];
+        let num_len = (left_num.rows() + r_den.len() - 1)
+            .max(right_num.rows() + l_den.len() - 1)
+            .min(m);
+        let mut merged = BandMatrix::new(num_len, band_padded);
+        band_poly_mul_scalar_acc(
+            &left_num,
+            0,
+            left_num.rows(),
+            r_den,
+            &mut merged,
+            0,
+            num_len,
+            &mut scratch,
+            tables,
+            ops,
+            gf_table,
+        );
+        band_poly_mul_scalar_acc(
+            &right_num,
+            0,
+            right_num.rows(),
+            l_den,
+            &mut merged,
+            0,
+            num_len,
+            &mut scratch,
+            tables,
+            ops,
+            gf_table,
+        );
+        stack.push((0, merged, out_den_idx));
+    }
+    let (_, root_num, _) = stack.pop().expect("root node");
+
+    let mut out_bands = BandMatrix::new(m, band_padded);
+    band_poly_mul_scalar_acc(
+        &root_num,
+        0,
+        root_num.rows(),
+        &pre.inv_q,
+        &mut out_bands,
+        0,
+        m,
+        &mut scratch,
+        tables,
+        ops,
+        gf_table,
+    );
+    out_bands
+}
+
+struct CrtPrecompute {
+    prefer_u_outer: bool,
+    by_v: Vec<Vec<(usize, usize)>>,
+    by_u: Vec<Vec<(usize, usize)>>,
+    unique_p: Vec<usize>,
+    unique_q: Vec<usize>,
+    exp_pq: Vec<(usize, usize)>,
+}
+
+impl CrtPrecompute {
+    fn new(active_bases: &[u16], exponents: &[u16], gf_table: &GaloisTable) -> Self {
+        let (_, prefer_u_outer) = est_crt_255x257_folds(active_bases.len(), exponents);
+        let mut p_seen = [false; 255];
+        let mut q_seen = [false; 257];
+        let mut unique_p = Vec::with_capacity(255);
+        let mut unique_q = Vec::with_capacity(257);
+        let mut exp_pq = Vec::with_capacity(exponents.len());
+
+        for &e in exponents {
+            let p = (e as usize) % 255;
+            let q = (e as usize) % 257;
+            if !p_seen[p] {
+                p_seen[p] = true;
+                unique_p.push(p);
+            }
+            if !q_seen[q] {
+                q_seen[q] = true;
+                unique_q.push(q);
+            }
+            exp_pq.push((p, q));
+        }
+
+        let (by_v, by_u) = if !prefer_u_outer {
+            let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 257];
+            for (src_pos, &base) in active_bases.iter().enumerate() {
+                let l = gf_table.log[base as usize] as usize;
+                groups[l % 257].push((l % 255, src_pos));
+            }
+            (groups, Vec::new())
+        } else {
+            let mut groups: Vec<Vec<(usize, usize)>> = vec![Vec::new(); 255];
+            for (src_pos, &base) in active_bases.iter().enumerate() {
+                let l = gf_table.log[base as usize] as usize;
+                groups[l % 255].push((l % 257, src_pos));
+            }
+            (Vec::new(), groups)
+        };
+
+        Self {
+            prefer_u_outer,
+            by_v,
+            by_u,
+            unique_p,
+            unique_q,
+            exp_pq,
+        }
+    }
+}
+
+fn rader_257_transform(
+    x: &BandMatrix,
+    present_v: &[usize],
+    out_q: &mut BandMatrix,
+    scratch: &mut BandMatrix,
+    band_padded: usize,
+    tables: &TransformTables,
+    ops: BandSimd,
+) {
+    debug_assert_eq!(out_q.rows(), 257);
+    out_q.clear_prefix(257);
+
+    if scratch.rows() < 513 {
+        *scratch = BandMatrix::new(513, band_padded);
+    } else {
+        scratch.clear_prefix(512);
+    }
+
+    for &v in present_v {
+        ops.xor_into(x.row(v), out_q.row_mut(0));
+        if v != 0 {
+            let neg_i = (256 - tables.rader_log3[v]) & 255;
+            ops.xor_into(x.row(v), scratch.row_mut(neg_i));
+        }
+    }
+
+    band_monomial_to_novel(scratch, 512, ops);
+    band_lch_forward(scratch, 512, &tables.omega, ops);
+
+    for (i, &k_val) in tables.rader_257_kernel_eval.iter().enumerate() {
+        if k_val == 0 {
+            scratch.row_mut(i).fill(0);
+        } else if k_val != 1 {
+            let (row_i, tmp_row) = scratch.row_pair_mut(i, 512);
+            tmp_row.fill(0);
+            ops.mul_add(row_i, k_val, tmp_row);
+            row_i.swap_with_slice(tmp_row);
+        }
+    }
+
+    band_lch_inverse(scratch, 512, &tables.omega, ops);
+    band_novel_to_monomial(scratch, 512, ops);
+
+    let has_v0 = present_v.contains(&0);
+    for (j, &q) in tables.rader_pow3.iter().enumerate() {
+        ops.xor_into(scratch.row(j), out_q.row_mut(q));
+        ops.xor_into(scratch.row(j + 256), out_q.row_mut(q));
+        if has_v0 {
+            ops.xor_into(x.row(0), out_q.row_mut(q));
+        }
+    }
+}
+
+fn dft_255_crt(
+    x: &BandMatrix,
+    present_u: &[usize],
+    out_p: &mut BandMatrix,
+    tmp: &mut BandMatrix,
+    tables: &TransformTables,
+    ops: BandSimd,
+) {
+    debug_assert_eq!(out_p.rows(), 255);
+    debug_assert!(tmp.rows() >= 255);
+    tmp.clear_prefix(255);
+    out_p.clear_prefix(255);
+
+    let z3_1 = tables.omega_255[85];
+    let z3_2 = tables.omega_255[170];
+    let z5 = [
+        1u16,
+        tables.omega_255[51],
+        tables.omega_255[102],
+        tables.omega_255[153],
+        tables.omega_255[204],
+    ];
+    let z17: [u16; 17] = std::array::from_fn(|k| tables.omega_255[(k * 120) % 255]);
+
+    let mut active_5_17 = [[false; 17]; 5];
+    let mut active_17 = [false; 17];
+    for &u in present_u {
+        let u3 = u % 3;
+        let u5 = u % 5;
+        let u17 = u % 17;
+        active_5_17[u5][u17] = true;
+        active_17[u17] = true;
+        let slot = (u3 * 5 + u5) * 17 + u17;
+        ops.xor_into(x.row(u), out_p.row_mut(slot));
+    }
+
+    for (u5, row5) in active_5_17.iter().enumerate() {
+        for (u17, &is_act) in row5.iter().enumerate() {
+            if !is_act {
+                continue;
+            }
+            let s0 = u5 * 17 + u17;
+            let s1 = (5 + u5) * 17 + u17;
+            let s2 = (10 + u5) * 17 + u17;
+            ops.xor_into(out_p.row(s0), tmp.row_mut(s0));
+            ops.xor_into(out_p.row(s1), tmp.row_mut(s0));
+            ops.xor_into(out_p.row(s2), tmp.row_mut(s0));
+
+            ops.xor_into(out_p.row(s0), tmp.row_mut(s1));
+            ops.mul_add(out_p.row(s1), z3_1, tmp.row_mut(s1));
+            ops.mul_add(out_p.row(s2), z3_2, tmp.row_mut(s1));
+
+            ops.xor_into(out_p.row(s0), tmp.row_mut(s2));
+            ops.mul_add(out_p.row(s1), z3_2, tmp.row_mut(s2));
+            ops.mul_add(out_p.row(s2), z3_1, tmp.row_mut(s2));
+        }
+    }
+
+    out_p.clear_prefix(255);
+    for (u17, &col_act) in active_17.iter().enumerate() {
+        if !col_act {
+            continue;
+        }
+        for p3 in 0..3 {
+            let base = p3 * 5 * 17 + u17;
+            for (u5, row5) in active_5_17.iter().enumerate() {
+                if !row5[u17] {
+                    continue;
+                }
+                let src = tmp.row(base + u5 * 17);
+                for (p5, _) in (0..5).enumerate() {
+                    let c = z5[(u5 * p5) % 5];
+                    ops.mul_add(src, c, out_p.row_mut(base + p5 * 17));
+                }
+            }
+        }
+    }
+
+    tmp.clear_prefix(255);
+    for p3 in 0..3 {
+        for p5 in 0..5 {
+            let base = (p3 * 5 + p5) * 17;
+            for (u17, &col_act) in active_17.iter().enumerate() {
+                if !col_act {
+                    continue;
+                }
+                let src = out_p.row(base + u17);
+                for (p17, _) in (0..17).enumerate() {
+                    let c = z17[(u17 * p17) % 17];
+                    ops.mul_add(src, c, tmp.row_mut(base + p17));
+                }
+            }
+        }
+    }
+
+    for p in 0..255 {
+        let slot = ((p % 3) * 5 + (p % 5)) * 17 + (p % 17);
+        out_p.row_mut(p).copy_from_slice(tmp.row(slot));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn eval_strip_crt_255x257(
+    pre: &CrtPrecompute,
+    input_slices: &[&[u8]],
+    strip_off: usize,
+    strip_len: usize,
+    band_padded: usize,
+    exponents: &[u16],
+    tables: &TransformTables,
+    ops: BandSimd,
+    _gf_table: &GaloisTable,
+) -> BandMatrix {
+    let m = exponents.len();
+    let mut out_bands = BandMatrix::new(m, band_padded);
+    let mut tmp_band = vec![0u8; band_padded];
+    let mut scratch = BandMatrix::new(0, band_padded);
+
+    if !pre.prefer_u_outer {
+        let mut x_255 = BandMatrix::new(255, band_padded);
+        let mut f_255 = BandMatrix::new(255, band_padded);
+        let mut dft_tmp = BandMatrix::new(255, band_padded);
+        let mut present_u = Vec::with_capacity(255);
+
+        for (v, group) in pre.by_v.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            present_u.clear();
+            x_255.clear_prefix(255);
+            for &(u, src_pos) in group {
+                ops.prepare_band(
+                    &input_slices[src_pos][strip_off..strip_off + strip_len],
+                    &mut tmp_band,
+                );
+                ops.xor_into(&tmp_band, x_255.row_mut(u));
+                present_u.push(u);
+            }
+            present_u.sort_unstable();
+            present_u.dedup();
+
+            if present_u.len() * pre.unique_p.len() <= 1760 {
+                for &p in &pre.unique_p {
+                    let dst = f_255.row_mut(p);
+                    dst.fill(0);
+                    for &u in &present_u {
+                        let c = tables.omega_255[(u * p) % 255];
+                        ops.mul_add(x_255.row(u), c, dst);
+                    }
+                }
+            } else {
+                dft_255_crt(&x_255, &present_u, &mut f_255, &mut dft_tmp, tables, ops);
+            }
+
+            for (r, &(p, q)) in pre.exp_pq.iter().enumerate() {
+                let c = tables.omega_257[(v * q) % 257];
+                ops.mul_add(f_255.row(p), c, out_bands.row_mut(r));
+            }
+        }
+    } else {
+        let mut x_257 = BandMatrix::new(257, band_padded);
+        let mut y_257 = BandMatrix::new(257, band_padded);
+        let mut present_v = Vec::with_capacity(257);
+
+        let active_u_indices: Vec<usize> = pre
+            .by_u
+            .iter()
+            .enumerate()
+            .filter_map(|(u, g)| if g.is_empty() { None } else { Some(u) })
+            .collect();
+        let active_u_count = active_u_indices.len();
+        let use_full_2d = m > active_u_count.max(1)
+            && pre.unique_q.len() * 1760 < active_u_count * m
+            && pre.unique_q.len() * 255 * band_padded <= 32 * 1024 * 1024;
+
+        if use_full_2d {
+            let mut u_q_store: Vec<BandMatrix> = (0..257)
+                .map(|q| {
+                    if pre.unique_q.contains(&q) {
+                        BandMatrix::new(255, band_padded)
+                    } else {
+                        BandMatrix::new(0, band_padded)
+                    }
+                })
+                .collect();
+
+            for &u in &active_u_indices {
+                present_v.clear();
+                x_257.clear_prefix(257);
+                for &(v, src_pos) in &pre.by_u[u] {
+                    ops.prepare_band(
+                        &input_slices[src_pos][strip_off..strip_off + strip_len],
+                        &mut tmp_band,
+                    );
+                    ops.xor_into(&tmp_band, x_257.row_mut(v));
+                    present_v.push(v);
+                }
+                present_v.sort_unstable();
+                present_v.dedup();
+                if present_v.len() * pre.unique_q.len() <= 4800 {
+                    for &q in &pre.unique_q {
+                        let dst = u_q_store[q].row_mut(u);
+                        dst.fill(0);
+                        for &v in &present_v {
+                            let c = tables.omega_257[(v * q) % 257];
+                            ops.mul_add(x_257.row(v), c, dst);
+                        }
+                    }
+                } else {
+                    rader_257_transform(
+                        &x_257,
+                        &present_v,
+                        &mut y_257,
+                        &mut scratch,
+                        band_padded,
+                        tables,
+                        ops,
+                    );
+                    for &q in &pre.unique_q {
+                        u_q_store[q].row_mut(u).copy_from_slice(y_257.row(q));
+                    }
+                }
+            }
+
+            let mut f_255 = BandMatrix::new(255, band_padded);
+            let mut dft_tmp = BandMatrix::new(255, band_padded);
+            let mut by_q: [Vec<(usize, usize)>; 257] = std::array::from_fn(|_| Vec::new());
+            for (r, &(p, q)) in pre.exp_pq.iter().enumerate() {
+                by_q[q].push((p, r));
+            }
+            for &q in &pre.unique_q {
+                dft_255_crt(
+                    &u_q_store[q],
+                    &active_u_indices,
+                    &mut f_255,
+                    &mut dft_tmp,
+                    tables,
+                    ops,
+                );
+                for &(p, r) in &by_q[q] {
+                    out_bands.row_mut(r).copy_from_slice(f_255.row(p));
+                }
+            }
+            return out_bands;
+        }
+
+        for (u, group) in pre.by_u.iter().enumerate() {
+            if group.is_empty() {
+                continue;
+            }
+            present_v.clear();
+            x_257.clear_prefix(257);
+            for &(v, src_pos) in group {
+                ops.prepare_band(
+                    &input_slices[src_pos][strip_off..strip_off + strip_len],
+                    &mut tmp_band,
+                );
+                ops.xor_into(&tmp_band, x_257.row_mut(v));
+                present_v.push(v);
+            }
+            present_v.sort_unstable();
+            present_v.dedup();
+
+            if present_v.len() * pre.unique_q.len() <= 4800 {
+                for &q in &pre.unique_q {
+                    let dst = y_257.row_mut(q);
+                    dst.fill(0);
+                    for &v in &present_v {
+                        let c = tables.omega_257[(v * q) % 257];
+                        ops.mul_add(x_257.row(v), c, dst);
+                    }
+                }
+            } else {
+                rader_257_transform(
+                    &x_257,
+                    &present_v,
+                    &mut y_257,
+                    &mut scratch,
+                    band_padded,
+                    tables,
+                    ops,
+                );
+            }
+
+            for (r, &(p, q)) in pre.exp_pq.iter().enumerate() {
+                let c = tables.omega_255[(u * p) % 255];
+                ops.mul_add(y_257.row(q), c, out_bands.row_mut(r));
+            }
+        }
+    }
+
+    out_bands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reed_solomon::codec::{build_split_mul_table, process_slice_multiply_add};
+    use crate::reed_solomon::encoder::RecoveryBlockEncoder;
+
+    #[test]
+    fn cantor_basis_and_lch_novel_roundtrip_all_sizes() {
+        let tables = transform_tables();
+        let gf_table = Galois16::table();
+
+        assert_eq!(tables.cantor_basis[0], 1);
+        for i in 1..16 {
+            let v = tables.cantor_basis[i];
+            assert_eq!(
+                gf_mul(gf_table, v, v) ^ v,
+                tables.cantor_basis[i - 1],
+                "Artin-Schreier mismatch at bit {i}"
+            );
+        }
+        let mut seen = vec![false; 65536];
+        for &w in &tables.omega {
+            assert!(!seen[w as usize], "duplicate omega value {w:#06x}");
+            seen[w as usize] = true;
+        }
+
+        for n in [4usize, 8, 16, 32, 64, 128, 256, 512] {
+            let poly: Vec<u16> = (0..n).map(|i| ((i * 7919 + 131) & 0xFFFF) as u16).collect();
+            let mut work = poly.clone();
+            scalar_monomial_to_novel(&mut work);
+            scalar_lch_forward(&mut work, &tables.omega, gf_table);
+
+            for (pt_idx, &eval) in work.iter().enumerate() {
+                let x = tables.omega[pt_idx];
+                let mut horner = 0u16;
+                for &coeff in poly.iter().rev() {
+                    horner = gf_mul(gf_table, horner, x) ^ coeff;
+                }
+                assert_eq!(eval, horner, "Horner mismatch for n={n}, pt={pt_idx}");
+            }
+
+            scalar_lch_inverse(&mut work, &tables.omega, gf_table);
+            scalar_novel_to_monomial(&mut work);
+            assert_eq!(work, poly, "roundtrip mismatch for n={n}");
+        }
+    }
+
+    #[test]
+    fn rader_257_and_dft_255_match_direct_dft() {
+        let tables = transform_tables();
+        let ops = BandSimd::detect();
+        let band_len = 264usize;
+        let band_padded = ops.padded_bytes(band_len);
+
+        let x_raw: Vec<Vec<u8>> = (0..257)
+            .map(|i| (0..band_len).map(|j| ((i * 41 + j * 13 + 7) & 0xFF) as u8).collect())
+            .collect();
+        let mut x_prep = BandMatrix::new(257, band_padded);
+        for i in 0..257 {
+            ops.prepare_band(&x_raw[i], x_prep.row_mut(i));
+        }
+        let present_v: Vec<usize> = (0..257).collect();
+        let mut y_out = BandMatrix::new(257, band_padded);
+        let mut scratch = BandMatrix::new(0, band_padded);
+        rader_257_transform(
+            &x_prep,
+            &present_v,
+            &mut y_out,
+            &mut scratch,
+            band_padded,
+            tables,
+            ops,
+        );
+
+        for q in [0usize, 1, 2, 17, 128, 255, 256] {
+            let mut expected = vec![0u8; band_len];
+            for (v, src) in x_raw.iter().enumerate() {
+                let c = tables.omega_257[(v * q) % 257];
+                let tbl = build_split_mul_table(Galois16::new(c));
+                process_slice_multiply_add(src, &mut expected, &tbl);
+            }
+            let mut actual = vec![0u8; band_len];
+            ops.finish_band(y_out.row(q), &mut actual);
+            assert_eq!(actual, expected, "Rader-257 mismatch at q={q}");
+        }
+
+        let mut out_p = BandMatrix::new(255, band_padded);
+        let mut dft_tmp = BandMatrix::new(255, band_padded);
+        let present_u: Vec<usize> = (0..255).filter(|u| u % 3 != 0 && u % 5 != 0).collect();
+        let mut x_255 = BandMatrix::new(255, band_padded);
+        for &u in &present_u {
+            x_255.row_mut(u).copy_from_slice(x_prep.row(u));
+        }
+        dft_255_crt(&x_255, &present_u, &mut out_p, &mut dft_tmp, tables, ops);
+
+        for p in [0usize, 1, 3, 17, 51, 85, 199, 254] {
+            let mut expected = vec![0u8; band_len];
+            for &u in &present_u {
+                let c = tables.omega_255[(u * p) % 255];
+                let tbl = build_split_mul_table(Galois16::new(c));
+                process_slice_multiply_add(&x_raw[u], &mut expected, &tbl);
+            }
+            let mut actual = vec![0u8; band_len];
+            ops.finish_band(out_p.row(p), &mut actual);
+            assert_eq!(actual, expected, "DFT-255 mismatch at p={p}");
+        }
+    }
+
+    fn verify_transform_against_dense(
+        source_count: usize,
+        slice_len: usize,
+        exponents: &[u16],
+        plan: EvalPlan,
+    ) {
+        let base_values = RecoveryBlockEncoder::new(slice_len.max(2), source_count)
+            .base_values()
+            .to_vec();
+        let inputs: Vec<Vec<u8>> = (0..source_count)
+            .map(|s| {
+                (0..slice_len)
+                    .map(|i| ((s * 53 + i * 29 + 5) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+        let input_refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+        let source_indices: Vec<usize> = (0..source_count).collect();
+
+        let mut expected: Vec<Vec<u8>> = (0..exponents.len()).map(|_| vec![0u8; slice_len]).collect();
+        for (out, &exp) in expected.iter_mut().zip(exponents.iter()) {
+            for (&base, &src) in base_values.iter().zip(input_refs.iter()) {
+                let coeff = Galois16::new(base).pow(exp);
+                let tbl = build_split_mul_table(coeff);
+                process_slice_multiply_add(src, out, &tbl);
+            }
+        }
+
+        let mut actual: Vec<Vec<u8>> = (0..exponents.len()).map(|_| vec![0u8; slice_len]).collect();
+        let mut actual_refs: Vec<&mut [u8]> = actual.iter_mut().map(|v| v.as_mut_slice()).collect();
+        eval_vandermonde_transform(
+            &base_values,
+            &source_indices,
+            &input_refs,
+            exponents,
+            &mut actual_refs,
+            plan,
+        );
+        for (r, &exp) in exponents.iter().enumerate() {
+            assert_eq!(
+                actual[r], expected[r],
+                "mismatch for plan={plan:?}, source_count={source_count}, exp={exp}"
+            );
+        }
+    }
+
+    #[test]
+    fn power_sum_tree_matches_dense_across_offsets_and_multi_strip() {
+        let exps_zero: Vec<u16> = (0..70).collect();
+        verify_transform_against_dense(
+            137,
+            306,
+            &exps_zero,
+            EvalPlan::PowerSumTree {
+                first_exp: 0,
+                count: exps_zero.len(),
+            },
+        );
+        // Span > STRIP_BYTES (8192) to exercise multi-strip splitting + Rayon path.
+        let exps_offset: Vec<u16> = (23..23 + 35).collect();
+        verify_transform_against_dense(
+            65,
+            10_002,
+            &exps_offset,
+            EvalPlan::PowerSumTree {
+                first_exp: 23,
+                count: exps_offset.len(),
+            },
+        );
+    }
+
+    #[test]
+    fn crt_255x257_matches_dense_order_a_and_order_b() {
+        let exps_small: Vec<u16> = vec![0, 1, 5, 17, 51, 85, 128, 255, 256, 257, 1000, 65000];
+        verify_transform_against_dense(300, 130, &exps_small, EvalPlan::Crt255x257);
+
+        let exps_large: Vec<u16> = (0..260).map(|i| (i * 7 + 3) as u16).collect();
+        verify_transform_against_dense(260, 10_002, &exps_large, EvalPlan::Crt255x257);
+    }
+}
