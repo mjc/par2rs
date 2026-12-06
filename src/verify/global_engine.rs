@@ -327,7 +327,9 @@ fn should_use_batched_phase1(
     actual_file_size: Option<u64>,
     expected_file_id: Option<FileId>,
 ) -> bool {
-    if block_size == 0 || block_size > large_block_streaming_threshold() || expected_file_id.is_none()
+    if block_size == 0
+        || block_size > large_block_streaming_threshold()
+        || expected_file_id.is_none()
     {
         return false;
     }
@@ -2180,6 +2182,7 @@ impl GlobalVerificationEngine {
         use std::io::{Seek, SeekFrom};
 
         let block_size_usize = block_size.as_usize();
+        let _ = actual_file_size;
         let mut curr_file_offset = state.bytes_processed.as_u64();
         let already_hashed_until = curr_file_offset.saturating_add(initial_avail as u64);
 
@@ -2205,14 +2208,16 @@ impl GlobalVerificationEngine {
                         .map_init(
                             || vec![0u8; chunk_cap],
                             |scratch, i| {
-                                let mut offset = curr_file_offset
-                                    .saturating_add((i as u64).saturating_mul(block_size_usize as u64));
+                                let mut offset = curr_file_offset.saturating_add(
+                                    (i as u64).saturating_mul(block_size_usize as u64),
+                                );
                                 let mut remaining = block_size_usize;
                                 let mut md5 = FileMd5Hasher::new();
                                 let mut crc = crc32fast::Hasher::new();
                                 while remaining > 0 {
                                     let want = remaining.min(scratch.len());
-                                    let outcome = read_exact_at_or_eof(file, offset, &mut scratch[..want]);
+                                    let outcome =
+                                        read_exact_at_or_eof(file, offset, &mut scratch[..want]);
                                     if outcome.hit_error {
                                         return Err(());
                                     }
@@ -2425,7 +2430,9 @@ impl GlobalVerificationEngine {
                         );
                     }
 
-                    state.bytes_processed.advance_by_bytes(block_size_usize as u64);
+                    state
+                        .bytes_processed
+                        .advance_by_bytes(block_size_usize as u64);
                     curr_file_offset = curr_file_offset.saturating_add(block_size_usize as u64);
                     state.scan_phase.mark_advanced();
                     if report_progress {
@@ -2686,8 +2693,8 @@ impl GlobalVerificationEngine {
                     }
                     SingleThreadHasher::BlockOnly(_) => None,
                 };
-                let hasher_offset =
-                    already_hashed_until.max(curr_file_offset.saturating_add(block_size_usize as u64));
+                let hasher_offset = already_hashed_until
+                    .max(curr_file_offset.saturating_add(block_size_usize as u64));
                 return Self::handoff_large_block_mismatch(
                     file,
                     buffer,
@@ -2700,7 +2707,9 @@ impl GlobalVerificationEngine {
                 );
             }
 
-            state.bytes_processed.advance_by_bytes(block_size_usize as u64);
+            state
+                .bytes_processed
+                .advance_by_bytes(block_size_usize as u64);
             curr_file_offset = curr_file_offset.saturating_add(block_size_usize as u64);
             state.scan_phase.mark_advanced();
             if report_progress {
@@ -2862,7 +2871,7 @@ impl GlobalVerificationEngine {
         }
 
         let block_size = self.block_table.block_size() as usize;
-        let bytes_to_read = block_size.min(file_description.file_length as usize);
+        let bytes_to_read = (block_size as u64).min(file_description.file_length) as usize;
         let chunk_cap = bytes_to_read.min(LARGE_BLOCK_STREAM_CHUNK_BYTES);
         let mut scratch = vec![0u8; chunk_cap];
         let mut md5 = FileMd5Hasher::new();
@@ -6872,12 +6881,9 @@ mod tests {
         //    (true, true)  -> Path B (double-buffered overlapped file+block MD5)
         //    (false, true) -> Path C (single-threaded DualMd5 streaming)
         //    (false, false)-> Path C (single-threaded FileMd5Hasher streaming)
-        for (parallel, compute_hashes) in [
-            (true, false),
-            (true, true),
-            (false, true),
-            (false, false),
-        ] {
+        for (parallel, compute_hashes) in
+            [(true, false), (true, true), (false, true), (false, false)]
+        {
             let (map, meta) = engine.scan_single_file_with_options(
                 &orig_path,
                 FileSize::new(original.len() as u64),
@@ -6992,5 +6998,139 @@ mod tests {
                 assert_eq!(meta.actual_file_size, Some(displaced.len() as u64));
             }
         }
+    }
+
+    #[test]
+    fn test_large_block_streaming_path_b_multi_chunk_block_intact_and_damaged() {
+        use crate::checksum::{
+            compute_block_checksums, compute_block_checksums_padded, FileCheckSummer,
+        };
+        use crate::reporters::SilentVerificationReporter;
+        use std::fs::File;
+        use std::io::Write;
+
+        struct ThresholdGuard(usize);
+        impl Drop for ThresholdGuard {
+            fn drop(&mut self) {
+                TEST_LARGE_BLOCK_STREAMING_THRESHOLD.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_LARGE_BLOCK_STREAMING_THRESHOLD.with(|c| {
+            let old = c.get();
+            c.set(1024 * 1024);
+            old
+        });
+        let _guard = ThresholdGuard(prev);
+
+        // block_size = 1.25 MiB (> 1 MiB LARGE_BLOCK_OVERLAP_CHUNK_BYTES) so each block
+        // spans multiple Path B overlapped chunks, including a partial trailing block and
+        // a mid-block mismatch rewind + Phase 2 re-entry.
+        let block_size = 1280 * 1024usize;
+        let full_block_count = 6usize;
+        let partial_len = 1100 * 1024 + 333usize;
+        let mut prng = 0x517C_C1B7_2722_0A95u64;
+        let original: Vec<u8> = (0..(full_block_count * block_size + partial_len))
+            .map(|_| {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                (prng & 0xFF) as u8
+            })
+            .collect();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let orig_path = temp_dir.path().join("path_b_multi.bin");
+        File::create(&orig_path)
+            .unwrap()
+            .write_all(&original)
+            .unwrap();
+        let orig_hashes =
+            FileCheckSummer::new(orig_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        let mut checksums = Vec::new();
+        for chunk in original.chunks(block_size) {
+            if chunk.len() == block_size {
+                checksums.push(compute_block_checksums(chunk));
+            } else {
+                checksums.push(compute_block_checksums_padded(chunk, block_size));
+            }
+        }
+
+        let file_id = FileId::new([91; 16]);
+        let mut file_desc = create_test_file_desc(file_id, original.len() as u64);
+        file_desc.file_name = b"path_b_multi.bin".to_vec();
+        file_desc.md5_hash = orig_hashes.hash_full;
+        file_desc.md5_16k = orig_hashes.hash_16k;
+
+        let packets = vec![
+            crate::Packet::Main(crate::packets::MainPacket {
+                length: 92,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([11; 16]),
+                slice_size: block_size as u64,
+                file_count: 1,
+                file_ids: vec![file_id],
+                non_recovery_file_ids: vec![],
+            }),
+            crate::Packet::FileDescription(file_desc),
+            crate::Packet::InputFileSliceChecksum(crate::packets::InputFileSliceChecksumPacket {
+                length: 64 + 16 + (checksums.len() * 20) as u64,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([11; 16]),
+                file_id,
+                slice_checksums: checksums,
+            }),
+        ];
+
+        let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
+        let reporter = SilentVerificationReporter;
+        let reporter_lock = Mutex::new(&reporter);
+
+        // Intact Path B (parallel=true, compute_file_hashes=true)
+        let (map, meta) = engine.scan_single_file_with_options(
+            &orig_path,
+            FileSize::new(original.len() as u64),
+            Some(file_id),
+            true,
+            true,
+            true,
+            &reporter_lock,
+        );
+        assert_eq!(map.len(), full_block_count + 1);
+        assert_eq!(meta.actual_file_hash, Some(orig_hashes.hash_full));
+        assert_eq!(meta.actual_file_hash_16k, Some(orig_hashes.hash_16k));
+
+        // Corrupt the second chunk inside block 1 so Path B rewinds mid-block and re-enters.
+        let mut damaged = original.clone();
+        damaged[block_size + 1100 * 1024] ^= 0xFF;
+        let damaged_path = temp_dir.path().join("path_b_damaged.bin");
+        File::create(&damaged_path)
+            .unwrap()
+            .write_all(&damaged)
+            .unwrap();
+        let damaged_hashes =
+            FileCheckSummer::new(damaged_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
+        let (map, meta) = engine.scan_single_file_with_options(
+            &damaged_path,
+            FileSize::new(damaged.len() as u64),
+            Some(file_id),
+            true,
+            true,
+            true,
+            &reporter_lock,
+        );
+        assert!(TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get()) >= 1);
+        assert_eq!(map.len(), full_block_count);
+        assert!(!meta.found_blocks.iter().any(|&(_, _, b)| b == 1));
+        assert_eq!(meta.actual_file_hash, Some(damaged_hashes.hash_full));
+        assert_eq!(meta.actual_file_hash_16k, Some(damaged_hashes.hash_16k));
     }
 }

@@ -240,6 +240,84 @@ fn forced_chunked_create_verifies_with_par2cmdline() {
 }
 
 #[test]
+fn forced_chunked_multivolume_create_repairs_with_par2cmdline() {
+    if !par2_available() {
+        eprintln!("Skipping test: par2cmdline-turbo not available");
+        return;
+    }
+
+    let temp = tempdir().unwrap();
+    let file_a = temp.path().join("part_a.dat");
+    let file_b = temp.path().join("part_b.dat");
+    let file_c = temp.path().join("part_c.dat");
+    let par2_file = temp.path().join("streamed.par2");
+
+    let data_a = create_varied_test_file(&file_a, 4096 * 4 + 311).unwrap();
+    let mut data_b = create_varied_test_file(&file_b, 4096 * 3 + 777).unwrap();
+    for (idx, b) in data_b.iter_mut().enumerate() {
+        *b ^= 0x5Au8.wrapping_add((idx >> 7) as u8);
+    }
+    fs::write(&file_b, &data_b).unwrap();
+    let mut data_c = create_varied_test_file(&file_c, 4096 * 2).unwrap();
+    for (idx, b) in data_c.iter_mut().enumerate() {
+        *b = b.wrapping_add((idx % 239) as u8);
+    }
+    fs::write(&file_c, &data_c).unwrap();
+
+    // Force multi-chunk streaming create across multiple recovery volume files and threads.
+    let reporter = Box::new(par2rs::create::ConsoleCreateReporter::new(true));
+    let mut context = par2rs::create::CreateContextBuilder::new()
+        .output_name(par2_file.to_str().unwrap())
+        .source_files(vec![file_a.clone(), file_b.clone(), file_c.clone()])
+        .block_size(4096)
+        .recovery_block_count(6)
+        .recovery_file_count(3)
+        .memory_limit(16 * 1024)
+        .thread_count(4)
+        .reporter(reporter)
+        .build()
+        .unwrap();
+
+    context.create().unwrap();
+
+    assert!(
+        run_par2_verify(&par2_file).unwrap(),
+        "par2cmdline-turbo failed to verify multi-chunk multi-volume streamed PAR2 set"
+    );
+
+    // Corrupt 2 blocks in part_a, 1 block in part_b, and delete part_c (2 blocks) = 5 bad blocks <= 6 recovery.
+    let mut bad_a = data_a.clone();
+    bad_a[100..200].fill(0x00);
+    bad_a[4096 * 2 + 500..4096 * 2 + 600].fill(0xFF);
+    fs::write(&file_a, &bad_a).unwrap();
+
+    let mut bad_b = data_b.clone();
+    bad_b[4096 + 123] ^= 0xFF;
+    fs::write(&file_b, &bad_b).unwrap();
+
+    fs::remove_file(&file_c).unwrap();
+
+    let repair_output = Command::new("par2")
+        .arg("repair")
+        .arg(&par2_file)
+        .output()
+        .unwrap();
+    assert!(
+        repair_output.status.success(),
+        "par2cmdline-turbo failed to repair files using our streamed multi-chunk recovery blocks: {}",
+        String::from_utf8_lossy(&repair_output.stderr)
+    );
+    assert!(
+        run_par2_verify(&par2_file).unwrap(),
+        "par2cmdline-turbo verify failed after repairing with our streamed multi-chunk blocks"
+    );
+
+    assert_eq!(fs::read(&file_a).unwrap(), data_a);
+    assert_eq!(fs::read(&file_b).unwrap(), data_b);
+    assert_eq!(fs::read(&file_c).unwrap(), data_c);
+}
+
+#[test]
 fn forced_chunked_create_hashes_verify_and_repair_with_par2rs() {
     let temp = tempdir().unwrap();
     let file_a = temp.path().join("chunked_a.dat");

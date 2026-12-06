@@ -635,7 +635,8 @@ impl SliceProvider for ChunkedSliceProvider {
                         }
                     }
 
-                    let _ = Self::get_or_create_reader(&mut self.file_handles, &location.file_path)?;
+                    let _ =
+                        Self::get_or_create_reader(&mut self.file_handles, &location.file_path)?;
                     let bytes_to_read = (actual_data_end - chunk_offset).min(target_len);
                     *res_slot = target_len;
                     plans.push(Some(PendingRead {
@@ -1150,8 +1151,7 @@ mod tests {
         let mut batch_bufs: Vec<Vec<u8>> = (0..requests.len())
             .map(|_| vec![0xAAu8; chunk_len])
             .collect();
-        let mut dst_refs: Vec<&mut [u8]> =
-            batch_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+        let mut dst_refs: Vec<&mut [u8]> = batch_bufs.iter_mut().map(Vec::as_mut_slice).collect();
         let valid_counts = provider.read_chunks_into(&requests, &mut dst_refs).unwrap();
         drop(dst_refs);
 

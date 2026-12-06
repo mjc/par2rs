@@ -513,10 +513,7 @@ fn validate_equal_len_recovery_batch_unix(
         let to_read = remaining.min(RECOVERY_VALIDATE_CHUNK_SIZE as u64) as usize;
         for i in 0..count {
             let offset = batch[i].header_offset.saturating_add(rel_offset);
-            if file
-                .read_exact_at(&mut bufs[i][..to_read], offset)
-                .is_err()
-            {
+            if file.read_exact_at(&mut bufs[i][..to_read], offset).is_err() {
                 read_failed = true;
                 break;
             }
@@ -560,19 +557,21 @@ fn validate_pending_recovery_packets_parallel(
     use rayon::prelude::*;
 
     let lanes = crate::checksum::md5mb::active_md5_lanes().min(16);
-    if lanes >= 4 && pending.len() >= 4 {
+    let threads = rayon::current_num_threads().max(1);
+    // Size SIMD multi-buffer chunks to keep all Rayon threads busy rather than
+    // collapsing a 4..16-packet volume into a single serial I/O task.
+    let target_batch = (pending.len() / threads).min(lanes);
+    if target_batch >= 4 {
         return pending
-            .par_chunks(lanes)
+            .par_chunks(target_batch)
             .map_init(
                 || {
-                    (0..lanes)
+                    (0..target_batch)
                         .map(|_| vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE])
                         .collect::<Vec<_>>()
                 },
                 |bufs, chunk| {
-                    if chunk.len() >= 4
-                        && chunk.iter().all(|p| p.length == chunk[0].length)
-                    {
+                    if chunk.len() >= 4 && chunk.iter().all(|p| p.length == chunk[0].length) {
                         validate_equal_len_recovery_batch_unix(file, chunk, bufs)
                     } else {
                         let scratch = &mut bufs[0];

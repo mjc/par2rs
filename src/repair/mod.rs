@@ -872,11 +872,15 @@ impl RepairContext {
         // through a 1 MiB BufWriter, overlapping disk read, write, and MD5 hashing.
         const REPAIR_WRITE_CHUNK_BYTES: usize = 1024 * 1024;
         const PARALLEL_HASH_WRITE_THRESHOLD: usize = 64 * 1024;
-        let mut out_file = create_file(&temp_path)?;
+        let raw_out_file = create_file(&temp_path)?;
+        // `BufWriter` coalesces small-slice writes up to 1 MiB and bypasses its
+        // buffer for direct zero-copy writes when empty and `data.len() >= 1 MiB`.
+        let mut out_file =
+            std::io::BufWriter::with_capacity(REPAIR_WRITE_CHUNK_BYTES, raw_out_file);
         let mut md5_hasher = crate::checksum::FileMd5Hasher::new();
 
         let slice_size = self.recovery_set.slice_size.as_usize();
-        let buf_cap = slice_size.min(REPAIR_WRITE_CHUNK_BYTES).max(1);
+        let buf_cap = slice_size.clamp(1, REPAIR_WRITE_CHUNK_BYTES);
         let mut cur_buf = vec![0u8; buf_cap];
         let mut next_buf = vec![0u8; buf_cap];
         let mut bytes_written = 0u64;

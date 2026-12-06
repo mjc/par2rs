@@ -544,11 +544,11 @@ impl CreateRecoveryBackend {
     pub fn finish_recovery_chunk_into(&self, recovery_idx: usize, out_dst: &mut [u8]) {
         let chunk_len = self.chunk_len;
         let recovery_count = self.recovery_count;
-        debug_assert_eq!(out_dst.len(), chunk_len);
-        debug_assert!(recovery_idx < recovery_count);
         if chunk_len == 0 || recovery_count == 0 {
             return;
         }
+        assert_eq!(out_dst.len(), chunk_len);
+        assert!(recovery_idx < recovery_count);
 
         match &self.state {
             #[cfg(feature = "fearless-simd")]
@@ -571,11 +571,9 @@ impl CreateRecoveryBackend {
                     let (base_out_off, _, plane_words) = tile_layout(total_plane_words, tile_idx);
                     let tile_start =
                         base_out_off * recovery_count + recovery_idx * plane_words * GF16_BITS;
-                    let tile_src =
-                        &output_tiles[tile_start..tile_start + plane_words * GF16_BITS];
+                    let tile_src = &output_tiles[tile_start..tile_start + plane_words * GF16_BITS];
                     let byte_start = tile_idx * TILE_BYTES;
-                    let byte_end =
-                        (byte_start + plane_words * BITSLICE_UNIT_BYTES).min(chunk_len);
+                    let byte_end = (byte_start + plane_words * BITSLICE_UNIT_BYTES).min(chunk_len);
                     finish_tile_bitsliced(
                         tile_src,
                         &mut out_dst[byte_start..byte_end],
@@ -619,8 +617,7 @@ impl CreateRecoveryBackend {
                 }
 
                 if tail_bytes > 0 {
-                    let src_start =
-                        full_tiles * full_tile_out_stride + recovery_idx * tail_bytes;
+                    let src_start = full_tiles * full_tile_out_stride + recovery_idx * tail_bytes;
                     let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
                     unsafe {
                         finish_shuffle2x_avx2(
