@@ -79,6 +79,44 @@ mod md5_benches {
             });
     }
 
+    #[divan::bench(args = [16 * 1024, 128 * 1024])]
+    fn batch_16_blocks_md5mb(bencher: Bencher, block_len: usize) {
+        use par2rs::checksum::md5mb::hash_many_equal_len;
+        let blocks: Vec<Vec<u8>> = (0..16).map(|s| make_bytes(block_len, s + 1)).collect();
+        let refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+        bencher
+            .counter(BytesCount::new((block_len * 16) as u64))
+            .bench_local(|| {
+                let mut out = [[0u8; 16]; 16];
+                hash_many_equal_len(black_box(&refs), &mut out);
+                black_box(out)
+            });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[divan::bench(args = [16 * 1024, 128 * 1024])]
+    fn batch_16_blocks_avx2_8x(bencher: Bencher, block_len: usize) {
+        use par2rs::checksum::md5mb::compress_8x_blocks_avx2;
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+        let blocks: Vec<Vec<u8>> = (0..16).map(|s| make_bytes(block_len, s + 1)).collect();
+        let count = block_len / 64;
+        let refs0: [&[[u8; 64]]; 8] = std::array::from_fn(|i| blocks[i].as_chunks::<64>().0);
+        let refs1: [&[[u8; 64]]; 8] = std::array::from_fn(|i| blocks[i + 8].as_chunks::<64>().0);
+        bencher
+            .counter(BytesCount::new((block_len * 16) as u64))
+            .bench_local(|| {
+                let mut st0 = [[0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]; 8];
+                let mut st1 = [[0x6745_2301u32, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476]; 8];
+                unsafe {
+                    compress_8x_blocks_avx2(&mut st0, black_box(refs0), count);
+                    compress_8x_blocks_avx2(&mut st1, black_box(refs1), count);
+                }
+                black_box((st0, st1))
+            });
+    }
+
     #[divan::bench(args = [128 * 1024, 1024 * 1024])]
     fn single_stream_file_md5(bencher: Bencher, len: usize) {
         let data = make_bytes(len, 7);

@@ -168,130 +168,39 @@ impl Phase2FileHasher {
     }
 }
 
-/// Compute a single block's `(MD5, CRC32)` in one L1-cache-hot pass.
-#[inline]
-fn compute_block_md5_and_crc_l1(block_data: &[u8]) -> (Md5Hash, Crc32Value) {
-    use md5::Digest;
-
-    let mut md5_hasher = crate::checksum::new_md5_hasher();
-    let mut crc_hasher = crc32fast::Hasher::new();
-
-    for chunk in block_data.chunks(L1_HASH_CHUNK_SIZE) {
-        md5_hasher.update(chunk);
-        crc_hasher.update(chunk);
-    }
-
-    (
-        Md5Hash::new(md5_hasher.finalize().into()),
-        Crc32Value::new(crc_hasher.finalize()),
-    )
-}
-
-/// Compute `(MD5, CRC32)` for two equal-length blocks concurrently using 2-way
-/// interleaved MD5 compression (`compress_2x`) in L1-cache-friendly chunks.
-#[inline]
-fn compute_block_pair_md5_and_crc_2x(
-    block0: &[u8],
-    block1: &[u8],
-) -> ((Md5Hash, Crc32Value), (Md5Hash, Crc32Value)) {
-    debug_assert_eq!(block0.len(), block1.len());
-    const INIT_STATE: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-    const CHUNK_BLOCKS: usize = L1_HASH_CHUNK_SIZE / 64;
-
-    let mut state0 = INIT_STATE;
-    let mut state1 = INIT_STATE;
-    let mut crc0 = crc32fast::Hasher::new();
-    let mut crc1 = crc32fast::Hasher::new();
-
-    let (chunks0, rem0) = block0.as_chunks::<64>();
-    let (chunks1, rem1) = block1.as_chunks::<64>();
-
-    for (grp0, grp1) in chunks0
-        .chunks(CHUNK_BLOCKS)
-        .zip(chunks1.chunks(CHUNK_BLOCKS))
-    {
-        crate::checksum::md5x2::Md5State::compress_pair_blocks(
-            &mut state0,
-            grp0,
-            &mut state1,
-            grp1,
-        );
-        crc0.update(grp0.as_flattened());
-        crc1.update(grp1.as_flattened());
-    }
-
-    if !rem0.is_empty() {
-        crc0.update(rem0);
-        crc1.update(rem1);
-    }
-
-    let bit_len = (block0.len() as u64).wrapping_mul(8);
-    let mut pad0 = [0u8; 64];
-    let mut pad1 = [0u8; 64];
-    let rem_len = rem0.len();
-    pad0[..rem_len].copy_from_slice(rem0);
-    pad1[..rem_len].copy_from_slice(rem1);
-    pad0[rem_len] = 0x80;
-    pad1[rem_len] = 0x80;
-
-    if rem_len + 1 > 56 {
-        crate::checksum::md5x2::compress_2x(&mut state0, &pad0, &mut state1, &pad1);
-        pad0.fill(0);
-        pad1.fill(0);
-    }
-
-    pad0[56..64].copy_from_slice(&bit_len.to_le_bytes());
-    pad1[56..64].copy_from_slice(&bit_len.to_le_bytes());
-    crate::checksum::md5x2::compress_2x(&mut state0, &pad0, &mut state1, &pad1);
-
-    let mut out0 = [0u8; 16];
-    let mut out1 = [0u8; 16];
-    for i in 0..4 {
-        out0[i * 4..(i + 1) * 4].copy_from_slice(&state0[i].to_le_bytes());
-        out1[i * 4..(i + 1) * 4].copy_from_slice(&state1[i].to_le_bytes());
-    }
-
-    (
-        (Md5Hash::new(out0), Crc32Value::new(crc0.finalize())),
-        (Md5Hash::new(out1), Crc32Value::new(crc1.finalize())),
-    )
-}
-
 /// Compute `(MD5, CRC32)` for `full_blocks` contiguous aligned blocks into
-/// `out[..full_blocks]` using parallel 2-way interleaved MD5 (`compress_2x`).
-///
-/// `min_pairs_per_task` bounds task fan-out: when overlapped with serial
-/// `file_md5`, coarsening to 4 pairs per task finishes ~3x faster than
-/// `file_md5` while staying on a couple of fast performance cores instead of
-/// waking every thread in the pool.
-fn hash_aligned_blocks_2x_into(
+/// `out[..full_blocks]` using SIMD multi-buffer MD5 (`md5mb`) paired with `crc32fast`.
+fn hash_aligned_blocks_mb_into(
     full_bytes: &[u8],
     block_size: usize,
     full_blocks: usize,
-    min_pairs_per_task: usize,
+    use_rayon: bool,
     out: &mut [(Md5Hash, Crc32Value)],
 ) {
-    let pair_count = full_blocks / 2;
-    let has_odd = full_blocks % 2 == 1;
+    let lanes = crate::checksum::md5mb::active_md5_lanes().min(16);
+    let chunk_bytes = lanes * block_size;
+    let process_chunk = |out_chunk: &mut [(Md5Hash, Crc32Value)], data_chunk: &[u8]| {
+        let count = out_chunk.len();
+        let mut slices = [&[][..]; 16];
+        for i in 0..count {
+            let start = i * block_size;
+            slices[i] = &data_chunk[start..start + block_size];
+        }
+        crate::checksum::md5mb::hash_many_equal_len_md5_and_crc(&slices[..count], out_chunk);
+    };
 
-    if pair_count > 0 {
-        let paired_bytes = &full_bytes[..pair_count * 2 * block_size];
-        out[..pair_count * 2]
-            .par_chunks_exact_mut(2)
-            .zip(paired_bytes.par_chunks_exact(2 * block_size))
-            .with_min_len(min_pairs_per_task)
-            .for_each(|(out_pair, data_pair)| {
-                let (b0, b1) = data_pair.split_at(block_size);
-                let (h0, h1) = compute_block_pair_md5_and_crc_2x(b0, b1);
-                out_pair[0] = h0;
-                out_pair[1] = h1;
-            });
-    }
-
-    if has_odd {
-        let last_start = pair_count * 2 * block_size;
-        out[full_blocks - 1] =
-            compute_block_md5_and_crc_l1(&full_bytes[last_start..last_start + block_size]);
+    if use_rayon && full_blocks > lanes {
+        out[..full_blocks]
+            .par_chunks_mut(lanes)
+            .zip(full_bytes[..full_blocks * block_size].par_chunks(chunk_bytes))
+            .for_each(|(out_chunk, data_chunk)| process_chunk(out_chunk, data_chunk));
+    } else {
+        for (out_chunk, data_chunk) in out[..full_blocks]
+            .chunks_mut(lanes)
+            .zip(full_bytes[..full_blocks * block_size].chunks(chunk_bytes))
+        {
+            process_chunk(out_chunk, data_chunk);
+        }
     }
 }
 
@@ -333,26 +242,36 @@ fn read_full_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> BatchRe
 }
 
 #[inline]
-fn should_use_parallel_phase1(
+fn should_use_batched_phase1(
     parallel: bool,
     block_size: usize,
     actual_file_size: Option<u64>,
     expected_file_id: Option<FileId>,
 ) -> bool {
-    if !parallel
-        || block_size == 0
-        || block_size > PARALLEL_MAX_SINGLE_BLOCK_BYTES
-        || expected_file_id.is_none()
+    if block_size == 0 || block_size > PARALLEL_MAX_SINGLE_BLOCK_BYTES || expected_file_id.is_none()
     {
-        return false;
-    }
-    if rayon::current_num_threads() <= 1 {
         return false;
     }
     let Some(actual_len) = actual_file_size else {
         return false;
     };
-    actual_len >= (block_size as u64).saturating_mul(2)
+    if actual_len < (block_size as u64).saturating_mul(2) {
+        return false;
+    }
+    if parallel && rayon::current_num_threads() > 1 {
+        return true;
+    }
+    // On x86_64 with AVX2/AVX-512F, single-core FileMd5Hasher (asm) + SIMD
+    // multi-buffer block MD5 (6.4-10.0 GB/s) outperforms scalar 2-way DualMd5.
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::checksum::md5mb::active_md5_lanes() >= 8
+            && actual_len >= (block_size as u64).saturating_mul(8)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 #[inline]
@@ -1013,28 +932,27 @@ impl GlobalVerificationEngine {
         state.scan_metadata.actual_file_size = actual_file_size;
         state.scan_metadata.found_blocks.reserve(expected_blocks);
 
-        if should_use_parallel_phase1(
+        let use_parallel_batch_tasks = parallel && rayon::current_num_threads() > 1;
+        if should_use_batched_phase1(
             parallel,
             block_size_usize,
             actual_file_size,
             expected_file_id,
         ) {
-            // PHASE 1 (PARALLEL): Double-buffered batched aligned scanning.
-            // Overlaps single-stream `file_md5` on the current thread with
-            // 2-way interleaved (`compress_2x`) parallel block-pair hashing and
-            // next-batch prefetching via `rayon::join`.
+            // PHASE 1 (BATCHED SIMD): Double-buffered batched aligned scanning.
+            // Uses SIMD multi-buffer MD5 (`md5mb`) for aligned block checksums,
+            // overlapping with single-stream `file_md5` and next-batch prefetching
+            // when per-file Rayon fan-out is enabled.
             let batch_blocks = parallel_batch_blocks(block_size_usize);
             let batch_capacity = batch_blocks * block_size_usize;
             let mut curr_buf = vec![0u8; batch_capacity];
-            let mut next_buf = vec![0u8; batch_capacity];
+            let mut next_buf = if use_parallel_batch_tasks {
+                vec![0u8; batch_capacity]
+            } else {
+                Vec::new()
+            };
             let mut block_hashes =
                 vec![(Md5Hash::new([0u8; 16]), Crc32Value::new(0)); batch_blocks];
-
-            // When overlapped with serial `file_md5`, 4 pairs per task (~1.2 ms)
-            // easily finishes inside `file_md5` (~3.8 ms) while staying on 2-3
-            // fast cores instead of waking the whole pool. When `file_md5` is
-            // skipped (pre-repair), fan out to 1 pair per task to use all cores.
-            let min_pairs_per_task = if compute_file_hashes { 4 } else { 1 };
 
             let first_read = read_full_or_eof(&mut file, &mut curr_buf);
             if first_read.bytes_read == 0 && first_read.hit_error {
@@ -1053,7 +971,7 @@ impl GlobalVerificationEngine {
                     let full_bytes = full_blocks * block_size_usize;
                     let remainder = curr_len - full_bytes;
                     let curr_is_eof = !curr_hit_error && curr_len < batch_capacity;
-                    let can_prefetch = !curr_hit_error && !curr_is_eof;
+                    let can_prefetch = use_parallel_batch_tasks && !curr_hit_error && !curr_is_eof;
 
                     if full_blocks == 0 {
                         if curr_hit_error {
@@ -1085,44 +1003,57 @@ impl GlobalVerificationEngine {
                     let mut prefetch_result: Option<BatchReadOutcome> = None;
 
                     if let Some(ref mut fmd5) = file_md5 {
-                        rayon::join(
-                            || fmd5.update(&curr_buf[..full_bytes]),
-                            || {
-                                if can_prefetch {
-                                    rayon::join(
-                                        || {
-                                            hash_aligned_blocks_2x_into(
-                                                &curr_buf[..full_bytes],
-                                                block_size_usize,
-                                                full_blocks,
-                                                min_pairs_per_task,
-                                                &mut block_hashes[..full_blocks],
-                                            );
-                                        },
-                                        || {
-                                            prefetch_result =
-                                                Some(read_full_or_eof(&mut file, &mut next_buf));
-                                        },
-                                    );
-                                } else {
-                                    hash_aligned_blocks_2x_into(
-                                        &curr_buf[..full_bytes],
-                                        block_size_usize,
-                                        full_blocks,
-                                        min_pairs_per_task,
-                                        &mut block_hashes[..full_blocks],
-                                    );
-                                }
-                            },
-                        );
+                        if use_parallel_batch_tasks {
+                            rayon::join(
+                                || fmd5.update(&curr_buf[..full_bytes]),
+                                || {
+                                    if can_prefetch {
+                                        rayon::join(
+                                            || {
+                                                hash_aligned_blocks_mb_into(
+                                                    &curr_buf[..full_bytes],
+                                                    block_size_usize,
+                                                    full_blocks,
+                                                    true,
+                                                    &mut block_hashes[..full_blocks],
+                                                );
+                                            },
+                                            || {
+                                                prefetch_result = Some(read_full_or_eof(
+                                                    &mut file,
+                                                    &mut next_buf,
+                                                ));
+                                            },
+                                        );
+                                    } else {
+                                        hash_aligned_blocks_mb_into(
+                                            &curr_buf[..full_bytes],
+                                            block_size_usize,
+                                            full_blocks,
+                                            true,
+                                            &mut block_hashes[..full_blocks],
+                                        );
+                                    }
+                                },
+                            );
+                        } else {
+                            fmd5.update(&curr_buf[..full_bytes]);
+                            hash_aligned_blocks_mb_into(
+                                &curr_buf[..full_bytes],
+                                block_size_usize,
+                                full_blocks,
+                                false,
+                                &mut block_hashes[..full_blocks],
+                            );
+                        }
                     } else if can_prefetch {
                         rayon::join(
                             || {
-                                hash_aligned_blocks_2x_into(
+                                hash_aligned_blocks_mb_into(
                                     &curr_buf[..full_bytes],
                                     block_size_usize,
                                     full_blocks,
-                                    min_pairs_per_task,
+                                    use_parallel_batch_tasks,
                                     &mut block_hashes[..full_blocks],
                                 );
                             },
@@ -1131,11 +1062,11 @@ impl GlobalVerificationEngine {
                             },
                         );
                     } else {
-                        hash_aligned_blocks_2x_into(
+                        hash_aligned_blocks_mb_into(
                             &curr_buf[..full_bytes],
                             block_size_usize,
                             full_blocks,
-                            min_pairs_per_task,
+                            use_parallel_batch_tasks,
                             &mut block_hashes[..full_blocks],
                         );
                     }
@@ -1287,7 +1218,13 @@ impl GlobalVerificationEngine {
                         break;
                     }
 
-                    match prefetch_result {
+                    let next_read = if use_parallel_batch_tasks {
+                        prefetch_result
+                    } else {
+                        Some(read_full_or_eof(&mut file, &mut curr_buf))
+                    };
+
+                    match next_read {
                         Some(BatchReadOutcome {
                             bytes_read: 0,
                             hit_error: false,
@@ -1309,7 +1246,9 @@ impl GlobalVerificationEngine {
                             bytes_read: n,
                             hit_error,
                         }) => {
-                            std::mem::swap(&mut curr_buf, &mut next_buf);
+                            if use_parallel_batch_tasks {
+                                std::mem::swap(&mut curr_buf, &mut next_buf);
+                            }
                             curr_len = n;
                             curr_hit_error = hit_error;
                             if hit_error {

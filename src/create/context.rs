@@ -111,20 +111,20 @@ fn hash_batch_blocks(
     active_slots: &[crate::create::backend::BatchInputSlot],
     chunk_len: usize,
 ) {
+    let lanes = crate::checksum::md5mb::active_md5_lanes().min(16);
     md5_slice
-        .par_chunks_mut(2)
-        .zip(crc_slice.par_chunks_mut(2))
-        .zip(active_slots.par_chunks(2))
+        .par_chunks_mut(lanes)
+        .zip(crc_slice.par_chunks_mut(lanes))
+        .zip(active_slots.par_chunks(lanes))
         .for_each(|((md5s, crcs), slots)| {
-            let d0 = &slots[0].data[..chunk_len];
-            crcs[0].update(d0);
-            if md5s.len() == 2 {
-                let d1 = &slots[1].data[..chunk_len];
-                let (m0, rest_m) = md5s.split_at_mut(1);
-                Md5State::update_pair_distinct(&mut m0[0], d0, &mut rest_m[0], d1);
-                crcs[1].update(d1);
-            } else {
-                md5s[0].update(d0);
+            let count = slots.len();
+            let mut slice_refs = [&[][..]; 16];
+            for i in 0..count {
+                slice_refs[i] = &slots[i].data[..chunk_len];
+            }
+            crate::checksum::md5mb::update_many_equal_len(md5s, &slice_refs[..count]);
+            for i in 0..count {
+                crcs[i].update(slice_refs[i]);
             }
         });
 }

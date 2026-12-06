@@ -62,6 +62,23 @@ fn bench_md5_current_2x(blocks: Vec<Vec<u8>>) -> [u8; 16] {
     black_box(acc)
 }
 
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::batch_16x16k(args = [16, 16 * 1024], setup = setup_md5_blocks)]
+fn bench_md5_md5mb(blocks: Vec<Vec<u8>>) -> [u8; 16] {
+    use par2rs::checksum::md5mb::hash_many_equal_len;
+    let refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+    let mut out = vec![[0u8; 16]; blocks.len()];
+    hash_many_equal_len(black_box(&refs), &mut out);
+    let mut acc = [0u8; 16];
+    for d in &out {
+        for i in 0..16 {
+            acc[i] ^= d[i];
+        }
+    }
+    black_box(acc)
+}
+
 // ------------------------------------------------------------------------
 // GF(2^16) AVX2 Shuffle2x full-tile kernel (runs under Valgrind CPUID)
 // ------------------------------------------------------------------------
@@ -222,6 +239,7 @@ library_benchmark_group!(
     name = hotspot_group,
     benchmarks = [
         bench_md5_current_2x,
+        bench_md5_md5mb,
         bench_shuffle2x_avx2_tile,
         bench_bitsliced_tile,
         bench_rolling_crc_slide,
@@ -233,6 +251,7 @@ library_benchmark_group!(
     name = hotspot_group,
     benchmarks = [
         bench_md5_current_2x,
+        bench_md5_md5mb,
         bench_bitsliced_tile,
         bench_rolling_crc_slide,
     ]
