@@ -17,9 +17,9 @@ use par2rs::packets::InputFileSliceChecksumPacket;
 use par2rs::par2_files::{collect_par2_files, load_par2_packets, parse_recovery_slice_metadata};
 use par2rs::reed_solomon::RecoveryBlockEncoder;
 use par2rs::repair::{
-    column_repair_need, execute_column_repair, plan_column_repair, ColumnRepairOptions, DamageMap,
-    DiskFileAccess, FileInfo, MemoryFileAccess, RecoveryDataLoader, RecoverySetInfo, RepairContext,
-    RepairError,
+    column_repair_need, execute_column_repair, plan_column_repair, ColumnFileAccess,
+    ColumnRepairOptions, DamageMap, DiskFileAccess, FileInfo, MemoryFileAccess, RecoveryDataLoader,
+    RecoverySetInfo, RepairContext, RepairError,
 };
 use par2rs::reporters::SilentVerificationReporter;
 use par2rs::verify::{
@@ -849,4 +849,214 @@ fn singular_lowest_exponents_retry_selects_invertible_subset() {
 
     execute_column_repair(&plan, &set, &mut access, &ColumnRepairOptions::default()).unwrap();
     assert_eq!(access.get(*fid).unwrap(), orig.as_slice());
+}
+
+#[test]
+fn disk_file_access_rejects_traversal_absolute_and_symlink_escapes() {
+    let dir = TempDir::new().unwrap();
+    let base = dir.path().join("work");
+    let outside = dir.path().join("outside");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+
+    let secret_path = outside.join("secret.bin");
+    fs::write(&secret_path, b"secret_outside_data").unwrap();
+
+    let file_id_trav = FileId::new([1; 16]);
+    let file_id_abs = FileId::new([2; 16]);
+    let file_id_link_file = FileId::new([3; 16]);
+    let file_id_link_dir = FileId::new([4; 16]);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&secret_path, base.join("link_file.bin")).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("link_dir")).unwrap();
+    }
+
+    let make_info = |id: FileId, name: String| FileInfo {
+        file_id: id,
+        file_name: name,
+        file_length: FileSize::new(19),
+        md5_hash: compute_md5(b"secret_outside_data"),
+        md5_16k: compute_md5(b"secret_outside_data"),
+        slice_count: BlockCount::new(1),
+        global_slice_offset: GlobalSliceIndex::new(0),
+    };
+
+    let set = RecoverySetInfo {
+        set_id: RecoverySetId::new([9; 16]),
+        slice_size: BlockSize::new(64),
+        files: vec![
+            make_info(file_id_trav, "../outside/secret.bin".to_string()),
+            make_info(file_id_abs, secret_path.to_string_lossy().into_owned()),
+            make_info(file_id_link_file, "link_file.bin".to_string()),
+            make_info(file_id_link_dir, "link_dir/secret.bin".to_string()),
+        ],
+        recovery_slices_metadata: Vec::new(),
+        file_slice_checksums: HashMap::default(),
+    };
+
+    let mut access = DiskFileAccess::new(&base, &set);
+    let mut buf = [0u8; 19];
+
+    for bad_id in [file_id_trav, file_id_abs] {
+        let err = access.read_file_range(bad_id, 0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let werr = access.write_file_range(bad_id, 0, b"xxxx").unwrap_err();
+        assert_eq!(werr.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    #[cfg(unix)]
+    for sym_id in [file_id_link_file, file_id_link_dir] {
+        let err = access.read_file_range(sym_id, 0, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let werr = access.write_file_range(sym_id, 0, b"xxxx").unwrap_err();
+        assert_eq!(werr.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    assert_eq!(fs::read(&secret_path).unwrap(), b"secret_outside_data");
+
+    // Explicit `from_paths` mapping allows caller-selected paths outside `base_path`.
+    let mut explicit_paths = HashMap::default();
+    explicit_paths.insert(file_id_trav, secret_path);
+    let mut explicit = DiskFileAccess::from_paths(explicit_paths);
+    let n = explicit.read_file_range(file_id_trav, 0, &mut buf).unwrap();
+    assert_eq!(&buf[..n], b"secret_outside_data");
+}
+
+#[test]
+fn plan_rejects_oversized_matrix_under_tight_memory_limit() {
+    let slice = 64u64;
+    let count = 32usize;
+    let data = deterministic_bytes(501, count * slice as usize);
+    let exps: Vec<u32> = (0..count as u32).collect();
+    let (set, originals, _access) = build_in_memory_set(slice, &[("matrix.bin", data)], &exps);
+    let fid = originals[0].0;
+
+    // Erase bytes [0, 2) in all 32 slices -> one 32x32 matrix (2048 B inv + ~6400 B scratch).
+    let mut damage = DamageMap::new();
+    for s in 0..count {
+        let start = s as u64 * slice;
+        damage.add_range(fid, start..start + 2);
+    }
+
+    // Limit smaller than the dense matrix inversion footprint must be rejected cleanly.
+    let err = plan_column_repair(&set, &damage, Some(1024)).unwrap_err();
+    assert!(matches!(err, RepairError::ContextCreation(_)));
+}
+
+#[test]
+fn execute_respects_tight_memory_limit_with_zero_heap_fallback() {
+    let slice = 65_536u64;
+    let exps = [0u32, 1, 2];
+    let (set, originals, mut access) = build_in_memory_set(
+        slice,
+        &[("tight.bin", deterministic_bytes(77, (4 * slice) as usize))],
+        &exps,
+    );
+    let (fid, orig) = &originals[0];
+
+    // Corrupt a range >= TILED_SIMD_MIN_BYTES across two slices so both Accumulation
+    // and Solve would normally allocate tiled SIMD buffers and scratch tables.
+    corrupt_range(&mut access, *fid, 0..4096, 0x33);
+    corrupt_range(&mut access, *fid, slice..slice + 4096, 0x55);
+
+    let mut damage = DamageMap::new();
+    damage
+        .add_range(*fid, 0..4096)
+        .add_range(*fid, slice..slice + 4096);
+
+    let plan = plan_column_repair(&set, &damage, None).unwrap();
+    let tight_limit = plan.memory_bytes() as usize;
+
+    let outcome = execute_column_repair(
+        &plan,
+        &set,
+        &mut access,
+        &ColumnRepairOptions {
+            memory_limit: Some(tight_limit),
+            threads: Some(4),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.slices_rebuilt, 2);
+    assert_eq!(access.get(*fid).unwrap(), orig.as_slice());
+}
+
+#[test]
+fn singular_standard_system_does_not_veto_viable_column_repair() {
+    let slice = 1024u64;
+    // Slices 0 and 2 form a singular 2x2 whole-slice system under exponents [0, 21845],
+    // while disjoint column damage gives two independent 1x1 systems both solvable with exp 0.
+    let (set, originals, mut access) = build_in_memory_set(
+        slice,
+        &[(
+            "disjoint_singular_std.bin",
+            deterministic_bytes(88, (3 * slice) as usize),
+        )],
+        &[0, 21_845],
+    );
+    let (fid, orig) = &originals[0];
+
+    corrupt_range(&mut access, *fid, 0..128, 0xAA);
+    corrupt_range(&mut access, *fid, 2 * slice + 256..2 * slice + 384, 0xBB);
+
+    let mut damage = DamageMap::new();
+    damage
+        .add_range(*fid, 0..128)
+        .add_range(*fid, 2 * slice + 256..2 * slice + 384);
+
+    let plan = plan_column_repair(&set, &damage, None).unwrap();
+    let est = plan.cost_estimate(None);
+    assert_eq!(est.standard_cost, None);
+    assert!(!est.prefer_standard_repair);
+
+    let outcome = execute_column_repair(
+        &plan,
+        &set,
+        &mut access,
+        &ColumnRepairOptions {
+            fail_if_standard_cheaper: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.slices_rebuilt, 2);
+    assert_eq!(access.get(*fid).unwrap(), orig.as_slice());
+}
+
+#[test]
+fn zero_length_file_followed_by_non_empty_file_does_not_alias() {
+    let slice = 1024u64;
+    let non_empty = deterministic_bytes(105, 2048);
+    let (set, originals, mut access) = build_in_memory_set(
+        slice,
+        &[
+            ("empty.bin", Vec::new()),
+            ("nonempty.bin", non_empty.clone()),
+        ],
+        &[0],
+    );
+    let empty_id = originals[0].0;
+    let nonempty_id = originals[1].0;
+
+    let mut damage = DamageMap::new();
+    damage
+        .add_missing_file(empty_id)
+        .add_slice(empty_id, 0)
+        .add_range(empty_id, 0..16);
+
+    let need = column_repair_need(&set, &damage).unwrap();
+    assert_eq!(need.damaged_slices, 0);
+    assert_eq!(need.recovery_blocks, 0);
+
+    let plan = plan_column_repair(&set, &damage, None).unwrap();
+    assert!(plan.is_empty());
+
+    let outcome =
+        execute_column_repair(&plan, &set, &mut access, &ColumnRepairOptions::default()).unwrap();
+    assert_eq!(outcome.slices_rebuilt, 0);
+    assert_eq!(access.get(empty_id).unwrap(), &[][..]);
+    assert_eq!(access.get(nonempty_id).unwrap(), non_empty.as_slice());
 }

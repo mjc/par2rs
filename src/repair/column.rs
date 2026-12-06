@@ -20,22 +20,29 @@
 //!    `par2rs`'s GF(2^16) SIMD kernels, verify every rebuilt slice against its IFSC
 //!    MD5 + CRC32 checksum, and only then commit in-place writes.
 //!
-//! # Damage Coverage Rule
+//! # Damage Coverage & Write Atomicity
 //!
 //! Reported ranges may over-report damage (at the cost of extra repair work), but
 //! must never under-report it. Unreported damage in a column read as intact will
 //! corrupt the computed syndromes; every rebuilt slice is checked against its IFSC
-//! MD5 and CRC32 before any write is committed, failing cleanly if any slice
-//! fails verification.
+//! MD5 and CRC32 before any write is committed, failing cleanly with zero writes
+//! if any slice fails verification.
+//!
+//! Once all rebuilt slices pass verification, repaired byte ranges are written
+//! in-place via [`ColumnFileAccess::write_file_range`]. An I/O error or crash
+//! mid-write can leave earlier ranges partially committed; callers must keep
+//! target files stable during execution or supply a transactional
+//! [`ColumnFileAccess`] implementation.
 //!
 //! Byte ranges are automatically expanded outward to 16-bit word-column
 //! boundaries, clipped to each file's described length, and coalesced.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -228,6 +235,14 @@ pub struct ColumnRepairOutcome {
 }
 
 /// Pluggable byte-range file I/O used by [`execute_column_repair`].
+///
+/// [`execute_column_repair`] verifies every rebuilt slice against IFSC
+/// MD5 + CRC32 before issuing any [`write_file_range`](Self::write_file_range)
+/// call. Writes themselves are applied sequentially in-place; if an I/O error
+/// or process interruption occurs mid-write, earlier ranges or files may remain
+/// partially updated unless the implementation buffers writes transactionally.
+/// Callers must keep target files unmodified by external writers while repair
+/// executes.
 pub trait ColumnFileAccess: Send {
     /// Read up to `dst.len()` bytes from `file_id` starting at `offset`.
     ///
@@ -242,28 +257,190 @@ pub trait ColumnFileAccess: Send {
 
     /// Write `data` to `file_id` starting at `offset`, creating the file if
     /// missing without truncating existing bytes outside `[offset..offset + data.len())`.
+    ///
+    /// Note that an error returned from a later call does not automatically roll
+    /// back earlier completed writes unless the implementation is transactional.
     fn write_file_range(&mut self, file_id: FileId, offset: u64, data: &[u8]) -> io::Result<()>;
 }
 
-/// Filesystem-backed [`ColumnFileAccess`] mapping [`FileId`]s to files under a
-/// base directory.
+#[derive(Debug, Clone)]
+enum DiskTarget {
+    Confined(Vec<OsString>),
+    Invalid(String),
+    Explicit(PathBuf),
+}
+
+/// Filesystem-backed [`ColumnFileAccess`] mapping [`FileId`]s to files.
+///
+/// When constructed with [`DiskFileAccess::new`], filenames from PAR2 metadata
+/// are confined to `base_path`: absolute paths, root/prefix components, `..`
+/// traversal, and symlinks inside `base_path` are rejected. Use
+/// [`DiskFileAccess::from_paths`] when explicit caller-chosen destinations are
+/// required.
 #[derive(Debug)]
 pub struct DiskFileAccess {
-    paths: HashMap<FileId, PathBuf>,
+    base_dir: Option<PathBuf>,
+    targets: HashMap<FileId, DiskTarget>,
     read_handles: HashMap<FileId, File>,
 }
 
+fn validate_confined_segments(raw: &str) -> std::result::Result<Vec<OsString>, String> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err("empty or NUL-containing path in recovery metadata".to_string());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(format!(
+            "absolute path rejected under base directory: {raw}"
+        ));
+    }
+    let mut segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!(
+                    "path traversal or non-relative component rejected: {raw}"
+                ));
+            }
+        }
+    }
+    if segments.is_empty() {
+        return Err(format!("path has no filename component: {raw}"));
+    }
+    Ok(segments)
+}
+
+fn open_confined_file(base_dir: &Path, segments: &[OsString], write: bool) -> io::Result<File> {
+    let canon_base = fs::canonicalize(base_dir)?;
+    let mut cur = canon_base.clone();
+
+    let (dir_parts, file_name) = segments.split_at(segments.len() - 1);
+    for seg in dir_parts {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!("symlink directory rejected: {}", cur.display()),
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("non-directory parent component: {}", cur.display()),
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound && write => {
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                format!("invalid parent component: {}", cur.display()),
+                            ));
+                        }
+                    }
+                    Err(create_err) => return Err(create_err),
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        let canon_dir = fs::canonicalize(&cur)?;
+        if !canon_dir.starts_with(&canon_base) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("directory escapes base directory: {}", cur.display()),
+            ));
+        }
+    }
+
+    cur.push(&file_name[0]);
+    match fs::symlink_metadata(&cur) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("symlink target rejected: {}", cur.display()),
+            ));
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+
+    let mut opts = OpenOptions::new();
+    if write {
+        opts.write(true).create(true).truncate(false);
+    } else {
+        opts.read(true);
+    }
+    #[cfg(all(unix, target_os = "linux", target_arch = "x86_64"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0o400_000); // O_NOFOLLOW
+    }
+    #[cfg(all(unix, target_os = "macos"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+
+    let file = opts.open(&cur)?;
+    let lmeta = fs::symlink_metadata(&cur)?;
+    if lmeta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("symlink target rejected: {}", cur.display()),
+        ));
+    }
+    let parent = cur.parent().unwrap_or(&canon_base);
+    if !fs::canonicalize(parent)?.starts_with(&canon_base) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("target escapes base directory: {}", cur.display()),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file.metadata()?;
+        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("path changed concurrently during open: {}", cur.display()),
+            ));
+        }
+    }
+
+    Ok(file)
+}
+
 impl DiskFileAccess {
-    /// Create a [`DiskFileAccess`] resolving recovery files relative to `base_path`.
+    /// Create a [`DiskFileAccess`] resolving recovery files confined under `base_path`.
+    ///
+    /// Metadata paths containing absolute paths, `..` parent components, root/prefix
+    /// components, or symlinks escaping `base_path` are rejected on I/O.
     pub fn new(base_path: impl Into<PathBuf>, set: &RecoverySetInfo) -> Self {
         let base = base_path.into();
-        let paths = set
+        let targets = set
             .files
             .iter()
-            .map(|f| (f.file_id, base.join(&f.file_name)))
+            .map(|f| {
+                let target = match validate_confined_segments(&f.file_name) {
+                    Ok(segs) => DiskTarget::Confined(segs),
+                    Err(msg) => DiskTarget::Invalid(msg),
+                };
+                (f.file_id, target)
+            })
             .collect();
         Self {
-            paths,
+            base_dir: Some(base),
+            targets,
             read_handles: HashMap::default(),
         }
     }
@@ -271,18 +448,50 @@ impl DiskFileAccess {
     /// Create a [`DiskFileAccess`] from an explicit `(FileId, PathBuf)` mapping.
     pub fn from_paths(paths: impl IntoIterator<Item = (FileId, PathBuf)>) -> Self {
         Self {
-            paths: paths.into_iter().collect(),
+            base_dir: None,
+            targets: paths
+                .into_iter()
+                .map(|(id, p)| (id, DiskTarget::Explicit(p)))
+                .collect(),
             read_handles: HashMap::default(),
         }
     }
 
-    fn path_for(&self, file_id: FileId) -> io::Result<&PathBuf> {
-        self.paths.get(&file_id).ok_or_else(|| {
+    fn open_target(&self, file_id: FileId, write: bool) -> io::Result<File> {
+        let target = self.targets.get(&file_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("no path registered for {file_id:?}"),
             )
-        })
+        })?;
+        match target {
+            DiskTarget::Invalid(reason) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                reason.clone(),
+            )),
+            DiskTarget::Confined(segments) => {
+                let base = self.base_dir.as_deref().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "missing base directory")
+                })?;
+                open_confined_file(base, segments, write)
+            }
+            DiskTarget::Explicit(path) => {
+                if write {
+                    if let Some(parent) = path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            fs::create_dir_all(parent)?;
+                        }
+                    }
+                    OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(false)
+                        .open(path)
+                } else {
+                    File::open(path)
+                }
+            }
+        }
     }
 }
 
@@ -296,11 +505,14 @@ impl ColumnFileAccess for DiskFileAccess {
         if dst.is_empty() {
             return Ok(0);
         }
-        let path = self.path_for(file_id)?.clone();
-        let file = match self.read_handles.entry(file_id) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => entry.insert(File::open(&path)?),
-        };
+        if !self.read_handles.contains_key(&file_id) {
+            let opened = self.open_target(file_id, false)?;
+            self.read_handles.insert(file_id, opened);
+        }
+        let file = self
+            .read_handles
+            .get_mut(&file_id)
+            .expect("read handle just opened");
         file.seek(SeekFrom::Start(offset))?;
         let mut got = 0usize;
         while got < dst.len() {
@@ -319,17 +531,7 @@ impl ColumnFileAccess for DiskFileAccess {
             return Ok(());
         }
         self.read_handles.remove(&file_id);
-        let path = self.path_for(file_id)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?;
+        let mut file = self.open_target(file_id, true)?;
         file.seek(SeekFrom::Start(offset))?;
         file.write_all(data)?;
         Ok(())
@@ -427,13 +629,15 @@ struct LayoutFile {
     id: FileId,
     name: String,
     length: u64,
+    first_slice: usize,
+    slice_count: usize,
 }
 
 #[derive(Debug, Clone)]
 struct Layout {
     slice_size: u64,
     spans: Vec<Span>,
-    first_slice: HashMap<FileId, usize>,
+    file_index_by_id: HashMap<FileId, usize>,
     files: Vec<LayoutFile>,
 }
 
@@ -446,7 +650,7 @@ fn build_layout(set: &RecoverySetInfo) -> Result<Layout> {
     }
 
     let mut spans = Vec::new();
-    let mut first_slice = HashMap::default();
+    let mut file_index_by_id = HashMap::default();
     let mut files = Vec::with_capacity(set.files.len());
 
     for (file_idx, info) in set.files.iter().enumerate() {
@@ -457,11 +661,14 @@ fn build_layout(set: &RecoverySetInfo) -> Result<Layout> {
                 "recovery set exceeds PAR2 limit of {MAX_TOTAL_INPUT_SLICES} input slices"
             )));
         }
-        first_slice.insert(info.file_id, spans.len());
+        let first_slice = spans.len();
+        file_index_by_id.insert(info.file_id, file_idx);
         files.push(LayoutFile {
             id: info.file_id,
             name: info.file_name.clone(),
             length,
+            first_slice,
+            slice_count: count as usize,
         });
         for local in 0..count {
             let start = local * slice_size;
@@ -477,7 +684,7 @@ fn build_layout(set: &RecoverySetInfo) -> Result<Layout> {
     Ok(Layout {
         slice_size,
         spans,
-        first_slice,
+        file_index_by_id,
         files,
     })
 }
@@ -502,18 +709,18 @@ fn resolve_damage(layout: &Layout, damage: &DamageMap) -> Result<Vec<DamagedSlic
 
     for (&id_bytes, file_dmg) in &damage.files {
         let file_id = FileId::new(id_bytes);
-        let Some(&base) = layout.first_slice.get(&file_id) else {
+        let Some(&file_idx) = layout.file_index_by_id.get(&file_id) else {
             return Err(RepairError::MissingFileDescription(format!("{file_id:?}")));
         };
-        let span_idx_for = |local: usize| base + local;
-        let file_idx = if let Some(first) = layout.spans.get(base) {
-            first.file_idx
-        } else {
-            // File has zero length (0 slices): ignore out-of-range slices/ranges.
+        let file = &layout.files[file_idx];
+        if file.slice_count == 0 {
+            // Zero-length file has no slices.
             continue;
-        };
-        let file_len = layout.files[file_idx].length;
-        let slice_count = file_len.div_ceil(slice_size) as usize;
+        }
+        let base = file.first_slice;
+        let file_len = file.length;
+        let slice_count = file.slice_count;
+        let span_idx_for = |local: usize| base + local;
 
         let mark_whole = |local: usize, map: &mut BTreeMap<usize, Vec<(u64, u64)>>| {
             let global = span_idx_for(local);
@@ -817,6 +1024,9 @@ pub struct ColumnRepairPlan {
     inputs: Vec<usize>,
     /// Count of valid recovery blocks available in the set when planned.
     available_recovery_blocks: usize,
+    /// Whether standard whole-slice repair over all damaged slices has a full-rank
+    /// recovery matrix among `available_recovery_blocks`.
+    standard_repair_solvable: bool,
     need: ColumnRepairNeed,
     singular_retries: u32,
     syndrome_bytes: u64,
@@ -888,25 +1098,66 @@ impl ColumnRepairPlan {
         ranges
     }
 
-    /// Minimum working memory (in bytes) required to execute this plan.
-    pub fn memory_bytes(&self) -> u64 {
+    fn matrix_bytes(&self) -> u64 {
+        self.classes.iter().fold(0u64, |acc, c| {
+            acc.saturating_add(
+                (c.inverse.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64),
+            )
+        })
+    }
+
+    fn base_values_bytes(&self) -> u64 {
+        (self.layout.spans.len() as u64).saturating_mul(std::mem::size_of::<u16>() as u64)
+    }
+
+    fn min_phase_memory_with_retain(&self, retain_bytes: u64) -> u64 {
         if self.is_empty() {
             return 0;
         }
-        let check_slices = self.damaged.len().clamp(1, VERIFY_BATCH) as u64;
-        let check_bytes = check_slices * self.layout.slice_size;
-        let matrix_bytes: u64 = self
-            .classes
-            .iter()
-            .map(|c| (c.inverse.len() * std::mem::size_of::<u16>()) as u64)
-            .sum();
+        let matrix_bytes = self.matrix_bytes();
+        let base_bytes = self.base_values_bytes();
         let batch_bytes = self.packed_read_bytes as u64;
-        // Peak across phases: syndromes + tiled accumulators (at most ~syndrome_bytes)
-        // + 1 packed input batch, or syndromes + rebuilt + matrix, or rebuilt + check_bytes.
-        let accum_peak = self.syndrome_bytes * 2 + batch_bytes + matrix_bytes;
-        let solve_peak = self.syndrome_bytes + self.need.rebuilt_bytes + matrix_bytes;
-        let verify_peak = self.need.rebuilt_bytes + check_bytes;
-        accum_peak.max(solve_peak).max(verify_peak)
+        let check_bytes = self.layout.slice_size;
+        let write_buf_min = self
+            .layout
+            .slice_size
+            .min(self.need.rebuilt_bytes)
+            .clamp(1, WRITE_PIECE);
+
+        // Minimum memory per phase when using zero-heap direct SIMD/scalar fallback:
+        // - Accumulation: syndromes + 1 packed batch + inverse matrices + base values + retained
+        // - Solve: syndromes + rebuilt + inverse matrices + retained
+        // - Verification: rebuilt + 1 slice check buffer + inverse matrices + retained
+        // - Write: rebuilt + 1 write buffer + inverse matrices
+        let accum_min = self
+            .syndrome_bytes
+            .saturating_add(batch_bytes)
+            .saturating_add(matrix_bytes)
+            .saturating_add(base_bytes)
+            .saturating_add(retain_bytes);
+        let solve_min = self
+            .syndrome_bytes
+            .saturating_add(self.need.rebuilt_bytes)
+            .saturating_add(matrix_bytes)
+            .saturating_add(retain_bytes);
+        let verify_min = self
+            .need
+            .rebuilt_bytes
+            .saturating_add(check_bytes)
+            .saturating_add(matrix_bytes)
+            .saturating_add(retain_bytes);
+        let write_min = self
+            .need
+            .rebuilt_bytes
+            .saturating_add(write_buf_min)
+            .saturating_add(matrix_bytes);
+
+        accum_min.max(solve_min).max(verify_min).max(write_min)
+    }
+
+    /// Minimum working memory (in bytes) required to execute this plan.
+    pub fn memory_bytes(&self) -> u64 {
+        self.min_phase_memory_with_retain(0)
     }
 
     /// Estimate CPU + read-call cost for column repair vs standard whole-slice repair.
@@ -943,29 +1194,31 @@ impl ColumnRepairPlan {
                 .iter()
                 .filter(|d| !d.whole(&self.layout.spans[d.global]))
                 .count() as u64;
-            let retain_bytes = partial_count * self.layout.slice_size;
-            let extra_rereads = if min_mem + retain_bytes <= limit {
-                0
-            } else {
-                partial_count
-            };
+            let retain_bytes = partial_count.saturating_mul(self.layout.slice_size);
+            let extra_rereads =
+                if partial_count == 0 || self.min_phase_memory_with_retain(retain_bytes) <= limit {
+                    0
+                } else {
+                    partial_count
+                };
             let reads = base_reads + extra_rereads;
             let cost = accum_folds + solve_folds + reads * READ_CALL_PENALTY;
             (Some(cost), Some(reads))
         };
 
         let damaged_count = self.need.damaged_slices as u64;
-        let (standard_cost, standard_reads) =
-            if damaged_count as usize <= self.available_recovery_blocks {
-                let total_slices = self.layout.spans.len() as u64;
-                let present = total_slices - damaged_count;
-                let slice = self.layout.slice_size;
-                let folds = (damaged_count * present + damaged_count * damaged_count) * slice;
-                let reads = present;
-                (Some(folds + reads * READ_CALL_PENALTY), Some(reads))
-            } else {
-                (None, None)
-            };
+        let (standard_cost, standard_reads) = if self.standard_repair_solvable
+            && (damaged_count as usize) <= self.available_recovery_blocks
+        {
+            let total_slices = self.layout.spans.len() as u64;
+            let present = total_slices - damaged_count;
+            let slice = self.layout.slice_size;
+            let folds = (damaged_count * present + damaged_count * damaged_count) * slice;
+            let reads = present;
+            (Some(folds + reads * READ_CALL_PENALTY), Some(reads))
+        } else {
+            (None, None)
+        };
 
         let prefer_standard_repair = match (column_cost, standard_cost) {
             (Some(col), Some(std)) => std <= col,
@@ -1040,6 +1293,7 @@ pub fn plan_column_repair(
             singular_retries: 0,
             syndrome_bytes: 0,
             column_groups: 0,
+            standard_repair_solvable: false,
         });
     }
 
@@ -1051,6 +1305,12 @@ pub fn plan_column_repair(
             available: available_exps.len(),
         });
     }
+
+    let overflow_err = || {
+        RepairError::ContextCreation(
+            "column repair plan size overflows addressable memory".to_string(),
+        )
+    };
 
     // Group segments sharing identical erased-slice sets into classes.
     let mut class_of: HashMap<Vec<usize>, usize> = HashMap::default();
@@ -1065,20 +1325,145 @@ pub fn plan_column_repair(
         segment_class.push(class_idx);
     }
 
+    // Split segments into work units <= UNIT_BYTES and build coalesced read
+    // windows before allocating any dense GF(2^16) matrices.
+    let mut raw_units: Vec<(usize, u64, u64)> = Vec::new();
+    for (seg, &class_idx) in segments.iter().zip(&segment_class) {
+        let mut from = seg.from;
+        while from < seg.to {
+            let to = seg.to.min(from + UNIT_BYTES);
+            raw_units.push((class_idx, from, to));
+            from = to;
+        }
+    }
+
+    let reads = merge_windows(
+        raw_units.iter().map(|&(_, from, to)| (from, to)).collect(),
+        READ_GAP,
+    );
+    let mut read_pack_offsets = Vec::with_capacity(reads.len());
+    let mut packed_read_bytes_u64 = 0u64;
+    for &(lo, hi) in &reads {
+        let pack_off = usize::try_from(packed_read_bytes_u64).map_err(|_| overflow_err())?;
+        read_pack_offsets.push(pack_off);
+        packed_read_bytes_u64 = packed_read_bytes_u64
+            .checked_add(hi - lo)
+            .ok_or_else(overflow_err)?;
+    }
+    let packed_read_bytes = usize::try_from(packed_read_bytes_u64).map_err(|_| overflow_err())?;
+
+    let base_values_bytes = (layout.spans.len() as u64)
+        .checked_mul(2)
+        .ok_or_else(overflow_err)?;
+    let mut matrix_bytes = 0u64;
+    let mut per_class_scratch: Vec<u64> = Vec::with_capacity(erased_sets.len());
+    let mut max_class_scratch = 0u64;
+    for erased in &erased_sets {
+        let k = erased.len() as u64;
+        let k_sq = k.checked_mul(k).ok_or_else(overflow_err)?;
+        let inv_bytes = k_sq.checked_mul(2).ok_or_else(overflow_err)?;
+        matrix_bytes = matrix_bytes
+            .checked_add(inv_bytes)
+            .ok_or_else(overflow_err)?;
+        let mat_and_aug = k_sq.checked_mul(6).ok_or_else(overflow_err)?;
+        let meta = k.checked_mul(8).ok_or_else(overflow_err)?;
+        let scratch = mat_and_aug.checked_add(meta).ok_or_else(overflow_err)?;
+        max_class_scratch = max_class_scratch.max(scratch);
+        per_class_scratch.push(scratch);
+    }
+
+    let min_exec_mem = need
+        .rebuilt_bytes
+        .checked_add(matrix_bytes)
+        .and_then(|base| {
+            let phase1 = base.checked_add(packed_read_bytes_u64)?;
+            let phase2 = base.checked_add(need.rebuilt_bytes)?;
+            Some(phase1.max(phase2))
+        })
+        .ok_or_else(overflow_err)?;
+    let min_plan_peak = base_values_bytes
+        .checked_add(matrix_bytes)
+        .and_then(|base| base.checked_add(max_class_scratch))
+        .ok_or_else(overflow_err)?;
+
+    if let Some(limit) = memory_limit {
+        let required = min_exec_mem.max(min_plan_peak);
+        if required > limit as u64 {
+            return Err(RepairError::ContextCreation(format!(
+                "column repair needs at least {required} bytes of working memory, exceeding memory limit {limit} bytes"
+            )));
+        }
+    }
+
+    let budget_limit = memory_limit.unwrap_or(DEFAULT_COLUMN_MEMORY_LIMIT) as u64;
+    let inv_budget = budget_limit
+        .saturating_sub(base_values_bytes.saturating_add(matrix_bytes))
+        .max(max_class_scratch);
+
     let base_values = RecoveryBlockEncoder::new(0, layout.spans.len())
         .base_values()
         .to_vec();
 
-    let solved: Vec<Option<(Vec<u32>, Vec<u16>)>> = erased_sets
-        .par_iter()
-        .map(|erased| {
+    let mut solved: Vec<Option<(Vec<u32>, Vec<u16>)>> = Vec::with_capacity(erased_sets.len());
+    let mut start = 0usize;
+    while start < erased_sets.len() {
+        let mut end = start + 1;
+        let mut chunk_scratch = per_class_scratch[start];
+        while end < erased_sets.len() {
+            let next_scratch = chunk_scratch.saturating_add(per_class_scratch[end]);
+            if next_scratch > inv_budget {
+                break;
+            }
+            chunk_scratch = next_scratch;
+            end += 1;
+        }
+        if end - start == 1 {
+            let erased = &erased_sets[start];
             let k = erased.len();
             let rows = available_exps[..k].to_vec();
             let cols: Vec<u16> = erased.iter().map(|&g| base_values[g]).collect();
             let mat = decode_matrix(&cols, &rows);
-            invert_gf_matrix(&mat, k).map(|inv| (rows, inv))
-        })
-        .collect();
+            solved.push(invert_gf_matrix(&mat, k).map(|inv| (rows, inv)));
+        } else {
+            let chunk_solved: Vec<Option<(Vec<u32>, Vec<u16>)>> = erased_sets[start..end]
+                .par_iter()
+                .map(|erased| {
+                    let k = erased.len();
+                    let rows = available_exps[..k].to_vec();
+                    let cols: Vec<u16> = erased.iter().map(|&g| base_values[g]).collect();
+                    let mat = decode_matrix(&cols, &rows);
+                    invert_gf_matrix(&mat, k).map(|inv| (rows, inv))
+                })
+                .collect();
+            solved.extend(chunk_solved);
+        }
+        start = end;
+    }
+
+    let whole_count = damaged.len();
+    let standard_repair_solvable = if whole_count == 0 || whole_count > available_exps.len() {
+        false
+    } else {
+        let std_basis_bytes = (whole_count as u64)
+            .checked_mul(whole_count as u64)
+            .and_then(|v| v.checked_mul(2))
+            .and_then(|v| v.checked_add((whole_count as u64).checked_mul(8)?));
+        let within_budget = match std_basis_bytes {
+            Some(bytes) => {
+                base_values_bytes
+                    .saturating_add(matrix_bytes)
+                    .saturating_add(bytes)
+                    <= budget_limit
+            }
+            None => false,
+        };
+        if within_budget {
+            let std_cols: Vec<u16> = damaged.iter().map(|d| base_values[d.global]).collect();
+            select_independent_rows(&std_cols, &available_exps).len() == whole_count
+        } else {
+            true
+        }
+    };
 
     let mut singular_retries = 0u32;
     let mut chosen: Vec<(Vec<u32>, Vec<u16>)> = Vec::with_capacity(solved.len());
@@ -1137,17 +1522,6 @@ pub fn plan_column_repair(
         })
         .collect();
 
-    // Split segments into work units <= UNIT_BYTES.
-    let mut raw_units: Vec<(usize, u64, u64)> = Vec::new();
-    for (seg, &class_idx) in segments.iter().zip(&segment_class) {
-        let mut from = seg.from;
-        while from < seg.to {
-            let to = seg.to.min(from + UNIT_BYTES);
-            raw_units.push((class_idx, from, to));
-            from = to;
-        }
-    }
-
     // Build contiguous per-row syndrome runs.
     let mut slot_windows: Vec<Vec<(u64, u64)>> = vec![Vec::new(); rows_used.len()];
     for &(class_idx, from, to) in &raw_units {
@@ -1167,18 +1541,6 @@ pub fn plan_column_repair(
         }
         syndrome_bytes += offset as u64;
         runs.push(row_runs);
-    }
-
-    // Build coalesced read windows and packed buffer layout.
-    let reads = merge_windows(
-        raw_units.iter().map(|&(_, from, to)| (from, to)).collect(),
-        READ_GAP,
-    );
-    let mut read_pack_offsets = Vec::with_capacity(reads.len());
-    let mut packed_read_bytes = 0usize;
-    for &(lo, hi) in &reads {
-        read_pack_offsets.push(packed_read_bytes);
-        packed_read_bytes += (hi - lo) as usize;
     }
 
     let mut units = Vec::with_capacity(raw_units.len());
@@ -1237,6 +1599,7 @@ pub fn plan_column_repair(
         singular_retries,
         syndrome_bytes,
         column_groups: segments.len(),
+        standard_repair_solvable,
     };
 
     if let Some(limit) = memory_limit {
@@ -1289,20 +1652,63 @@ impl SimdBackend {
     }
 }
 
+enum TiledBatchScratch {
+    #[cfg(target_arch = "x86_64")]
+    GfniAvx512(Vec<GfniTable>),
+    #[cfg(target_arch = "x86_64")]
+    Shuffle2xAvx2(Vec<Shuffle2xTable>),
+    BitSliced(Vec<BatchXorSchedule>),
+}
+
+impl TiledBatchScratch {
+    fn new(backend: SimdBackend, output_count: usize) -> Self {
+        match backend {
+            #[cfg(target_arch = "x86_64")]
+            SimdBackend::GfniAvx512 => {
+                Self::GfniAvx512(vec![GfniTable::zeroed(); output_count * GFNI_BATCH_CAP])
+            }
+            #[cfg(target_arch = "x86_64")]
+            SimdBackend::Shuffle2xAvx2 => Self::Shuffle2xAvx2(vec![
+                Shuffle2xTable::zeroed();
+                output_count
+                    * SHUFFLE2X_BATCH_CAP
+            ]),
+            SimdBackend::BitSliced(_) => {
+                Self::BitSliced(vec![BatchXorSchedule::default(); output_count])
+            }
+        }
+    }
+
+    fn byte_size(backend: SimdBackend, output_count: usize) -> u64 {
+        let output_count = output_count as u64;
+        match backend {
+            #[cfg(target_arch = "x86_64")]
+            SimdBackend::GfniAvx512 => output_count
+                .saturating_mul(GFNI_BATCH_CAP as u64)
+                .saturating_mul(std::mem::size_of::<GfniTable>() as u64),
+            #[cfg(target_arch = "x86_64")]
+            SimdBackend::Shuffle2xAvx2 => output_count
+                .saturating_mul(SHUFFLE2X_BATCH_CAP as u64)
+                .saturating_mul(std::mem::size_of::<Shuffle2xTable>() as u64),
+            SimdBackend::BitSliced(_) => {
+                output_count.saturating_mul(std::mem::size_of::<BatchXorSchedule>() as u64)
+            }
+        }
+    }
+}
+
 enum TiledOutputAccumulator {
     #[cfg(target_arch = "x86_64")]
     GfniAvx512 {
         output_count: usize,
         chunk_len: usize,
         output_tiles: Vec<u8>,
-        batch_tables: Vec<GfniTable>,
     },
     #[cfg(target_arch = "x86_64")]
     Shuffle2xAvx2 {
         output_count: usize,
         chunk_len: usize,
         output_tiles: Vec<u8>,
-        batch_tables: Vec<Shuffle2xTable>,
     },
     BitSliced {
         isa: BitSliceIsa,
@@ -1310,11 +1716,27 @@ enum TiledOutputAccumulator {
         chunk_len: usize,
         plane_words: usize,
         output_tiles: Vec<u64>,
-        schedules: Vec<BatchXorSchedule>,
     },
 }
 
 impl TiledOutputAccumulator {
+    fn tile_bytes(backend: SimdBackend, output_count: usize, chunk_len: usize) -> u64 {
+        let output_count = output_count as u64;
+        match backend {
+            #[cfg(target_arch = "x86_64")]
+            SimdBackend::GfniAvx512 => {
+                output_count.saturating_mul(gfni_padded_bytes(chunk_len) as u64)
+            }
+            #[cfg(target_arch = "x86_64")]
+            SimdBackend::Shuffle2xAvx2 => {
+                output_count.saturating_mul(shuffle2x_padded_bytes(chunk_len) as u64)
+            }
+            SimdBackend::BitSliced(_) => output_count
+                .saturating_mul(total_words_for_bytes(chunk_len) as u64)
+                .saturating_mul(std::mem::size_of::<u64>() as u64),
+        }
+    }
+
     fn new(backend: SimdBackend, output_count: usize, chunk_len: usize) -> Self {
         match backend {
             #[cfg(target_arch = "x86_64")]
@@ -1324,7 +1746,6 @@ impl TiledOutputAccumulator {
                     output_count,
                     chunk_len,
                     output_tiles: vec![0u8; output_count * padded],
-                    batch_tables: vec![GfniTable::zeroed(); output_count * GFNI_BATCH_CAP],
                 }
             }
             #[cfg(target_arch = "x86_64")]
@@ -1334,10 +1755,6 @@ impl TiledOutputAccumulator {
                     output_count,
                     chunk_len,
                     output_tiles: vec![0u8; output_count * padded],
-                    batch_tables: vec![
-                        Shuffle2xTable::zeroed();
-                        output_count * SHUFFLE2X_BATCH_CAP
-                    ],
                 }
             }
             SimdBackend::BitSliced(isa) => {
@@ -1349,7 +1766,6 @@ impl TiledOutputAccumulator {
                     chunk_len,
                     plane_words,
                     output_tiles: vec![0u64; words],
-                    schedules: vec![BatchXorSchedule::default(); output_count],
                 }
             }
         }
@@ -1357,6 +1773,7 @@ impl TiledOutputAccumulator {
 
     fn flush_batch(
         &mut self,
+        scratch: &mut TiledBatchScratch,
         coeffs: &[u16],
         source_count: usize,
         source_indices: &[usize],
@@ -1365,16 +1782,19 @@ impl TiledOutputAccumulator {
         if source_indices.is_empty() || self.output_count() == 0 || self.chunk_len() == 0 {
             return;
         }
-        match self {
+        match (self, scratch) {
             #[cfg(target_arch = "x86_64")]
-            Self::GfniAvx512 {
-                output_count,
-                chunk_len,
-                output_tiles,
-                batch_tables,
-            } => unsafe {
+            (
+                Self::GfniAvx512 {
+                    output_count,
+                    chunk_len,
+                    output_tiles,
+                },
+                TiledBatchScratch::GfniAvx512(batch_tables),
+            ) => unsafe {
+                let need = *output_count * GFNI_BATCH_CAP;
                 flush_gfni_tile_slots(
-                    batch_tables,
+                    &mut batch_tables[..need],
                     coeffs,
                     source_count,
                     *output_count,
@@ -1386,14 +1806,17 @@ impl TiledOutputAccumulator {
                 );
             },
             #[cfg(target_arch = "x86_64")]
-            Self::Shuffle2xAvx2 {
-                output_count,
-                chunk_len,
-                output_tiles,
-                batch_tables,
-            } => unsafe {
+            (
+                Self::Shuffle2xAvx2 {
+                    output_count,
+                    chunk_len,
+                    output_tiles,
+                },
+                TiledBatchScratch::Shuffle2xAvx2(batch_tables),
+            ) => unsafe {
+                let need = *output_count * SHUFFLE2X_BATCH_CAP;
                 flush_shuffle2x_tile_slots(
-                    batch_tables,
+                    &mut batch_tables[..need],
                     coeffs,
                     source_count,
                     *output_count,
@@ -1404,17 +1827,19 @@ impl TiledOutputAccumulator {
                     &[],
                 );
             },
-            Self::BitSliced {
-                isa,
-                output_count,
-                chunk_len,
-                plane_words,
-                output_tiles,
-                schedules,
-            } => {
+            (
+                Self::BitSliced {
+                    isa,
+                    output_count,
+                    chunk_len,
+                    plane_words,
+                    output_tiles,
+                },
+                TiledBatchScratch::BitSliced(schedules),
+            ) => {
                 flush_bitsliced_tile_slots(
                     *isa,
-                    schedules,
+                    &mut schedules[..*output_count],
                     coeffs,
                     source_count,
                     *output_count,
@@ -1426,6 +1851,7 @@ impl TiledOutputAccumulator {
                     &[],
                 );
             }
+            _ => unreachable!("tiled batch scratch backend must match accumulator backend"),
         }
     }
 
@@ -1584,9 +2010,17 @@ fn xor_in_place(dst: &mut [u8], src: &[u8]) {
 
 /// Execute a planned [`ColumnRepairPlan`].
 ///
-/// Reconstructs only the damaged columns, verifies every rebuilt slice against
-/// its IFSC MD5 + CRC32 checksum, and commits writes through `file_access` only
-/// after all rebuilt slices pass verification.
+/// Reconstructs only the damaged columns and verifies every rebuilt slice
+/// against its IFSC MD5 + CRC32 checksum before issuing any writes through
+/// `file_access`. If verification fails (for example because actual corruption
+/// extends outside the reported `DamageMap` ranges), an error is returned with
+/// zero destination writes performed.
+///
+/// Writes are applied in-place across the repaired byte ranges and are not
+/// atomic or transactional as a multi-file batch: an I/O failure or process
+/// interruption mid-write leaves earlier ranges committed on disk. Callers must
+/// also keep destination files unmodified between `plan_column_repair` and
+/// completion of `execute_column_repair`.
 pub fn execute_column_repair(
     plan: &ColumnRepairPlan,
     set: &RecoverySetInfo,
@@ -1734,25 +2168,8 @@ fn execute_inner(
     }
     drop(recovery_provider);
 
-    // 3. Allocate tiled accumulators for units >= TILED_SIMD_MIN_BYTES.
-    let mut accumulators: Vec<Option<TiledOutputAccumulator>> = plan
-        .units
-        .iter()
-        .map(|u| {
-            let len = u.len();
-            if len >= TILED_SIMD_MIN_BYTES {
-                Some(TiledOutputAccumulator::new(
-                    backend,
-                    plan.classes[u.class].slots.len(),
-                    len,
-                ))
-            } else {
-                None
-            }
-        })
-        .collect();
-
-    // 4. Determine batch sizing & partial-slice retention within `limit`.
+    // 3. Account for Phase 1 (accumulation) memory within `limit`, falling back
+    // to zero-heap direct kernels if tiled accumulators or scratch exceed `limit`.
     let partial_map: HashMap<usize, usize> = plan
         .damaged
         .iter()
@@ -1761,20 +2178,99 @@ fn execute_inner(
         .map(|(idx, d)| (d.global, idx))
         .collect();
 
+    let retain_bytes = (partial_map.len() as u64).saturating_mul(slice_size as u64);
+    let retain_partial =
+        !partial_map.is_empty() && plan.min_phase_memory_with_retain(retain_bytes) <= limit;
+    let retained_budget = if retain_partial { retain_bytes } else { 0 };
+
+    let matrix_bytes: u64 = plan
+        .classes
+        .iter()
+        .map(|c| (c.inverse.len() * std::mem::size_of::<u16>()) as u64)
+        .sum();
+    let max_k = plan
+        .classes
+        .iter()
+        .map(|c| c.slots.len())
+        .max()
+        .unwrap_or(0);
+    let max_tiled_unit_len = plan
+        .units
+        .iter()
+        .map(Unit::len)
+        .filter(|&len| len >= TILED_SIMD_MIN_BYTES)
+        .max()
+        .unwrap_or(0);
+    let tiled_tiles_bytes: u64 = plan
+        .units
+        .iter()
+        .filter(|u| u.len() >= TILED_SIMD_MIN_BYTES)
+        .map(|u| {
+            TiledOutputAccumulator::tile_bytes(backend, plan.classes[u.class].slots.len(), u.len())
+        })
+        .fold(0u64, u64::saturating_add);
+    let one_accum_scratch = TiledBatchScratch::byte_size(backend, max_k);
+
     let packed_len = plan.packed_read_bytes.max(1);
     let batch_cap = backend.batch_capacity().min(plan.inputs.len().max(1));
-    let fixed_accum = plan.syndrome_bytes * 2;
-    let remaining_for_batches = limit.saturating_sub(fixed_accum);
-    let max_fit_sources = (remaining_for_batches / packed_len as u64).max(1) as usize;
+    let accum_base = plan
+        .syndrome_bytes
+        .saturating_add(matrix_bytes)
+        .saturating_add(retained_budget);
+    let accum_extra_for_tiled = tiled_tiles_bytes.saturating_add(
+        one_accum_scratch
+            .saturating_add(packed_len as u64)
+            .max(max_tiled_unit_len as u64),
+    );
+    let use_tiled_accum = max_tiled_unit_len >= TILED_SIMD_MIN_BYTES
+        && accum_base.saturating_add(accum_extra_for_tiled) <= limit;
 
-    let retain_bytes = partial_map.len() as u64 * slice_size as u64;
-    let single_batch_fit = max_fit_sources.min(batch_cap).max(1);
-    let double_buf = plan.inputs.len() > single_batch_fit
-        && remaining_for_batches >= (2 * single_batch_fit * packed_len) as u64;
+    let mut accumulators: Vec<Option<TiledOutputAccumulator>> = if use_tiled_accum {
+        plan.units
+            .iter()
+            .map(|u| {
+                let len = u.len();
+                (len >= TILED_SIMD_MIN_BYTES).then(|| {
+                    TiledOutputAccumulator::new(backend, plan.classes[u.class].slots.len(), len)
+                })
+            })
+            .collect()
+    } else {
+        (0..plan.units.len()).map(|_| None).collect()
+    };
+
+    // 4. Determine batch sizing and bounded accumulator worker scratch within `limit`.
+    let accum_fixed = accum_base.saturating_add(if use_tiled_accum {
+        tiled_tiles_bytes
+    } else {
+        0
+    });
+    let accum_avail = limit.saturating_sub(accum_fixed);
+    let accum_scratch_reserve = if use_tiled_accum {
+        one_accum_scratch
+    } else {
+        0
+    };
+    let rem_for_batches = accum_avail.saturating_sub(accum_scratch_reserve);
+    let single_batch_fit = ((rem_for_batches / packed_len as u64) as usize).clamp(1, batch_cap);
     let batch_width = single_batch_fit;
-    let batch_mem = if double_buf { 2 } else { 1 } * batch_width * packed_len;
-    let retain_partial = !partial_map.is_empty()
-        && remaining_for_batches.saturating_sub(batch_mem as u64) >= retain_bytes;
+    let single_batch_mem = (batch_width as u64).saturating_mul(packed_len as u64);
+    let double_buf = plan.inputs.len() > batch_width
+        && accum_avail.saturating_sub(accum_scratch_reserve) >= single_batch_mem.saturating_mul(2);
+    let batch_mem = if double_buf {
+        single_batch_mem.saturating_mul(2)
+    } else {
+        single_batch_mem
+    };
+    let scratch_budget = accum_avail
+        .saturating_sub(batch_mem)
+        .max(accum_scratch_reserve);
+    let max_threads = rayon::current_num_threads().max(1);
+    let accum_scratch_workers = if !use_tiled_accum || one_accum_scratch == 0 {
+        max_threads
+    } else {
+        (scratch_budget / one_accum_scratch).clamp(1, max_threads as u64) as usize
+    };
 
     let mut retained: HashMap<usize, Vec<u8>> = HashMap::default();
     let mut uncovered: BTreeSet<usize> = BTreeSet::new();
@@ -1825,6 +2321,9 @@ fn execute_inner(
                     scope.spawn(|_| {
                         accumulate_batch(
                             plan,
+                            backend,
+                            max_k,
+                            accum_scratch_workers,
                             cur_globals,
                             coeffs_ref,
                             cur_ref,
@@ -1847,6 +2346,9 @@ fn execute_inner(
             } else {
                 accumulate_batch(
                     plan,
+                    backend,
+                    max_k,
+                    accum_scratch_workers,
                     cur_globals,
                     &row_coeffs,
                     &cur_bufs,
@@ -1867,6 +2369,9 @@ fn execute_inner(
         } else {
             accumulate_batch(
                 plan,
+                backend,
+                max_k,
+                accum_scratch_workers,
                 cur_globals,
                 &row_coeffs,
                 &cur_bufs,
@@ -1888,76 +2393,144 @@ fn execute_inner(
     drop(next_bufs);
 
     // 6. Fold tiled accumulator outputs into `syndromes` and free tiled buffers.
-    let mut tmp = vec![0u8; UNIT_BYTES as usize];
-    for (u_idx, acc_opt) in accumulators.iter().enumerate() {
-        let Some(acc) = acc_opt else {
-            continue;
-        };
-        let unit = &plan.units[u_idx];
-        let len = unit.len();
-        let slots = &plan.classes[unit.class].slots;
-        let syn_offs = &plan.unit_syndrome_offsets[u_idx];
-        for (out_idx, (&slot, &syn_off)) in slots.iter().zip(syn_offs.iter()).enumerate() {
-            acc.finish_output_into(out_idx, &mut tmp[..len]);
-            xor_in_place(&mut syndromes[slot][syn_off..syn_off + len], &tmp[..len]);
+    if use_tiled_accum {
+        let mut tmp = vec![0u8; max_tiled_unit_len];
+        for (u_idx, acc_opt) in accumulators.iter_mut().enumerate() {
+            let Some(acc) = acc_opt.take() else {
+                continue;
+            };
+            let unit = &plan.units[u_idx];
+            let len = unit.len();
+            let slots = &plan.classes[unit.class].slots;
+            let syn_offs = &plan.unit_syndrome_offsets[u_idx];
+            for (out_idx, (&slot, &syn_off)) in slots.iter().zip(syn_offs.iter()).enumerate() {
+                acc.finish_output_into(out_idx, &mut tmp[..len]);
+                xor_in_place(&mut syndromes[slot][syn_off..syn_off + len], &tmp[..len]);
+            }
         }
     }
     drop(accumulators);
-    drop(tmp);
 
-    // 7. Solve linear systems for every unit's rebuilt columns.
+    // 7. Solve linear systems for every unit's rebuilt columns within `limit`.
     let mut rebuilt: Vec<Vec<u8>> = plan
         .units
         .iter()
         .map(|u| vec![0u8; u.len() * plan.classes[u.class].rows.len()])
         .collect();
 
-    rebuilt
-        .par_iter_mut()
-        .zip(plan.units.par_iter())
-        .zip(plan.unit_syndrome_offsets.par_iter())
-        .for_each(|((out_buf, unit), syn_offs)| {
-            let class = &plan.classes[unit.class];
-            let k = class.rows.len();
-            let len = unit.len();
-            let syn_slices: Vec<&[u8]> = class
-                .slots
-                .iter()
-                .zip(syn_offs.iter())
-                .map(|(&slot, &off)| &syndromes[slot][off..off + len])
-                .collect();
+    let max_solve_tile_mem = plan
+        .units
+        .iter()
+        .filter_map(|u| {
+            let k = plan.classes[u.class].rows.len();
+            let len = u.len();
+            (k >= 2 && len >= TILED_SIMD_MIN_BYTES)
+                .then(|| TiledOutputAccumulator::tile_bytes(backend, k, len))
+        })
+        .max()
+        .unwrap_or(0);
+    let max_solve_k = plan
+        .units
+        .iter()
+        .filter_map(|u| {
+            let k = plan.classes[u.class].rows.len();
+            (k >= 2 && u.len() >= TILED_SIMD_MIN_BYTES).then_some(k)
+        })
+        .max()
+        .unwrap_or(0);
+    let one_solve_scratch = TiledBatchScratch::byte_size(backend, max_solve_k);
+    let one_unit_solve_mem = max_solve_tile_mem.saturating_add(one_solve_scratch);
+    let solve_base = plan
+        .syndrome_bytes
+        .saturating_add(plan.need.rebuilt_bytes)
+        .saturating_add(matrix_bytes)
+        .saturating_add(retained_budget);
+    let solve_rem = limit.saturating_sub(solve_base);
 
-            if k == 1 {
-                let c = class.inverse[0];
-                if c == 1 {
-                    out_buf[..len].copy_from_slice(syn_slices[0]);
-                } else {
-                    gf16_mul_add_direct(syn_slices[0], &mut out_buf[..len], c);
-                }
-            } else if len >= TILED_SIMD_MIN_BYTES {
-                let mut acc = TiledOutputAccumulator::new(backend, k, len);
-                let step = backend.batch_capacity().min(k).max(1);
-                let mut start = 0usize;
-                while start < k {
-                    let end = (start + step).min(k);
-                    let indices: Vec<usize> = (start..end).collect();
-                    acc.flush_batch(&class.inverse, k, &indices, &syn_slices[start..end]);
-                    start = end;
-                }
-                for (i, dst) in out_buf.chunks_exact_mut(len).enumerate() {
-                    acc.finish_output_into(i, dst);
-                }
-            } else {
-                for (i, dst) in out_buf.chunks_exact_mut(len).enumerate() {
-                    for (r, &syn) in syn_slices.iter().enumerate() {
-                        let c = class.inverse[i * k + r];
-                        if c != 0 {
-                            gf16_mul_add_direct(syn, dst, c);
-                        }
-                    }
-                }
+    if one_unit_solve_mem == 0 || solve_rem < one_unit_solve_mem {
+        rebuilt
+            .par_iter_mut()
+            .zip(plan.units.par_iter())
+            .zip(plan.unit_syndrome_offsets.par_iter())
+            .for_each(|((out_buf, unit), syn_offs)| {
+                solve_unit(
+                    backend,
+                    out_buf,
+                    unit,
+                    syn_offs,
+                    &plan.classes,
+                    &syndromes,
+                    None,
+                );
+            });
+    } else {
+        let solve_workers = (solve_rem / one_unit_solve_mem).clamp(1, max_threads as u64) as usize;
+        if solve_workers == 1 {
+            let mut scratch = TiledBatchScratch::new(backend, max_solve_k);
+            for ((out_buf, unit), syn_offs) in rebuilt
+                .iter_mut()
+                .zip(plan.units.iter())
+                .zip(plan.unit_syndrome_offsets.iter())
+            {
+                solve_unit(
+                    backend,
+                    out_buf,
+                    unit,
+                    syn_offs,
+                    &plan.classes,
+                    &syndromes,
+                    Some(&mut scratch),
+                );
             }
-        });
+        } else if solve_workers >= max_threads {
+            rebuilt
+                .par_iter_mut()
+                .zip(plan.units.par_iter())
+                .zip(plan.unit_syndrome_offsets.par_iter())
+                .for_each_init(
+                    || TiledBatchScratch::new(backend, max_solve_k),
+                    |scratch, ((out_buf, unit), syn_offs)| {
+                        solve_unit(
+                            backend,
+                            out_buf,
+                            unit,
+                            syn_offs,
+                            &plan.classes,
+                            &syndromes,
+                            Some(scratch),
+                        );
+                    },
+                );
+        } else {
+            let chunk_size = rebuilt.len().div_ceil(solve_workers).max(1);
+            let actual_workers = rebuilt.len().div_ceil(chunk_size);
+            let mut scratches: Vec<TiledBatchScratch> = (0..actual_workers)
+                .map(|_| TiledBatchScratch::new(backend, max_solve_k))
+                .collect();
+            rebuilt
+                .par_chunks_mut(chunk_size)
+                .zip(plan.units.par_chunks(chunk_size))
+                .zip(plan.unit_syndrome_offsets.par_chunks(chunk_size))
+                .zip(scratches.par_iter_mut())
+                .for_each(|(((out_chunk, unit_chunk), syn_chunk), scratch)| {
+                    for ((out_buf, unit), syn_offs) in out_chunk
+                        .iter_mut()
+                        .zip(unit_chunk.iter())
+                        .zip(syn_chunk.iter())
+                    {
+                        solve_unit(
+                            backend,
+                            out_buf,
+                            unit,
+                            syn_offs,
+                            &plan.classes,
+                            &syndromes,
+                            Some(scratch),
+                        );
+                    }
+                });
+        }
+    }
     drop(syndromes);
 
     // 8. Map each damaged slice to its `(unit_idx, row_in_class)` pieces and verify IFSC.
@@ -1984,7 +2557,14 @@ fn execute_inner(
         .map(|d| d.global)
         .collect();
 
-    let per_check = plan.damaged.len().clamp(1, VERIFY_BATCH);
+    let verify_rem = limit.saturating_sub(
+        plan.need
+            .rebuilt_bytes
+            .saturating_add(matrix_bytes)
+            .saturating_add(retained_budget),
+    );
+    let per_check = (verify_rem / slice_size.max(1) as u64)
+        .clamp(1, plan.damaged.len().clamp(1, VERIFY_BATCH) as u64) as usize;
     let mut check_bufs: Vec<Vec<u8>> = (0..per_check).map(|_| vec![0u8; slice_size]).collect();
     let mut damaged_slices_reread = 0u32;
     let order: Vec<usize> = (0..plan.damaged.len()).collect();
@@ -2103,13 +2683,15 @@ fn execute_inner(
         }
     }
 
-    let mut write_buf = vec![0u8; WRITE_PIECE.min(plan.need.rebuilt_bytes.max(1)) as usize];
+    let write_rem = limit.saturating_sub(plan.need.rebuilt_bytes.saturating_add(matrix_bytes));
+    let write_cap = plan.need.rebuilt_bytes.min(write_rem).clamp(1, WRITE_PIECE) as usize;
+    let mut write_buf = vec![0u8; write_cap];
     let mut writes = 0u32;
     let mut bytes_written = 0u64;
 
     for (file_idx, start, end) in write_runs {
         let file_id = plan.layout.files[file_idx].id;
-        let file_base = plan.layout.first_slice[&file_id];
+        let file_base = plan.layout.files[file_idx].first_slice;
         let mut at = start;
         while at < end {
             let stop = end.min(at + write_buf.len() as u64);
@@ -2265,8 +2847,69 @@ fn precompute_batch_row_coeffs(
     coeffs
 }
 
+fn solve_unit(
+    backend: SimdBackend,
+    out_buf: &mut [u8],
+    unit: &Unit,
+    syn_offs: &[usize],
+    classes: &[Class],
+    syndromes: &[Vec<u8>],
+    scratch: Option<&mut TiledBatchScratch>,
+) {
+    let class = &classes[unit.class];
+    let k = class.rows.len();
+    let len = unit.len();
+    let syn_slices: Vec<&[u8]> = class
+        .slots
+        .iter()
+        .zip(syn_offs.iter())
+        .map(|(&slot, &off)| &syndromes[slot][off..off + len])
+        .collect();
+
+    if k == 1 {
+        let c = class.inverse[0];
+        if c == 1 {
+            out_buf[..len].copy_from_slice(syn_slices[0]);
+        } else {
+            gf16_mul_add_direct(syn_slices[0], &mut out_buf[..len], c);
+        }
+    } else if let Some(scratch) = scratch.filter(|_| len >= TILED_SIMD_MIN_BYTES) {
+        let mut acc = TiledOutputAccumulator::new(backend, k, len);
+        let step = backend.batch_capacity().min(k).max(1);
+        let mut start = 0usize;
+        while start < k {
+            let end = (start + step).min(k);
+            let indices: Vec<usize> = (start..end).collect();
+            acc.flush_batch(
+                scratch,
+                &class.inverse,
+                k,
+                &indices,
+                &syn_slices[start..end],
+            );
+            start = end;
+        }
+        for (i, dst) in out_buf.chunks_exact_mut(len).enumerate() {
+            acc.finish_output_into(i, dst);
+        }
+    } else {
+        for (i, dst) in out_buf.chunks_exact_mut(len).enumerate() {
+            for (r, &syn) in syn_slices.iter().enumerate() {
+                let c = class.inverse[i * k + r];
+                if c != 0 {
+                    gf16_mul_add_direct(syn, dst, c);
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn accumulate_batch(
     plan: &ColumnRepairPlan,
+    backend: SimdBackend,
+    max_k: usize,
+    scratch_workers: usize,
     globals: &[usize],
     row_coeffs: &[u16],
     batch_bufs: &[Vec<u8>],
@@ -2278,8 +2921,7 @@ fn accumulate_batch(
         return;
     }
 
-    // Build disjoint mutable views into `syndromes` for small units (< TILED_SIMD_MIN_BYTES)
-    // so every unit can be updated safely without locks.
+    // Handle small or un-tiled units directly into `syndromes` with zero extra heap scratch.
     let has_small = accumulators.iter().any(Option::is_none);
     if has_small {
         for (u_idx, acc_opt) in accumulators.iter().enumerate() {
@@ -2301,28 +2943,65 @@ fn accumulate_batch(
         }
     }
 
-    // Run tiled SIMD accumulators in parallel across units (or tiles inside large units).
+    if !accumulators.iter().any(Option::is_some) {
+        return;
+    }
+
+    // Run tiled SIMD accumulators in parallel bounded by `scratch_workers`.
     let indices: Vec<usize> = (0..batch_len).collect();
-    accumulators
-        .par_iter_mut()
-        .enumerate()
-        .for_each(|(u_idx, acc_opt)| {
-            let Some(acc) = acc_opt else {
-                return;
-            };
-            let unit = &plan.units[u_idx];
-            let len = unit.len();
-            let slots = &plan.classes[unit.class].slots;
-            let mut unit_coeffs = Vec::with_capacity(slots.len() * batch_len);
-            for &slot in slots {
-                unit_coeffs
-                    .extend_from_slice(&row_coeffs[slot * batch_len..(slot + 1) * batch_len]);
+    let process_unit = |u_idx: usize,
+                        acc: &mut TiledOutputAccumulator,
+                        scratch: &mut TiledBatchScratch| {
+        let unit = &plan.units[u_idx];
+        let len = unit.len();
+        let slots = &plan.classes[unit.class].slots;
+        let mut unit_coeffs = Vec::with_capacity(slots.len() * batch_len);
+        for &slot in slots {
+            unit_coeffs.extend_from_slice(&row_coeffs[slot * batch_len..(slot + 1) * batch_len]);
+        }
+        let direct_slots: Vec<&[u8]> = (0..batch_len)
+            .map(|b| &batch_bufs[b][unit.pack_offset..unit.pack_offset + len])
+            .collect();
+        acc.flush_batch(scratch, &unit_coeffs, batch_len, &indices, &direct_slots);
+    };
+
+    let threads = rayon::current_num_threads().max(1);
+    let workers = scratch_workers.clamp(1, threads);
+    if workers == 1 {
+        let mut scratch = TiledBatchScratch::new(backend, max_k);
+        for (u_idx, acc_opt) in accumulators.iter_mut().enumerate() {
+            if let Some(acc) = acc_opt {
+                process_unit(u_idx, acc, &mut scratch);
             }
-            let direct_slots: Vec<&[u8]> = (0..batch_len)
-                .map(|b| &batch_bufs[b][unit.pack_offset..unit.pack_offset + len])
-                .collect();
-            acc.flush_batch(&unit_coeffs, batch_len, &indices, &direct_slots);
-        });
+        }
+    } else if workers >= threads {
+        accumulators.par_iter_mut().enumerate().for_each_init(
+            || TiledBatchScratch::new(backend, max_k),
+            |scratch, (u_idx, acc_opt)| {
+                if let Some(acc) = acc_opt {
+                    process_unit(u_idx, acc, scratch);
+                }
+            },
+        );
+    } else {
+        let chunk_size = accumulators.len().div_ceil(workers).max(1);
+        let actual_workers = accumulators.len().div_ceil(chunk_size);
+        let mut scratches: Vec<TiledBatchScratch> = (0..actual_workers)
+            .map(|_| TiledBatchScratch::new(backend, max_k))
+            .collect();
+        accumulators
+            .par_chunks_mut(chunk_size)
+            .zip(scratches.par_iter_mut())
+            .enumerate()
+            .for_each(|(chunk_idx, (chunk, scratch))| {
+                let base = chunk_idx * chunk_size;
+                for (offset, acc_opt) in chunk.iter_mut().enumerate() {
+                    if let Some(acc) = acc_opt {
+                        process_unit(base + offset, acc, scratch);
+                    }
+                }
+            });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2448,8 +3127,9 @@ mod tests {
                 .collect();
             let coeffs = [1u16, 0x1234, 0xBEEF, 0, 1, 0x0042];
 
+            let mut scratch = TiledBatchScratch::new(backend, 2);
             let mut acc = TiledOutputAccumulator::new(backend, 2, len);
-            acc.flush_batch(&coeffs, 3, &[0, 1, 2], &[&src0, &src1, &src2]);
+            acc.flush_batch(&mut scratch, &coeffs, 3, &[0, 1, 2], &[&src0, &src1, &src2]);
 
             let mut actual0 = vec![0u8; len];
             let mut actual1 = vec![0u8; len];
