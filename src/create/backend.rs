@@ -641,9 +641,9 @@ impl CreateRecoveryBackend {
         }
 
         #[cfg(feature = "fearless-simd")]
-        if let TiledBackendState::FearlessSimd(state) = &self.state {
+        {
+            let TiledBackendState::FearlessSimd(state) = &self.state;
             state.finish(recovery_blocks, chunk_len, block_size);
-            return;
         }
 
         #[cfg(not(feature = "fearless-simd"))]

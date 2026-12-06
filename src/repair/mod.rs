@@ -886,108 +886,147 @@ impl RepairContext {
         let mut bytes_written = 0u64;
         let mut next_expected_offset: Option<u64> = Some(0);
 
-        for slice_index in 0..file_info.slice_count.as_usize() {
-            let actual_size = if slice_index == file_info.slice_count - 1 {
-                let remaining = file_info.file_length % self.recovery_set.slice_size;
-                if remaining == 0 {
-                    slice_size
-                } else {
-                    remaining as usize
-                }
-            } else {
-                slice_size
-            };
-
-            // Get slice data from either reconstructed or source file
-            if let Some(reconstructed_data) = reconstructed_slices.get(slice_index) {
-                // Write reconstructed slice, overlapping MD5 with disk write for large slices
-                debug!(
-                    "Writing reconstructed slice {} (size: {}, first 8 bytes: {:02x?})",
-                    slice_index,
-                    actual_size,
-                    &reconstructed_data[..8.min(reconstructed_data.len())]
-                );
-                let data = &reconstructed_data[..actual_size];
-                if actual_size >= PARALLEL_HASH_WRITE_THRESHOLD && rayon::current_num_threads() > 1
-                {
-                    let ((), write_res) = rayon::join(
-                        || md5_hasher.update(data),
-                        || write_slice_all(&mut out_file, data, &temp_path, slice_index),
-                    );
-                    write_res?;
-                } else {
-                    md5_hasher.update(data);
-                    write_slice_all(&mut out_file, data, &temp_path, slice_index)?;
-                }
-                bytes_written += actual_size as u64;
-                // Mark that we've broken the sequential read pattern
-                next_expected_offset = None;
-            } else if valid_slice_indices.contains(&slice_index) {
-                // Read from source file
-                if let Some(ref mut src_file) = source_file {
-                    // CRITICAL: Use actual block position from verification if available.
-                    // Comprehensive verification finds blocks via byte-by-byte scanning,
-                    // so blocks may be at DISPLACED positions (not at expected aligned offsets).
-                    // block_positions maps block_number -> actual_file_offset where the block was found.
-                    let offset = block_positions
-                        .and_then(|positions| positions.get(&(slice_index as u32)))
-                        .map(|&pos| pos as u64)
-                        .unwrap_or_else(|| (slice_index * slice_size) as u64);
-
-                    debug!(
-                        "Reading slice {} from offset {} ({})",
-                        slice_index,
-                        offset,
-                        if block_positions
-                            .is_some_and(|positions| positions.contains_key(&(slice_index as u32)))
-                        {
-                            "displaced position from verification"
-                        } else {
-                            "expected aligned position"
-                        }
-                    );
-
-                    // Only seek if we're not already at the right position (optimize sequential reads)
-                    if next_expected_offset != Some(offset) {
-                        seek_file(src_file, SeekFrom::Start(offset), file_path)?;
+        let mut write_body = |allow_overlap: bool| -> Result<()> {
+            for slice_index in 0..file_info.slice_count.as_usize() {
+                let actual_size = if slice_index == file_info.slice_count - 1 {
+                    let remaining = file_info.file_length % self.recovery_set.slice_size;
+                    if remaining == 0 {
+                        slice_size
+                    } else {
+                        remaining as usize
                     }
+                } else {
+                    slice_size
+                };
 
-                    let use_overlap = actual_size >= PARALLEL_HASH_WRITE_THRESHOLD
-                        && rayon::current_num_threads() > 1;
-                    let first_len = actual_size.min(buf_cap);
-                    read_slice_exact(src_file, &mut cur_buf[..first_len], file_path, slice_index)?;
-                    let mut cur_len = first_len;
-                    let mut remaining = actual_size - first_len;
+                // Get slice data from either reconstructed or source file
+                if let Some(reconstructed_data) = reconstructed_slices.get(slice_index) {
+                    // Write reconstructed slice, overlapping MD5 with disk write for large slices
+                    debug!(
+                        "Writing reconstructed slice {} (size: {}, first 8 bytes: {:02x?})",
+                        slice_index,
+                        actual_size,
+                        &reconstructed_data[..8.min(reconstructed_data.len())]
+                    );
+                    let data = &reconstructed_data[..actual_size];
+                    if allow_overlap && actual_size >= PARALLEL_HASH_WRITE_THRESHOLD {
+                        let ((), write_res) = rayon::join(
+                            || md5_hasher.update(data),
+                            || write_slice_all(&mut out_file, data, &temp_path, slice_index),
+                        );
+                        write_res?;
+                    } else {
+                        md5_hasher.update(data);
+                        write_slice_all(&mut out_file, data, &temp_path, slice_index)?;
+                    }
+                    bytes_written += actual_size as u64;
+                    // Mark that we've broken the sequential read pattern
+                    next_expected_offset = None;
+                } else if valid_slice_indices.contains(&slice_index) {
+                    // Read from source file
+                    if let Some(ref mut src_file) = source_file {
+                        // CRITICAL: Use actual block position from verification if available.
+                        // Comprehensive verification finds blocks via byte-by-byte scanning,
+                        // so blocks may be at DISPLACED positions (not at expected aligned offsets).
+                        // block_positions maps block_number -> actual_file_offset where the block was found.
+                        let offset = block_positions
+                            .and_then(|positions| positions.get(&(slice_index as u32)))
+                            .map(|&pos| pos as u64)
+                            .unwrap_or_else(|| (slice_index * slice_size) as u64);
 
-                    while remaining > 0 {
-                        let next_len = remaining.min(buf_cap);
+                        debug!(
+                            "Reading slice {} from offset {} ({})",
+                            slice_index,
+                            offset,
+                            if block_positions.is_some_and(|positions| {
+                                positions.contains_key(&(slice_index as u32))
+                            }) {
+                                "displaced position from verification"
+                            } else {
+                                "expected aligned position"
+                            }
+                        );
+
+                        // Only seek if we're not already at the right position (optimize sequential reads)
+                        if next_expected_offset != Some(offset) {
+                            seek_file(src_file, SeekFrom::Start(offset), file_path)?;
+                        }
+
+                        let use_overlap =
+                            allow_overlap && actual_size >= PARALLEL_HASH_WRITE_THRESHOLD;
+                        let first_len = actual_size.min(buf_cap);
+                        read_slice_exact(
+                            src_file,
+                            &mut cur_buf[..first_len],
+                            file_path,
+                            slice_index,
+                        )?;
+                        let mut cur_len = first_len;
+                        let mut remaining = actual_size - first_len;
+
+                        while remaining > 0 {
+                            let next_len = remaining.min(buf_cap);
+                            if use_overlap {
+                                let cur_slice = &cur_buf[..cur_len];
+                                let ((), (write_res, read_res)) = rayon::join(
+                                    || md5_hasher.update(cur_slice),
+                                    || {
+                                        rayon::join(
+                                            || {
+                                                write_slice_all(
+                                                    &mut out_file,
+                                                    cur_slice,
+                                                    &temp_path,
+                                                    slice_index,
+                                                )
+                                            },
+                                            || {
+                                                read_slice_exact(
+                                                    src_file,
+                                                    &mut next_buf[..next_len],
+                                                    file_path,
+                                                    slice_index,
+                                                )
+                                            },
+                                        )
+                                    },
+                                );
+                                write_res?;
+                                read_res?;
+                            } else {
+                                md5_hasher.update(&cur_buf[..cur_len]);
+                                write_slice_all(
+                                    &mut out_file,
+                                    &cur_buf[..cur_len],
+                                    &temp_path,
+                                    slice_index,
+                                )?;
+                                read_slice_exact(
+                                    src_file,
+                                    &mut next_buf[..next_len],
+                                    file_path,
+                                    slice_index,
+                                )?;
+                            }
+                            std::mem::swap(&mut cur_buf, &mut next_buf);
+                            cur_len = next_len;
+                            remaining -= next_len;
+                        }
+
                         if use_overlap {
                             let cur_slice = &cur_buf[..cur_len];
-                            let ((), (write_res, read_res)) = rayon::join(
+                            let ((), write_res) = rayon::join(
                                 || md5_hasher.update(cur_slice),
                                 || {
-                                    rayon::join(
-                                        || {
-                                            write_slice_all(
-                                                &mut out_file,
-                                                cur_slice,
-                                                &temp_path,
-                                                slice_index,
-                                            )
-                                        },
-                                        || {
-                                            read_slice_exact(
-                                                src_file,
-                                                &mut next_buf[..next_len],
-                                                file_path,
-                                                slice_index,
-                                            )
-                                        },
+                                    write_slice_all(
+                                        &mut out_file,
+                                        cur_slice,
+                                        &temp_path,
+                                        slice_index,
                                     )
                                 },
                             );
                             write_res?;
-                            read_res?;
                         } else {
                             md5_hasher.update(&cur_buf[..cur_len]);
                             write_slice_all(
@@ -996,43 +1035,29 @@ impl RepairContext {
                                 &temp_path,
                                 slice_index,
                             )?;
-                            read_slice_exact(
-                                src_file,
-                                &mut next_buf[..next_len],
-                                file_path,
-                                slice_index,
-                            )?;
                         }
-                        std::mem::swap(&mut cur_buf, &mut next_buf);
-                        cur_len = next_len;
-                        remaining -= next_len;
-                    }
 
-                    if use_overlap {
-                        let cur_slice = &cur_buf[..cur_len];
-                        let ((), write_res) = rayon::join(
-                            || md5_hasher.update(cur_slice),
-                            || write_slice_all(&mut out_file, cur_slice, &temp_path, slice_index),
-                        );
-                        write_res?;
+                        bytes_written += actual_size as u64;
+                        next_expected_offset = Some(offset + actual_size as u64);
                     } else {
-                        md5_hasher.update(&cur_buf[..cur_len]);
-                        write_slice_all(
-                            &mut out_file,
-                            &cur_buf[..cur_len],
-                            &temp_path,
-                            slice_index,
-                        )?;
+                        return Err(RepairError::ValidSliceMissingSource(slice_index));
                     }
-
-                    bytes_written += actual_size as u64;
-                    next_expected_offset = Some(offset + actual_size as u64);
                 } else {
-                    return Err(RepairError::ValidSliceMissingSource(slice_index));
+                    return Err(RepairError::SliceNotAvailable(slice_index));
                 }
-            } else {
-                return Err(RepairError::SliceNotAvailable(slice_index));
             }
+            Ok(())
+        };
+
+        match self.threads {
+            Some(t) if t <= 1 => write_body(false)?,
+            Some(t) if t != rayon::current_num_threads() => {
+                match rayon::ThreadPoolBuilder::new().num_threads(t).build() {
+                    Ok(pool) => pool.install(|| write_body(true))?,
+                    Err(_) => write_body(false)?,
+                }
+            }
+            _ => write_body(rayon::current_num_threads() > 1)?,
         }
 
         flush_writer(&mut out_file, &temp_path)?;

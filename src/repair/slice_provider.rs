@@ -1094,11 +1094,16 @@ mod tests {
         let mut f1 = NamedTempFile::new().unwrap();
         let slice_size = 4096usize;
         let data0: Vec<u8> = (0..(slice_size * 2))
-            .map(|i| ((i * 19 + 3) % 256) as u8)
+            .map(|i| ((i.wrapping_mul(19).wrapping_add(3)) ^ (i >> 8) ^ (i >> 12)) as u8)
             .collect();
         let data1: Vec<u8> = (0..(slice_size + 777))
-            .map(|i| ((i * 43 + 11) % 256) as u8)
+            .map(|i| ((i.wrapping_mul(43).wrapping_add(11)) ^ (i >> 7) ^ (i >> 11)) as u8)
             .collect();
+        assert_ne!(
+            &data0[..slice_size],
+            &data0[slice_size..],
+            "adjacent slices must differ so a dropped base offset is detected"
+        );
         f0.write_all(&data0).unwrap();
         f0.flush().unwrap();
         f1.write_all(&data1).unwrap();
@@ -1152,7 +1157,13 @@ mod tests {
             .map(|_| vec![0xAAu8; chunk_len])
             .collect();
         let mut dst_refs: Vec<&mut [u8]> = batch_bufs.iter_mut().map(Vec::as_mut_slice).collect();
-        let valid_counts = provider.read_chunks_into(&requests, &mut dst_refs).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let valid_counts = pool
+            .install(|| provider.read_chunks_into(&requests, &mut dst_refs))
+            .unwrap();
         drop(dst_refs);
 
         for (idx, &(slice_idx, off)) in requests.iter().enumerate() {

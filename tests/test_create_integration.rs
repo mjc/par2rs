@@ -280,6 +280,20 @@ fn forced_chunked_multivolume_create_repairs_with_par2cmdline() {
 
     context.create().unwrap();
 
+    let recovery_volume_count = fs::read_dir(temp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.ends_with(".par2") && name != "streamed.par2"
+        })
+        .count();
+    assert_eq!(
+        recovery_volume_count, 3,
+        "expected exactly 3 recovery volume files alongside streamed.par2"
+    );
+
     assert!(
         run_par2_verify(&par2_file).unwrap(),
         "par2cmdline-turbo failed to verify multi-chunk multi-volume streamed PAR2 set"

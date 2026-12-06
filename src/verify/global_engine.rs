@@ -1086,6 +1086,7 @@ impl GlobalVerificationEngine {
                 actual_file_size,
                 &mut buffer,
                 0,
+                0,
                 use_parallel_batch_tasks,
                 block_size,
                 file_size,
@@ -1532,6 +1533,7 @@ impl GlobalVerificationEngine {
                             &mut file,
                             actual_file_size,
                             &mut buffer,
+                            reentry_pos,
                             reentry_avail,
                             use_parallel_batch_tasks,
                             block_size,
@@ -2078,15 +2080,16 @@ impl GlobalVerificationEngine {
     }
 
     /// Lazily materialize `buffer` (`2 * block_size`) at `mismatch_offset` when a
-    /// large-block streaming segment encounters a mismatched block, syncing
-    /// `file_hasher` (which has already hashed up to `file_hasher_offset`) to the
-    /// exact post-read file cursor for Phase 2 rolling-CRC handoff.
+    /// large-block streaming segment encounters a mismatched block.
+    ///
+    /// Callers must restore `file_hasher` to its checkpoint at exact `mismatch_offset`
+    /// before calling this helper so every reloaded byte is hashed fresh and a
+    /// concurrent truncation or overwrite can never publish a stale file digest.
     #[allow(clippy::too_many_arguments)]
     fn handoff_large_block_mismatch(
         file: &mut std::fs::File,
         buffer: &mut super::types::ScanBuffer,
         mismatch_offset: u64,
-        file_hasher_offset: u64,
         block_size: super::types::BlockSize,
         state: &mut ScannerState,
         file_hasher: &mut Option<Phase2FileHasher>,
@@ -2109,10 +2112,14 @@ impl GlobalVerificationEngine {
 
         let outcome = read_full_or_eof(file, buffer.as_mut_slice());
         let loaded = outcome.bytes_read;
-        let mut io_ok = !outcome.hit_error;
-        let mut hit_eof = outcome.hit_error || loaded < buffer_capacity;
+        let io_ok = !outcome.hit_error;
+        let hit_eof = outcome.hit_error || loaded < buffer_capacity;
 
         if io_ok && loaded == 0 {
+            // We only enter mismatch handoff after reading a block at `mismatch_offset`,
+            // so 0 bytes on reload means the file was concurrently truncated; drop the
+            // file hasher rather than publishing a stale pre-truncation digest.
+            *file_hasher = None;
             state.buffer_position = BufferPosition::zero();
             state.bytes_in_buffer = BufferSize::new(0);
             return BatchedSegmentExit::CompletedEof;
@@ -2120,15 +2127,7 @@ impl GlobalVerificationEngine {
 
         if io_ok {
             if let Some(ref mut fmd5) = file_hasher {
-                let already_in_buf = file_hasher_offset.saturating_sub(mismatch_offset) as usize;
-                if loaded < already_in_buf {
-                    // File shrank between streaming read and Phase 2 reload.
-                    *file_hasher = None;
-                    io_ok = false;
-                    hit_eof = true;
-                } else if loaded > already_in_buf {
-                    fmd5.update_in_place(&buffer.as_slice()[already_in_buf..loaded]);
-                }
+                fmd5.update_in_place(&buffer.as_slice()[..loaded]);
             }
         } else {
             *file_hasher = None;
@@ -2151,6 +2150,10 @@ impl GlobalVerificationEngine {
     /// at `state.bytes_processed` without allocating a `2 * block_size` `ScanBuffer`
     /// unless a block actually mismatches.
     ///
+    /// On Phase 2 re-entry (`initial_avail > 0`), consumes the already-buffered bytes
+    /// in `buffer[initial_pos..initial_pos + initial_avail]` directly from RAM without
+    /// seeking back or rereading from disk (and without re-hashing them into `file_hasher`).
+    ///
     /// - Path A (`!compute_file_hashes && use_parallel_batch_tasks`, Unix `pread`):
     ///   fans out waves of full blocks across Rayon workers, each streaming L2-sized
     ///   256 KiB chunks (`QD = threads`, <= 4 MiB RAM).
@@ -2166,6 +2169,7 @@ impl GlobalVerificationEngine {
         file: &mut std::fs::File,
         actual_file_size: Option<u64>,
         buffer: &mut super::types::ScanBuffer,
+        initial_pos: usize,
         initial_avail: usize,
         use_parallel_batch_tasks: bool,
         block_size: super::types::BlockSize,
@@ -2178,13 +2182,166 @@ impl GlobalVerificationEngine {
         reporter_lock: &Mutex<&R>,
     ) -> BatchedSegmentExit {
         use super::types::{BufferPosition, BufferSize};
-        use crate::checksum::{crc_zero_pad, FileMd5Hasher, HashAccumulator};
+        use crate::checksum::{
+            compute_crc32, compute_md5, crc_zero_pad, FileMd5Hasher, HashAccumulator,
+        };
         use std::io::{Seek, SeekFrom};
 
         let block_size_usize = block_size.as_usize();
         let _ = actual_file_size;
         let mut curr_file_offset = state.bytes_processed.as_u64();
-        let already_hashed_until = curr_file_offset.saturating_add(initial_avail as u64);
+
+        // On Phase 2 re-entry, consume already-buffered bytes directly from `buffer`
+        // before reading any further bytes from `file`'s current cursor. Phase 2 has
+        // already fed `buffer[..initial_pos + initial_avail]` into `file_hasher`.
+        if initial_avail > 0 {
+            let buffer_capacity = buffer.as_slice().len();
+            let mut buf_pos = initial_pos;
+            let buf_end = initial_pos + initial_avail;
+
+            while buf_end - buf_pos >= block_size_usize {
+                let blk = &buffer.as_slice()[buf_pos..buf_pos + block_size_usize];
+                let md5_hash = compute_md5(blk);
+                let crc32 = compute_crc32(blk);
+                state.buffer_position = BufferPosition::zero();
+                let matched = self.match_checksums_with_hint(
+                    md5_hash,
+                    crc32,
+                    local_block_map,
+                    state,
+                    suggested_next,
+                );
+                if !matched.is_match() {
+                    let rem = buf_end - buf_pos;
+                    if buf_pos > 0 {
+                        buffer.as_mut_slice().copy_within(buf_pos..buf_end, 0);
+                    }
+                    let outcome = read_full_or_eof(file, &mut buffer.as_mut_slice()[rem..]);
+                    let loaded = rem + outcome.bytes_read;
+                    let io_ok = !outcome.hit_error;
+                    let hit_eof = outcome.hit_error || loaded < buffer_capacity;
+                    if io_ok {
+                        if let Some(ref mut fmd5) = file_hasher {
+                            if outcome.bytes_read > 0 {
+                                fmd5.update_in_place(&buffer.as_slice()[rem..loaded]);
+                            }
+                        }
+                    } else {
+                        *file_hasher = None;
+                    }
+                    state.buffer_position = BufferPosition::zero();
+                    state.bytes_in_buffer = BufferSize::new(loaded);
+                    if curr_file_offset > 0 {
+                        state.scan_phase.mark_advanced();
+                    }
+                    return BatchedSegmentExit::Mismatch {
+                        initial_crc: crc32,
+                        at_eof: hit_eof,
+                        io_error: !io_ok,
+                    };
+                }
+
+                state
+                    .bytes_processed
+                    .advance_by_bytes(block_size_usize as u64);
+                curr_file_offset = curr_file_offset.saturating_add(block_size_usize as u64);
+                buf_pos += block_size_usize;
+                state.scan_phase.mark_advanced();
+                if report_progress {
+                    Self::report_progress(reporter_lock, state, file_size);
+                }
+            }
+
+            let rem = buf_end - buf_pos;
+            if rem > 0 {
+                if buf_pos > 0 {
+                    buffer.as_mut_slice().copy_within(buf_pos..buf_end, 0);
+                }
+                let need = block_size_usize - rem;
+                let outcome =
+                    read_full_or_eof(file, &mut buffer.as_mut_slice()[rem..block_size_usize]);
+                if outcome.hit_error {
+                    *file_hasher = None;
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    return BatchedSegmentExit::StoppedOnIoError;
+                }
+                if let Some(ref mut fmd5) = file_hasher {
+                    if outcome.bytes_read > 0 {
+                        fmd5.update_in_place(&buffer.as_slice()[rem..rem + outcome.bytes_read]);
+                    }
+                }
+                let total = rem + outcome.bytes_read;
+                if outcome.bytes_read < need {
+                    let zero_pad = block_size_usize - total;
+                    let mut blk_md5 = FileMd5Hasher::new();
+                    blk_md5.update(&buffer.as_slice()[..total]);
+                    blk_md5.update_zero_pad(zero_pad);
+                    let md5_hash = Md5Hash::new(blk_md5.finalize_bytes());
+                    let crc32 = Crc32Value::new(crc_zero_pad(
+                        compute_crc32(&buffer.as_slice()[..total]).as_u32(),
+                        zero_pad,
+                    ));
+                    state.buffer_position = BufferPosition::zero();
+                    self.match_checksums_with_hint(
+                        md5_hash,
+                        crc32,
+                        local_block_map,
+                        state,
+                        suggested_next,
+                    );
+                    state.bytes_processed.advance_by_bytes(total as u64);
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    return BatchedSegmentExit::CompletedEof;
+                }
+
+                let blk = &buffer.as_slice()[..block_size_usize];
+                let md5_hash = compute_md5(blk);
+                let crc32 = compute_crc32(blk);
+                state.buffer_position = BufferPosition::zero();
+                let matched = self.match_checksums_with_hint(
+                    md5_hash,
+                    crc32,
+                    local_block_map,
+                    state,
+                    suggested_next,
+                );
+                if !matched.is_match() {
+                    let top_up =
+                        read_full_or_eof(file, &mut buffer.as_mut_slice()[block_size_usize..]);
+                    let loaded = block_size_usize + top_up.bytes_read;
+                    let io_ok = !top_up.hit_error;
+                    let hit_eof = top_up.hit_error || loaded < buffer_capacity;
+                    if io_ok {
+                        if let Some(ref mut fmd5) = file_hasher {
+                            if top_up.bytes_read > 0 {
+                                fmd5.update_in_place(&buffer.as_slice()[block_size_usize..loaded]);
+                            }
+                        }
+                    } else {
+                        *file_hasher = None;
+                    }
+                    state.buffer_position = BufferPosition::zero();
+                    state.bytes_in_buffer = BufferSize::new(loaded);
+                    if curr_file_offset > 0 {
+                        state.scan_phase.mark_advanced();
+                    }
+                    return BatchedSegmentExit::Mismatch {
+                        initial_crc: crc32,
+                        at_eof: hit_eof,
+                        io_error: !io_ok,
+                    };
+                }
+
+                state
+                    .bytes_processed
+                    .advance_by_bytes(block_size_usize as u64);
+                curr_file_offset = curr_file_offset.saturating_add(block_size_usize as u64);
+                state.scan_phase.mark_advanced();
+                if report_progress {
+                    Self::report_progress(reporter_lock, state, file_size);
+                }
+            }
+        }
 
         // Path A: Parallel `pread` full-block waves when full-file MD5 is skipped (repair scan).
         #[cfg(unix)]
@@ -2278,7 +2435,6 @@ impl GlobalVerificationEngine {
                                         file,
                                         buffer,
                                         mismatch_offset,
-                                        already_hashed_until,
                                         block_size,
                                         state,
                                         file_hasher,
@@ -2303,22 +2459,13 @@ impl GlobalVerificationEngine {
                     }
                 }
 
-                if did_pread || initial_avail > 0 {
+                if did_pread {
                     if file.seek(SeekFrom::Start(curr_file_offset)).is_err() {
                         state.bytes_in_buffer = BufferSize::new(0);
                         return BatchedSegmentExit::StoppedOnIoError;
                     }
                 }
             }
-        }
-
-        // Rewind to `curr_file_offset` on Phase 2 re-entry (where `file` cursor is at
-        // `curr_file_offset + initial_avail`). `already_hashed_until` ensures
-        // `file_hasher` skips bytes that Phase 2 already absorbed.
-        if initial_avail > 0 && file.seek(SeekFrom::Start(curr_file_offset)).is_err() {
-            *file_hasher = None;
-            state.bytes_in_buffer = BufferSize::new(0);
-            return BatchedSegmentExit::StoppedOnIoError;
         }
 
         // Path B: Double-buffered 1 MiB streaming overlapping read + file_md5 + (block_md5 + crc32).
@@ -2348,7 +2495,6 @@ impl GlobalVerificationEngine {
             let mut curr_len = first.bytes_read;
             let mut curr_hit_error = first.hit_error;
             let mut curr_is_eof = !curr_hit_error && curr_len < first_want;
-            let mut speculative_prefetch = initial_avail == 0;
 
             let mut block_bytes_read = 0usize;
             let mut block_md5 = FileMd5Hasher::new();
@@ -2356,7 +2502,6 @@ impl GlobalVerificationEngine {
             let mut hasher_at_block_start = file_hasher.clone();
 
             loop {
-                let chunk_file_offset = curr_file_offset.saturating_add(block_bytes_read as u64);
                 let new_block_bytes_read = block_bytes_read + curr_len;
                 let next_remaining_in_block = if new_block_bytes_read == block_size_usize {
                     block_size_usize
@@ -2364,10 +2509,7 @@ impl GlobalVerificationEngine {
                     block_size_usize - new_block_bytes_read
                 };
                 let next_want = chunk_cap.min(next_remaining_in_block);
-                let can_prefetch = speculative_prefetch && !curr_hit_error && !curr_is_eof;
-                let fmd5_slice_start = already_hashed_until
-                    .saturating_sub(chunk_file_offset)
-                    .min(curr_len as u64) as usize;
+                let can_prefetch = !curr_hit_error && !curr_is_eof;
 
                 if curr_hit_error {
                     *file_hasher = None;
@@ -2378,9 +2520,7 @@ impl GlobalVerificationEngine {
                 rayon::join(
                     || {
                         if let Some(ref mut fmd5) = file_hasher {
-                            if fmd5_slice_start < curr_len {
-                                fmd5.update_in_place(&cur_slice[fmd5_slice_start..]);
-                            }
+                            fmd5.update_in_place(cur_slice);
                         }
                     },
                     || {
@@ -2417,12 +2557,10 @@ impl GlobalVerificationEngine {
                     );
                     if !matched.is_match() {
                         *file_hasher = hasher_at_block_start;
-                        let hasher_offset = already_hashed_until.max(curr_file_offset);
                         return Self::handoff_large_block_mismatch(
                             file,
                             buffer,
                             curr_file_offset,
-                            hasher_offset,
                             block_size,
                             state,
                             file_hasher,
@@ -2438,7 +2576,6 @@ impl GlobalVerificationEngine {
                     if report_progress {
                         Self::report_progress(reporter_lock, state, file_size);
                     }
-                    speculative_prefetch = true;
                     hasher_at_block_start = file_hasher.clone();
                     block_md5 = FileMd5Hasher::new();
                     block_crc = crc32fast::Hasher::new();
@@ -2473,14 +2610,9 @@ impl GlobalVerificationEngine {
                     return BatchedSegmentExit::CompletedEof;
                 }
 
-                let next_outcome = if can_prefetch {
-                    prefetch_outcome.expect("prefetch_outcome set when can_prefetch")
-                } else {
-                    read_full_or_eof(file, &mut curr_chunk[..next_want])
-                };
-                if can_prefetch {
-                    std::mem::swap(&mut curr_chunk, &mut next_chunk);
-                }
+                let next_outcome =
+                    prefetch_outcome.expect("prefetch_outcome set when can_prefetch");
+                std::mem::swap(&mut curr_chunk, &mut next_chunk);
 
                 if next_outcome.bytes_read == 0 {
                     if next_outcome.hit_error {
@@ -2530,6 +2662,18 @@ impl GlobalVerificationEngine {
             BlockOnly(FileMd5Hasher),
         }
 
+        impl SingleThreadHasher {
+            fn checkpoint_file_hasher(&self) -> Option<Phase2FileHasher> {
+                match self {
+                    Self::Dual(dual) => Some(Phase2FileHasher::DualLane(
+                        HashAccumulator::from_dual(dual.clone()),
+                    )),
+                    Self::Streaming { file, .. } => Some(Phase2FileHasher::Streaming(file.clone())),
+                    Self::BlockOnly(_) => None,
+                }
+            }
+        }
+
         let mut hasher = match file_hasher.take() {
             Some(Phase2FileHasher::DualLane(acc)) => SingleThreadHasher::Dual(acc.into_dual()),
             Some(Phase2FileHasher::Streaming(stream)) => SingleThreadHasher::Streaming {
@@ -2540,6 +2684,7 @@ impl GlobalVerificationEngine {
         };
 
         loop {
+            let hasher_at_block_start = hasher.checkpoint_file_hasher();
             let mut block_bytes_read = 0usize;
             let mut block_crc = crc32fast::Hasher::new();
             let mut hit_eof = false;
@@ -2557,29 +2702,17 @@ impl GlobalVerificationEngine {
                 let want = (block_size_usize - block_bytes_read).min(scratch.len());
                 let outcome = read_full_or_eof(file, &mut scratch[..want]);
                 if outcome.bytes_read > 0 {
-                    let chunk_file_offset =
-                        curr_file_offset.saturating_add(block_bytes_read as u64);
                     let slice = &scratch[..outcome.bytes_read];
                     block_crc.update(slice);
-                    let split = already_hashed_until
-                        .saturating_sub(chunk_file_offset)
-                        .min(slice.len() as u64) as usize;
                     match hasher {
                         SingleThreadHasher::Dual(ref mut dual) => {
-                            if split > 0 {
-                                dual.update_lane1(&slice[..split]);
-                            }
-                            if split < slice.len() {
-                                dual.update_both(&slice[split..]);
-                            }
+                            dual.update_both(slice);
                         }
                         SingleThreadHasher::Streaming {
                             ref mut file,
                             ref mut block,
                         } => {
-                            if split < slice.len() {
-                                file.update(&slice[split..]);
-                            }
+                            file.update(slice);
                             block.update(slice);
                         }
                         SingleThreadHasher::BlockOnly(ref mut block) => {
@@ -2684,22 +2817,11 @@ impl GlobalVerificationEngine {
                 suggested_next,
             );
             if !matched.is_match() {
-                *file_hasher = match hasher {
-                    SingleThreadHasher::Dual(dual) => {
-                        Some(Phase2FileHasher::DualLane(HashAccumulator::from_dual(dual)))
-                    }
-                    SingleThreadHasher::Streaming { file, .. } => {
-                        Some(Phase2FileHasher::Streaming(file))
-                    }
-                    SingleThreadHasher::BlockOnly(_) => None,
-                };
-                let hasher_offset = already_hashed_until
-                    .max(curr_file_offset.saturating_add(block_size_usize as u64));
+                *file_hasher = hasher_at_block_start;
                 return Self::handoff_large_block_mismatch(
                     file,
                     buffer,
                     curr_file_offset,
-                    hasher_offset,
                     block_size,
                     state,
                     file_hasher,
@@ -6875,6 +6997,37 @@ mod tests {
         let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
         let reporter = SilentVerificationReporter;
         let reporter_lock = Mutex::new(&reporter);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let run_scan = |path: &Path, len: usize, compute_hashes: bool, parallel: bool| {
+            let run = || {
+                let prev = TEST_LARGE_BLOCK_STREAMING_THRESHOLD.with(|c| {
+                    let old = c.get();
+                    c.set(16 * 1024);
+                    old
+                });
+                let _inner_guard = ThresholdGuard(prev);
+                TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
+                let out = engine.scan_single_file_with_options(
+                    path,
+                    FileSize::new(len as u64),
+                    Some(file_id),
+                    compute_hashes,
+                    parallel,
+                    true,
+                    &reporter_lock,
+                );
+                let reentries = TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get());
+                (out, reentries)
+            };
+            if parallel {
+                pool.install(run)
+            } else {
+                run()
+            }
+        };
 
         // 1. Intact file across all 3 paths:
         //    (true, false) -> Path A (parallel pread waves)
@@ -6884,15 +7037,7 @@ mod tests {
         for (parallel, compute_hashes) in
             [(true, false), (true, true), (false, true), (false, false)]
         {
-            let (map, meta) = engine.scan_single_file_with_options(
-                &orig_path,
-                FileSize::new(original.len() as u64),
-                Some(file_id),
-                compute_hashes,
-                parallel,
-                true,
-                &reporter_lock,
-            );
+            let ((map, meta), _) = run_scan(&orig_path, original.len(), compute_hashes, parallel);
             assert_eq!(map.len(), full_block_count + 1);
             assert_eq!(meta.found_blocks.len(), full_block_count + 1);
             for blk in 0..=(full_block_count as u32) {
@@ -6928,17 +7073,8 @@ mod tests {
                 .unwrap();
 
         for (parallel, compute_hashes) in [(true, false), (true, true), (false, true)] {
-            TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
-            let (map, meta) = engine.scan_single_file_with_options(
-                &damaged_path,
-                FileSize::new(damaged.len() as u64),
-                Some(file_id),
-                compute_hashes,
-                parallel,
-                true,
-                &reporter_lock,
-            );
-            let reentries = TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get());
+            let ((map, meta), reentries) =
+                run_scan(&damaged_path, damaged.len(), compute_hashes, parallel);
             assert!(
                 reentries >= 1,
                 "expected large-block damaged scan (parallel={parallel}, hashes={compute_hashes}) to re-enter streaming Phase 1"
@@ -6972,17 +7108,8 @@ mod tests {
                 .unwrap();
 
         for (parallel, compute_hashes) in [(true, false), (true, true), (false, true)] {
-            TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
-            let (map, meta) = engine.scan_single_file_with_options(
-                &displaced_path,
-                FileSize::new(displaced.len() as u64),
-                Some(file_id),
-                compute_hashes,
-                parallel,
-                true,
-                &reporter_lock,
-            );
-            let reentries = TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get());
+            let ((map, meta), reentries) =
+                run_scan(&displaced_path, displaced.len(), compute_hashes, parallel);
             assert!(
                 reentries >= 1,
                 "expected large-block displaced scan (parallel={parallel}, hashes={compute_hashes}) to re-enter streaming Phase 1"
@@ -7088,17 +7215,35 @@ mod tests {
         let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
         let reporter = SilentVerificationReporter;
         let reporter_lock = Mutex::new(&reporter);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let run_parallel_path_b = |path: &Path, len: usize| {
+            pool.install(|| {
+                let prev = TEST_LARGE_BLOCK_STREAMING_THRESHOLD.with(|c| {
+                    let old = c.get();
+                    c.set(1024 * 1024);
+                    old
+                });
+                let _inner_guard = ThresholdGuard(prev);
+                TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
+                let out = engine.scan_single_file_with_options(
+                    path,
+                    FileSize::new(len as u64),
+                    Some(file_id),
+                    true,
+                    true,
+                    true,
+                    &reporter_lock,
+                );
+                let reentries = TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get());
+                (out, reentries)
+            })
+        };
 
         // Intact Path B (parallel=true, compute_file_hashes=true)
-        let (map, meta) = engine.scan_single_file_with_options(
-            &orig_path,
-            FileSize::new(original.len() as u64),
-            Some(file_id),
-            true,
-            true,
-            true,
-            &reporter_lock,
-        );
+        let ((map, meta), _) = run_parallel_path_b(&orig_path, original.len());
         assert_eq!(map.len(), full_block_count + 1);
         assert_eq!(meta.actual_file_hash, Some(orig_hashes.hash_full));
         assert_eq!(meta.actual_file_hash_16k, Some(orig_hashes.hash_16k));
@@ -7117,17 +7262,8 @@ mod tests {
                 .compute_file_hashes()
                 .unwrap();
 
-        TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
-        let (map, meta) = engine.scan_single_file_with_options(
-            &damaged_path,
-            FileSize::new(damaged.len() as u64),
-            Some(file_id),
-            true,
-            true,
-            true,
-            &reporter_lock,
-        );
-        assert!(TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get()) >= 1);
+        let ((map, meta), reentries) = run_parallel_path_b(&damaged_path, damaged.len());
+        assert!(reentries >= 1);
         assert_eq!(map.len(), full_block_count);
         assert!(!meta.found_blocks.iter().any(|&(_, _, b)| b == 1));
         assert_eq!(meta.actual_file_hash, Some(damaged_hashes.hash_full));

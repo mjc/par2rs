@@ -4,25 +4,32 @@
 
 use super::error::{CreateError, CreateResult};
 use super::error_helpers::{
-    create_file, create_new_output_file, get_metadata, open_for_reading, packet_write_error,
+    create_new_output_file, get_metadata, open_for_reading, packet_write_error,
 };
 use super::packet_generator::generate_recovery_set_id;
 use super::progress::CreateReporter;
 use super::source_file::{normalize_packet_path, packet_name_from_path, SourceFileInfo};
-use super::types::CreateConfig;
+use super::types::{CreateConfig, RecoveryFileScheme};
 use crate::checksum::md5x2::Md5State;
 use crate::create::backend::{BatchInputSlot, CreateRecoveryBackend};
 use crate::domain::{BlockSize, ChunkSize, RecoverySetId, SourceBlockCount};
 use crate::reed_solomon::AlignedVec;
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 const DEFAULT_MEMORY_LIMIT: usize = 1024 * 1024 * 1024; // 1 GiB
 const MAX_CREATE_CHUNK_SIZE: usize = 32 * 1024 * 1024;
 const RECOVERY_PACKET_TYPE: &[u8; 16] = b"PAR 2.0\0RecvSlic";
 const MULTI_CHUNK_MD5_BUF_BYTES: usize = 1024 * 1024;
 const MAX_STREAM_WRITE_SLOTS: usize = 16;
+const MAX_OPEN_VOLUME_WRITERS: usize = 64;
+
+static STAGED_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn default_output_base_path(output_name: &str) -> PathBuf {
     Path::new(output_name)
@@ -111,17 +118,18 @@ fn plan_create_chunk_and_batch(
 ) -> (usize, usize) {
     let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
     let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+    let stream_write_slots = recovery_block_count.min(MAX_STREAM_WRITE_SLOTS);
     let max_batch_cap = backend_batch_cap.min(source_block_count).max(1);
+    let fixed_slots = recovery_block_count
+        .saturating_add(staging_slots)
+        .saturating_add(stream_write_slots);
     let slots_for = |cap: usize| -> usize {
         let raw_batch_slots = if source_block_count > cap {
             cap.saturating_mul(2)
         } else {
             cap
         };
-        recovery_block_count
-            .saturating_add(staging_slots)
-            .saturating_add(raw_batch_slots)
-            .max(1)
+        fixed_slots.saturating_add(raw_batch_slots).max(1)
     };
 
     let full_slots = slots_for(max_batch_cap);
@@ -133,10 +141,14 @@ fn plan_create_chunk_and_batch(
     // keep chunk_size == block_size so we avoid a second full-file MD5 read.
     if block_size > 0 && block_size <= MAX_CREATE_CHUNK_SIZE {
         let max_total_slots = memory_limit / block_size;
-        let fixed_slots = recovery_block_count.saturating_add(staging_slots);
         if max_total_slots > fixed_slots {
             let max_raw_slots = max_total_slots - fixed_slots;
-            let shrunk_cap = (max_raw_slots / 2).min(max_batch_cap);
+            let shrunk_cap =
+                if source_block_count <= max_batch_cap && source_block_count <= max_raw_slots {
+                    source_block_count
+                } else {
+                    (max_raw_slots / 2).min(max_batch_cap)
+                };
             if shrunk_cap >= 1 && block_size.saturating_mul(slots_for(shrunk_cap)) <= memory_limit {
                 return (block_size, shrunk_cap);
             }
@@ -146,10 +158,9 @@ fn plan_create_chunk_and_batch(
     // Multi-chunk mode: cap batch_cap when recovery_block_count is smaller than
     // the backend's wide batch cap (e.g. 16 recovery blocks on 64-slot GFNI) so
     // raw batch buffers do not consume ~88% of memory_limit and shrink chunk_size
-    // (tripling disk seeks), and account for per-worker streaming write buffers.
+    // (tripling disk seeks).
     let multi_batch_cap = max_batch_cap.min(recovery_block_count.max(16)).max(1);
-    let stream_write_slots = recovery_block_count.min(MAX_STREAM_WRITE_SLOTS);
-    let multi_slots = slots_for(multi_batch_cap).saturating_add(stream_write_slots);
+    let multi_slots = slots_for(multi_batch_cap);
     let chunk_size = memory_limit / multi_slots;
     let aligned = chunk_size & !3;
     (
@@ -284,31 +295,227 @@ impl VolumeWriter {
     }
 }
 
-/// Removes newly created output files if creation fails before completion.
+/// Bounded pool of open `VolumeWriter` handles for streaming recovery chunks.
+/// Keeps all handles directly open when `volume_count <= MAX_OPEN_VOLUME_WRITERS`
+/// (zero locking overhead), and falls back to an LRU handle cache when a PAR2 set
+/// spans more volumes than the open-file cap.
+enum VolumeWriterPool {
+    Direct(Vec<VolumeWriter>),
+    Cached {
+        paths: Vec<PathBuf>,
+        cache: Mutex<VolumeWriterCache>,
+    },
+}
+
+struct VolumeWriterCache {
+    map: FxHashMap<usize, Arc<VolumeWriter>>,
+    order: VecDeque<usize>,
+    cap: usize,
+}
+
+impl VolumeWriterCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            map: FxHashMap::default(),
+            order: VecDeque::with_capacity(cap),
+            cap: cap.max(1),
+        }
+    }
+
+    fn get_or_open(&mut self, vol_idx: usize, path: &Path) -> std::io::Result<Arc<VolumeWriter>> {
+        if let Some(writer) = self.map.get(&vol_idx) {
+            return Ok(Arc::clone(writer));
+        }
+        if self.map.len() >= self.cap {
+            if let Some(evicted) = self.order.pop_front() {
+                if let Some(old_writer) = self.map.remove(&evicted) {
+                    let _ = old_writer.flush();
+                }
+            }
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
+        let writer = Arc::new(VolumeWriter::new(file, path.to_path_buf()));
+        self.map.insert(vol_idx, Arc::clone(&writer));
+        self.order.push_back(vol_idx);
+        Ok(writer)
+    }
+}
+
+impl VolumeWriterPool {
+    fn new(staged_paths: Vec<PathBuf>, open_files: Vec<std::fs::File>) -> Self {
+        if staged_paths.len() <= MAX_OPEN_VOLUME_WRITERS {
+            let writers = staged_paths
+                .into_iter()
+                .zip(open_files)
+                .map(|(path, file)| VolumeWriter::new(file, path))
+                .collect();
+            Self::Direct(writers)
+        } else {
+            // Drop pre-created handles so total open FDs stay bounded to MAX_OPEN_VOLUME_WRITERS.
+            drop(open_files);
+            Self::Cached {
+                paths: staged_paths,
+                cache: Mutex::new(VolumeWriterCache::new(MAX_OPEN_VOLUME_WRITERS)),
+            }
+        }
+    }
+
+    fn path_for(&self, vol_idx: usize) -> &Path {
+        match self {
+            Self::Direct(writers) => &writers[vol_idx].path,
+            Self::Cached { paths, .. } => &paths[vol_idx],
+        }
+    }
+
+    fn write_all_at(&self, vol_idx: usize, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Direct(writers) => writers[vol_idx].write_all_at(offset, data),
+            Self::Cached { paths, cache } => {
+                let writer = {
+                    let mut guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.get_or_open(vol_idx, &paths[vol_idx])?
+                };
+                writer.write_all_at(offset, data)
+            }
+        }
+    }
+
+    fn flush_volume(&self, vol_idx: usize) -> std::io::Result<()> {
+        match self {
+            Self::Direct(writers) => writers[vol_idx].flush(),
+            Self::Cached { cache, .. } => {
+                let writer = {
+                    let guard = cache.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.map.get(&vol_idx).cloned()
+                };
+                if let Some(writer) = writer {
+                    writer.flush()?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Removes staged temporary output files created by this run if creation fails
+/// before all outputs are atomically published.
 struct CreatedOutputGuard {
-    created_paths: Vec<PathBuf>,
+    staged_paths: Vec<PathBuf>,
 }
 
 impl CreatedOutputGuard {
     fn new() -> Self {
         Self {
-            created_paths: Vec::new(),
+            staged_paths: Vec::new(),
         }
     }
 
     fn record(&mut self, path: PathBuf) {
-        self.created_paths.push(path);
+        self.staged_paths.push(path);
     }
 
-    fn commit(mut self) {
-        self.created_paths.clear();
+    fn release(&mut self, path: &Path) {
+        if let Some(pos) = self.staged_paths.iter().position(|p| p == path) {
+            self.staged_paths.swap_remove(pos);
+        }
     }
 }
 
 impl Drop for CreatedOutputGuard {
     fn drop(&mut self) {
-        for path in &self.created_paths {
+        for path in &self.staged_paths {
             let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Exclusively create a sibling temporary file for `dest` and register it with
+/// `guard` so only files created by this operation are ever cleaned up on error.
+fn create_staged_output_file(
+    dest: &Path,
+    guard: &mut CreatedOutputGuard,
+) -> CreateResult<(PathBuf, std::fs::File)> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = dest
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.par2");
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = STAGED_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let staged_path = parent.join(format!(".{base_name}.par2rs.tmp.{pid}.{seq}"));
+        match create_new_output_file(&staged_path) {
+            Ok(file) => {
+                guard.record(staged_path.clone());
+                return Ok((staged_path, file));
+            }
+            Err(CreateError::FileCreateError { ref source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(CreateError::FileCreateError {
+        file: dest.to_string_lossy().to_string(),
+        source: std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary staging file",
+        ),
+    })
+}
+
+/// Atomically publish a completed staged file to `dest`.
+/// When `overwrite_existing` is true, replaces any existing file only after all
+/// encoding succeeded; when false, uses `hard_link` so concurrent creation cannot
+/// be clobbered.
+fn publish_staged_file(
+    staged: &Path,
+    dest: &Path,
+    overwrite_existing: bool,
+    guard: &mut CreatedOutputGuard,
+) -> CreateResult<()> {
+    if overwrite_existing {
+        std::fs::rename(staged, dest).map_err(|e| CreateError::FileCreateError {
+            file: dest.to_string_lossy().to_string(),
+            source: e,
+        })?;
+        guard.release(staged);
+        return Ok(());
+    }
+
+    match std::fs::hard_link(staged, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(staged);
+            guard.release(staged);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            Err(CreateError::FileCreateError {
+                file: dest.to_string_lossy().to_string(),
+                source: e,
+            })
+        }
+        Err(_) => {
+            if dest.exists() {
+                return Err(CreateError::FileCreateError {
+                    file: dest.to_string_lossy().to_string(),
+                    source: std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "output file already exists",
+                    ),
+                });
+            }
+            std::fs::rename(staged, dest).map_err(|e| CreateError::FileCreateError {
+                file: dest.to_string_lossy().to_string(),
+                source: e,
+            })?;
+            guard.release(staged);
+            Ok(())
         }
     }
 }
@@ -440,7 +647,8 @@ fn encode_and_stream_recovery_files(
     first_recovery_block: u32,
     recovery_set_id: RecoverySetId,
     recovery_targets: &[RecoveryWriteTarget],
-    volume_writers: &[VolumeWriter],
+    volume_writers: &VolumeWriterPool,
+    memory_limit: usize,
     thread_count: usize,
     reporter: &dyn CreateReporter,
 ) -> CreateResult<(Vec<[u8; 68]>, Vec<FileHashState>)> {
@@ -720,8 +928,12 @@ fn encode_and_stream_recovery_files(
                             backend.finish_recovery_chunk_into(r_idx, out_slice);
                             md5_state.update(out_slice);
                             let target = recovery_targets[r_idx];
-                            volume_writers[target.vol_idx]
-                                .write_all_at(target.data_offset + block_offset, out_slice)
+                            volume_writers
+                                .write_all_at(
+                                    target.vol_idx,
+                                    target.data_offset + block_offset,
+                                    out_slice,
+                                )
                                 .map_err(|e| packet_write_error("recovery packet", e))?;
                         }
                         Ok::<_, CreateError>(())
@@ -742,63 +954,118 @@ fn encode_and_stream_recovery_files(
 
     // Finalize file MD5s and block checksums.
     // In multi-chunk mode (chunk_size < block_size), blocks of a multi-block file
-    // are read in transposed chunk-major order, so hash multi-block files in
-    // parallel using 1 MiB sequential read buffers.
+    // are read in transposed chunk-major order, so hash multi-block files using
+    // bounded sequential read buffers that stay within `memory_limit` (encoder
+    // buffers above have already been dropped).
     let finalized_file_md5s: Vec<[u8; 16]> = if single_chunk_pass {
         file_md5_states
             .into_iter()
             .map(FileMd5Hasher::finalize_bytes)
             .collect()
     } else {
-        pool.install(|| {
+        let reread_buf_len = MULTI_CHUNK_MD5_BUF_BYTES.min(memory_limit.max(4096));
+        let max_reread_workers = (memory_limit / reread_buf_len).clamp(1, thread_count.max(1));
+
+        #[cfg(unix)]
+        {
+            let hash_file = |file_idx: usize,
+                             file: &SourceFileInfo,
+                             mut state: FileMd5Hasher,
+                             buf: &mut [u8]|
+             -> CreateResult<[u8; 16]> {
+                let (block_count, _) = file_block_meta[file_idx];
+                if block_count <= 1 {
+                    return Ok(state.finalize_bytes());
+                }
+                let handle = &file_handles[file_idx];
+                let mut offset = 0u64;
+                let mut remaining = file.size;
+                while remaining > 0 {
+                    let to_read = remaining.min(buf.len() as u64) as usize;
+                    read_exact_at_full(handle, offset, &mut buf[..to_read]).map_err(|e| {
+                        CreateError::FileReadError {
+                            file: file.path.to_string_lossy().to_string(),
+                            source: e,
+                        }
+                    })?;
+                    state.update(&buf[..to_read]);
+                    offset = offset.saturating_add(to_read as u64);
+                    remaining -= to_read as u64;
+                }
+                Ok(state.finalize_bytes())
+            };
+
+            if max_reread_workers <= 1 {
+                let mut buf = vec![0u8; reread_buf_len];
+                source_files
+                    .iter()
+                    .enumerate()
+                    .zip(file_md5_states)
+                    .map(|((file_idx, file), state)| hash_file(file_idx, file, state, &mut buf))
+                    .collect::<CreateResult<Vec<[u8; 16]>>>()?
+            } else {
+                let run_parallel = || {
+                    source_files
+                        .par_iter()
+                        .enumerate()
+                        .zip(file_md5_states.into_par_iter())
+                        .map_init(
+                            || vec![0u8; reread_buf_len],
+                            |buf, ((file_idx, file), state)| hash_file(file_idx, file, state, buf),
+                        )
+                        .collect::<CreateResult<Vec<[u8; 16]>>>()
+                };
+                if max_reread_workers < thread_count {
+                    let reread_pool = rayon::ThreadPoolBuilder::new()
+                        .num_threads(max_reread_workers)
+                        .build()
+                        .map_err(|err| {
+                            CreateError::Other(format!(
+                                "failed to create MD5 reread thread pool: {err}"
+                            ))
+                        })?;
+                    reread_pool.install(run_parallel)?
+                } else {
+                    pool.install(run_parallel)?
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = max_reread_workers;
+            let mut buf = vec![0u8; reread_buf_len];
             source_files
-                .par_iter()
+                .iter()
                 .enumerate()
-                .zip(file_md5_states.into_par_iter())
+                .zip(file_md5_states)
                 .map(|((file_idx, file), mut state)| {
                     let (block_count, _) = file_block_meta[file_idx];
                     if block_count <= 1 {
                         return Ok(state.finalize_bytes());
                     }
-                    let mut buf = vec![0u8; MULTI_CHUNK_MD5_BUF_BYTES];
-                    #[cfg(unix)]
-                    {
-                        let handle = &file_handles[file_idx];
-                        let mut offset = 0u64;
-                        let mut remaining = file.size;
-                        while remaining > 0 {
-                            let to_read = remaining.min(buf.len() as u64) as usize;
-                            read_exact_at_full(handle, offset, &mut buf[..to_read]).map_err(
-                                |e| CreateError::FileReadError {
-                                    file: file.path.to_string_lossy().to_string(),
-                                    source: e,
-                                },
-                            )?;
-                            state.update(&buf[..to_read]);
-                            offset = offset.saturating_add(to_read as u64);
-                            remaining -= to_read as u64;
+                    let handle = &mut file_handles[file_idx];
+                    handle.seek(std::io::SeekFrom::Start(0)).map_err(|e| {
+                        CreateError::FileReadError {
+                            file: file.path.to_string_lossy().to_string(),
+                            source: e,
                         }
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        let mut handle = open_for_reading(&file.path)?;
-                        let mut remaining = file.size;
-                        while remaining > 0 {
-                            let to_read = remaining.min(buf.len() as u64) as usize;
-                            handle.read_exact(&mut buf[..to_read]).map_err(|e| {
-                                CreateError::FileReadError {
-                                    file: file.path.to_string_lossy().to_string(),
-                                    source: e,
-                                }
-                            })?;
-                            state.update(&buf[..to_read]);
-                            remaining -= to_read as u64;
-                        }
+                    })?;
+                    let mut remaining = file.size;
+                    while remaining > 0 {
+                        let to_read = remaining.min(buf.len() as u64) as usize;
+                        handle.read_exact(&mut buf[..to_read]).map_err(|e| {
+                            CreateError::FileReadError {
+                                file: file.path.to_string_lossy().to_string(),
+                                source: e,
+                            }
+                        })?;
+                        state.update(&buf[..to_read]);
+                        remaining -= to_read as u64;
                     }
                     Ok(state.finalize_bytes())
                 })
-                .collect::<CreateResult<Vec<[u8; 16]>>>()
-        })?
+                .collect::<CreateResult<Vec<[u8; 16]>>>()?
+        }
     };
 
     let recovery_headers: Vec<[u8; 68]> = recovery_md5_states
@@ -1306,7 +1573,7 @@ impl CreateContext {
         let plan = if self.recovery_block_count == 0 {
             Vec::new()
         } else {
-            plan_recovery_files(
+            let mut planned = plan_recovery_files(
                 &base_name,
                 file_count,
                 self.recovery_block_count,
@@ -1314,7 +1581,22 @@ impl CreateContext {
                 self.config.recovery_file_scheme,
                 largest_file_size,
                 self.block_size.as_u64(),
-            )
+            );
+            let planned_blocks: u64 = planned.iter().map(|e| e.block_count as u64).sum();
+            if planned_blocks != self.recovery_block_count as u64
+                && self.config.recovery_file_scheme == RecoveryFileScheme::Limited
+            {
+                planned = plan_recovery_files(
+                    &base_name,
+                    file_count,
+                    self.recovery_block_count,
+                    self.config.first_recovery_block,
+                    RecoveryFileScheme::Uniform,
+                    largest_file_size,
+                    self.block_size.as_u64(),
+                );
+            }
+            planned
         };
 
         let volume_paths: Vec<PathBuf> = plan
@@ -1338,14 +1620,6 @@ impl CreateContext {
                 }
             }
         }
-
-        let open_output = |path: &Path, overwrite_existing: bool| {
-            if overwrite_existing {
-                create_file(path)
-            } else {
-                create_new_output_file(path)
-            }
-        };
 
         if self.recovery_block_count == 0 {
             self.reporter.report_scanning_files(
@@ -1407,11 +1681,8 @@ impl CreateContext {
             let critical_bytes =
                 serialize_critical_packets(recovery_set_id, block_size_u64, &self.source_files)?;
             let mut cleanup_guard = CreatedOutputGuard::new();
-            let existed = index_path.exists();
-            let mut index_file = open_output(&index_path, self.config.overwrite_existing)?;
-            if !existed {
-                cleanup_guard.record(index_path.clone());
-            }
+            let (staged_index_path, mut index_file) =
+                create_staged_output_file(&index_path, &mut cleanup_guard)?;
             index_file
                 .write_all(&critical_bytes)
                 .and_then(|()| index_file.flush())
@@ -1419,7 +1690,13 @@ impl CreateContext {
                     file: index_path.to_string_lossy().to_string(),
                     source: e,
                 })?;
-            cleanup_guard.commit();
+            drop(index_file);
+            publish_staged_file(
+                &staged_index_path,
+                &index_path,
+                self.config.overwrite_existing,
+                &mut cleanup_guard,
+            )?;
             self.output_files
                 .push(index_path.to_string_lossy().to_string());
             return Ok(());
@@ -1429,40 +1706,68 @@ impl CreateContext {
         let critical_len =
             compute_critical_packets_len(recovery_set_id, block_size_u64, &self.source_files)?;
 
-        let mut cleanup_guard = CreatedOutputGuard::new();
-        let mut volume_writers = Vec::with_capacity(volume_paths.len());
-        for vol_path in &volume_paths {
-            let existed = vol_path.exists();
-            let vol_file = open_output(vol_path, self.config.overwrite_existing)?;
-            if !existed {
-                cleanup_guard.record(vol_path.clone());
-            }
-            volume_writers.push(VolumeWriter::new(vol_file, vol_path.clone()));
-        }
-
+        // Validate that the volume plan covers every requested recovery exponent
+        // exactly once before creating or touching any output files.
         let recovery_count = self.recovery_block_count as usize;
-        let mut recovery_targets = vec![
-            RecoveryWriteTarget {
-                vol_idx: 0,
-                header_offset: 0,
-                data_offset: 0,
-                exponent: 0,
-            };
-            recovery_count
-        ];
+        let mut target_slots: Vec<Option<RecoveryWriteTarget>> = vec![None; recovery_count];
         for (vol_idx, entry) in plan.iter().enumerate() {
             for i in 0..entry.block_count {
-                let packet_exponent = entry.first_exponent + i;
-                let local_idx = (packet_exponent - self.config.first_recovery_block) as usize;
+                let packet_exponent = entry.first_exponent.checked_add(i).ok_or_else(|| {
+                    CreateError::Other("recovery exponent overflow in volume plan".to_string())
+                })?;
+                let local_idx = packet_exponent
+                    .checked_sub(self.config.first_recovery_block)
+                    .map(|v| v as usize)
+                    .filter(|&idx| idx < recovery_count)
+                    .ok_or_else(|| {
+                        CreateError::Other(format!(
+                            "volume plan assigned out-of-range recovery exponent {packet_exponent}"
+                        ))
+                    })?;
+                if target_slots[local_idx].is_some() {
+                    return Err(CreateError::Other(format!(
+                        "volume plan assigned duplicate recovery exponent {packet_exponent}"
+                    )));
+                }
                 let header_offset = critical_len + (i as u64) * (68 + block_size_u64);
-                recovery_targets[local_idx] = RecoveryWriteTarget {
+                target_slots[local_idx] = Some(RecoveryWriteTarget {
                     vol_idx,
                     header_offset,
                     data_offset: header_offset + 68,
                     exponent: packet_exponent,
-                };
+                });
             }
         }
+        let recovery_targets: Vec<RecoveryWriteTarget> = target_slots
+            .into_iter()
+            .enumerate()
+            .map(|(local_idx, slot)| {
+                slot.ok_or_else(|| {
+                    CreateError::Other(format!(
+                        "volume plan omitted recovery exponent {}",
+                        self.config.first_recovery_block + local_idx as u32
+                    ))
+                })
+            })
+            .collect::<CreateResult<_>>()?;
+
+        // Stage every volume in an exclusively created sibling temporary file so a
+        // failed overwrite never truncates an existing recovery set, and cap live
+        // file descriptors when many volumes are created.
+        let mut cleanup_guard = CreatedOutputGuard::new();
+        let mut staged_volume_paths = Vec::with_capacity(volume_paths.len());
+        let mut open_volume_files =
+            Vec::with_capacity(volume_paths.len().min(MAX_OPEN_VOLUME_WRITERS));
+        for vol_path in &volume_paths {
+            let (staged_path, vol_file) = create_staged_output_file(vol_path, &mut cleanup_guard)?;
+            staged_volume_paths.push(staged_path);
+            if volume_paths.len() <= MAX_OPEN_VOLUME_WRITERS {
+                open_volume_files.push(vol_file);
+            } else {
+                drop(vol_file);
+            }
+        }
+        let volume_writers = VolumeWriterPool::new(staged_volume_paths.clone(), open_volume_files);
 
         let encoder =
             RecoveryBlockEncoder::new(self.block_size.as_usize(), self.source_block_count as usize);
@@ -1496,6 +1801,7 @@ impl CreateContext {
             recovery_set_id,
             &recovery_targets,
             &volume_writers,
+            memory_limit,
             self.config.effective_threads(),
             self.reporter.as_ref(),
         )?;
@@ -1523,12 +1829,9 @@ impl CreateContext {
             )));
         }
 
-        // Write index file: critical packets only, no recovery data.
-        let index_existed = index_path.exists();
-        let mut index_file = open_output(&index_path, self.config.overwrite_existing)?;
-        if !index_existed {
-            cleanup_guard.record(index_path.clone());
-        }
+        // Write staged index file: critical packets only, no recovery data.
+        let (staged_index_path, mut index_file) =
+            create_staged_output_file(&index_path, &mut cleanup_guard)?;
         index_file
             .write_all(&critical_bytes)
             .and_then(|()| index_file.flush())
@@ -1536,14 +1839,19 @@ impl CreateContext {
                 file: index_path.to_string_lossy().to_string(),
                 source: e,
             })?;
+        drop(index_file);
 
-        // Finalize each volume file: write critical packets at offset 0 and each
+        // Finalize each staged volume file: write critical packets at offset 0 and each
         // finalized 68-byte recovery slice packet header at its reserved offset.
-        for (vol_idx, (entry, writer)) in plan.iter().zip(volume_writers.iter()).enumerate() {
-            writer
-                .write_all_at(0, &critical_bytes)
+        for (vol_idx, entry) in plan.iter().enumerate() {
+            let vol_path_str = volume_writers
+                .path_for(vol_idx)
+                .to_string_lossy()
+                .to_string();
+            volume_writers
+                .write_all_at(vol_idx, 0, &critical_bytes)
                 .map_err(|e| CreateError::FileCreateError {
-                    file: writer.path.to_string_lossy().to_string(),
+                    file: vol_path_str.clone(),
                     source: e,
                 })?;
 
@@ -1552,18 +1860,37 @@ impl CreateContext {
                 let local_idx = (packet_exponent - self.config.first_recovery_block) as usize;
                 let target = recovery_targets[local_idx];
                 debug_assert_eq!(target.vol_idx, vol_idx);
-                writer
-                    .write_all_at(target.header_offset, &recovery_headers[local_idx])
+                volume_writers
+                    .write_all_at(vol_idx, target.header_offset, &recovery_headers[local_idx])
                     .map_err(|e| packet_write_error("recovery packet", e))?;
             }
 
-            writer.flush().map_err(|e| CreateError::FileCreateError {
-                file: writer.path.to_string_lossy().to_string(),
-                source: e,
-            })?;
+            volume_writers
+                .flush_volume(vol_idx)
+                .map_err(|e| CreateError::FileCreateError {
+                    file: vol_path_str,
+                    source: e,
+                })?;
+        }
+        // Close all staged volume handles before publishing so rename/hard_link works
+        // cleanly on platforms that disallow renaming open files.
+        drop(volume_writers);
+
+        publish_staged_file(
+            &staged_index_path,
+            &index_path,
+            self.config.overwrite_existing,
+            &mut cleanup_guard,
+        )?;
+        for (staged_vol, final_vol) in staged_volume_paths.iter().zip(volume_paths.iter()) {
+            publish_staged_file(
+                staged_vol,
+                final_vol,
+                self.config.overwrite_existing,
+                &mut cleanup_guard,
+            )?;
         }
 
-        cleanup_guard.commit();
         self.output_files
             .push(index_path.to_string_lossy().to_string());
         for vol_path in volume_paths {
@@ -1642,7 +1969,9 @@ mod tests {
         let source_count = 1_000;
         let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
         let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
-        let total_slots = recovery_count + staging_slots + backend_batch_cap * 2;
+        let stream_write_slots = recovery_count.min(MAX_STREAM_WRITE_SLOTS);
+        let total_slots =
+            recovery_count + staging_slots + stream_write_slots + backend_batch_cap * 2;
         let memory_limit = block_size * total_slots;
 
         let result =
@@ -1652,26 +1981,45 @@ mod tests {
     }
 
     #[test]
+    fn chunk_size_budgets_stream_write_slots_in_full_block_checks() {
+        let block_size = 8 * 1024 * 1024;
+        let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+        // 1 source block + 1 recovery block + 1 write slot + staging_slots:
+        // omitting the write slot must chunk; including it fits full-block mode.
+        let required_slots = 1 + 1 + 1 + staging_slots;
+        let under_budget = block_size * (required_slots - 1);
+        let (chunk_under, _) = plan_create_chunk_and_batch(block_size, 1, 1, under_budget);
+        assert!(chunk_under < block_size);
+        let exact_budget = block_size * required_slots;
+        let (chunk_exact, batch_exact) =
+            plan_create_chunk_and_batch(block_size, 1, 1, exact_budget);
+        assert_eq!(chunk_exact, block_size);
+        assert_eq!(batch_exact, 1);
+    }
+
+    #[test]
     fn chunk_size_budgets_double_buffered_raw_batches() {
         let block_size = 1024 * 1024;
         let recovery_count = 3;
         let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
         let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+        let stream_write_slots = recovery_count.min(MAX_STREAM_WRITE_SLOTS);
+        let fixed_slots = recovery_count + staging_slots + stream_write_slots;
         let source_count = backend_batch_cap + 1;
         // 1 slot below full double-buffered batch shrinks batch_cap to keep full-block mode
         // while staying within memory_limit.
-        let tight_limit = (recovery_count + staging_slots + backend_batch_cap * 2 - 1) * block_size;
+        let tight_limit = (fixed_slots + backend_batch_cap * 2 - 1) * block_size;
         let (chunk_size, eff_batch) =
             plan_create_chunk_and_batch(block_size, source_count, recovery_count, tight_limit);
         assert_eq!(chunk_size, block_size);
         assert!(eff_batch < backend_batch_cap);
         assert!(
-            block_size * (recovery_count + staging_slots + eff_batch * 2) <= tight_limit,
+            block_size * (fixed_slots + eff_batch * 2) <= tight_limit,
             "shrunk double-buffered batch must stay within memory limit"
         );
 
         // Below even a 1-slot double-buffered batch must split into chunks.
-        let sub_min_limit = (recovery_count + staging_slots + 1) * block_size;
+        let sub_min_limit = (fixed_slots + 1) * block_size;
         let result =
             calculate_chunk_size_impl(block_size, source_count, recovery_count, sub_min_limit);
         assert!(
@@ -1692,7 +2040,7 @@ mod tests {
         assert_eq!(chunk_size, block_size);
         let expected_min_batch = CreateRecoveryBackend::active_batch_capacity().min(16);
         assert!(eff_batch >= expected_min_batch);
-        assert!(block_size * (2 + eff_batch * 2) <= DEFAULT_MEMORY_LIMIT);
+        assert!(block_size * (2 + 2 + eff_batch * 2) <= DEFAULT_MEMORY_LIMIT);
     }
 
     #[test]
@@ -1818,6 +2166,97 @@ mod tests {
             })
             .expect("IFSC packet present");
         assert_eq!(ifsc.slice_checksums.len(), 3);
+        let mut padded_tail = vec![0u8; 4096];
+        padded_tail[..517].copy_from_slice(&data[8192..]);
+        let expected_slices: [&[u8]; 3] = [&data[0..4096], &data[4096..8192], &padded_tail];
+        for (idx, ((actual_md5, actual_crc), slice)) in ifsc
+            .slice_checksums
+            .iter()
+            .zip(expected_slices.iter())
+            .enumerate()
+        {
+            assert_eq!(
+                *actual_md5,
+                crate::checksum::compute_md5(slice),
+                "slice {idx} MD5 mismatch"
+            );
+            assert_eq!(
+                *actual_crc,
+                crate::checksum::compute_crc32(slice),
+                "slice {idx} CRC32 mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn limited_scheme_single_volume_with_extra_recovery_blocks_writes_all_valid_exponents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("two_blocks.bin");
+        let par2 = tmp.path().join("two_blocks.par2");
+        let data: Vec<u8> = (0usize..(4096 * 2))
+            .map(|i| ((i.wrapping_mul(19) ^ (i >> 3)) & 0xFF) as u8)
+            .collect();
+        std::fs::write(&src, &data).unwrap();
+
+        let mut ctx = crate::create::CreateContextBuilder::new()
+            .output_name(par2.to_str().unwrap())
+            .source_files(vec![src])
+            .block_size(4096)
+            .recovery_block_count(3)
+            .recovery_file_count(1)
+            .recovery_file_scheme(RecoveryFileScheme::Limited)
+            .thread_count(1)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx.create().unwrap();
+
+        let par2_paths: Vec<PathBuf> = ctx.output_files().iter().map(PathBuf::from).collect();
+        let packet_set = crate::par2_files::load_par2_packets(&par2_paths, true, false);
+        let mut exponents: Vec<u32> = packet_set
+            .packets
+            .iter()
+            .filter_map(|p| match p {
+                crate::Packet::RecoverySlice(rs) => Some(rs.exponent),
+                _ => None,
+            })
+            .collect();
+        exponents.sort_unstable();
+        assert_eq!(exponents, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn many_volumes_exceeding_open_fd_cap_succeeds_and_verifies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("many_vols.bin");
+        let par2 = tmp.path().join("many_vols.par2");
+        // 1-block source file + default Limited naming produces 1 recovery block per
+        // volume, exceeding MAX_OPEN_VOLUME_WRITERS (64) without hitting explicit count caps.
+        let data: Vec<u8> = (0..256).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+        std::fs::write(&src, &data).unwrap();
+
+        let vol_count = (MAX_OPEN_VOLUME_WRITERS + 6) as u32;
+        let mut ctx = crate::create::CreateContextBuilder::new()
+            .output_name(par2.to_str().unwrap())
+            .source_files(vec![src])
+            .block_size(256)
+            .recovery_block_count(vol_count)
+            .recovery_file_scheme(RecoveryFileScheme::Limited)
+            .thread_count(2)
+            .quiet(true)
+            .build()
+            .unwrap();
+        ctx.create().unwrap();
+        assert_eq!(ctx.output_files().len(), vol_count as usize + 1);
+
+        let par2_paths: Vec<PathBuf> = ctx.output_files().iter().map(PathBuf::from).collect();
+        let packet_set = crate::par2_files::load_par2_packets(&par2_paths, true, false);
+        let rec_count = packet_set
+            .packets
+            .iter()
+            .filter(|p| matches!(p, crate::Packet::RecoverySlice(_)))
+            .count();
+        assert_eq!(rec_count, vol_count as usize);
     }
 
     #[cfg(not(feature = "fearless-simd"))]

@@ -1542,15 +1542,24 @@ mod tests {
 
             let set_id = [0x3Au8; 16];
             let mut file_bytes = Vec::new();
-            // Emit 18 equal-length recovery packets (> 16 AVX-512 lanes) spanning > 64 KiB
-            // per packet, corrupting packet 5 and packet 17 to verify md5mb batch + tail paths.
+            // Emit enough equal-length recovery packets to exercise full md5mb batches
+            // plus a 2-packet tail in a deterministic 2-thread Rayon pool (independent
+            // of host CPU count).
+            let lanes = crate::checksum::md5mb::active_md5_lanes();
+            let total_packets = if cfg!(unix) && lanes >= 4 {
+                (2 * lanes + 2) as u32
+            } else {
+                18u32
+            };
+            let bad_in_batch = 1u32;
+            let bad_in_tail = total_packets - 1;
             let payload_len = 80 * 1024usize;
-            for exp in 0u32..18 {
+            for exp in 0u32..total_packets {
                 let data: Vec<u8> = (0..payload_len)
                     .map(|i| ((i.wrapping_mul(31) ^ (exp as usize * 17)) & 0xFF) as u8)
                     .collect();
                 let mut pkt = build_valid_recovery_packet_bytes(set_id, exp, &data);
-                if exp == 5 || exp == 17 {
+                if exp == bad_in_batch || exp == bad_in_tail {
                     let last = pkt.len() - 1;
                     pkt[last] ^= 0xFF;
                 }
@@ -1561,9 +1570,14 @@ mod tests {
             tmp.write_all(&file_bytes).unwrap();
             tmp.flush().unwrap();
 
-            let (_packets, recovery_count) =
-                parse_packets_from_file_with_options(tmp.path(), false).unwrap();
-            assert_eq!(recovery_count, 16);
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let (_packets, recovery_count) = pool
+                .install(|| parse_packets_from_file_with_options(tmp.path(), false))
+                .unwrap();
+            assert_eq!(recovery_count, (total_packets - 2) as usize);
         }
     }
 }
