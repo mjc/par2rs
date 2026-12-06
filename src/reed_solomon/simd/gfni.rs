@@ -251,7 +251,9 @@ pub unsafe fn finish_gfni_avx512(src: &[u8], dst: &mut [u8]) {
 /// # Safety
 /// Requires AVX-512F, AVX-512BW, and GFNI CPU support. `out_tile.len()` must be a
 /// multiple of `GFNI_TILE_BYTES`, `slab_tile.len() >= batch_len * GFNI_TILE_BYTES`,
-/// and `batch_tables.len() >= output_count * slab_stride` with `batch_len <= slab_stride`.
+/// and when `output_count > 0 && batch_len > 0`,
+/// `batch_tables.len() >= (output_count - 1) * slab_stride + batch_len` with
+/// `batch_len <= slab_stride`.
 #[inline]
 #[doc(hidden)]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
@@ -266,7 +268,12 @@ pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
     debug_assert_eq!(out_tile.len(), output_count * GFNI_TILE_BYTES);
     debug_assert!(batch_len <= slab_stride);
     debug_assert!(slab_tile.len() >= batch_len * GFNI_TILE_BYTES);
-    debug_assert!(batch_tables.len() >= output_count * slab_stride);
+    let min_tables_len = if output_count == 0 || batch_len == 0 {
+        0
+    } else {
+        (output_count - 1) * slab_stride + batch_len
+    };
+    debug_assert!(batch_tables.len() >= min_tables_len);
 
     let half = GFNI_TILE_BYTES / 2;
     let slab_ptr = slab_tile.as_ptr();
