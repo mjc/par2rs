@@ -1370,6 +1370,24 @@ pub struct ReconstructionEngine {
 const BATCHED_RECON_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 #[inline]
+fn active_recon_batch_capacity() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_gfni_avx512_supported() {
+            GFNI_BATCH_CAP
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+            SHUFFLE2X_BATCH_CAP
+        } else {
+            BATCH_CAP
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        BATCH_CAP
+    }
+}
+
+#[inline]
 fn chunked_reconstruction_chunk_size(
     slice_size: usize,
     num_missing: usize,
@@ -1380,7 +1398,9 @@ fn chunked_reconstruction_chunk_size(
     let seq_budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / seq_slots) & !63).max(4096);
     let seq_chunk_size = requested_chunk_size.min(seq_budget_chunk_size);
     if slice_size.min(seq_chunk_size) <= BATCHED_RECON_MAX_CHUNK_BYTES {
-        let batch_slots = num_missing.saturating_mul(2).saturating_add(48);
+        let batch_slots = num_missing
+            .saturating_mul(2)
+            .saturating_add(active_recon_batch_capacity().saturating_mul(2));
         let batch_budget_chunk_size =
             ((MAX_RECONSTRUCT_WORKING_BYTES / batch_slots) & !63).max(4096);
         requested_chunk_size.min(batch_budget_chunk_size)

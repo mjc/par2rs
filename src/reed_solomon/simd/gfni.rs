@@ -10,12 +10,15 @@ use std::arch::x86_64::*;
 
 use crate::reed_solomon::galois::Galois16;
 
-/// L1-resident GFNI tile size in bytes (`8 * 128 = 1024`).
-pub const GFNI_TILE_BYTES: usize = 1024;
+/// L1-resident GFNI tile size in bytes (`2 * 128 = 256`).
+pub const GFNI_TILE_BYTES: usize = 256;
 /// Byte width of one 64-element `(lo_64B, hi_64B)` GFNI vector pair.
 pub const GFNI_PAIR_BYTES: usize = 128;
-/// Maximum source slices staged per GFNI tile batch (`16 KiB` L1d slab).
-pub const GFNI_BATCH_CAP: usize = 16;
+/// Maximum source slices staged per GFNI tile batch (`64 * 256 = 16 KiB` L1d slab).
+///
+/// Batching 64 inputs cuts `output_tiles` DRAM traffic 4x on large multi-GB inputs
+/// where `output_count * chunk_size` exceeds L3 cache.
+pub const GFNI_BATCH_CAP: usize = 64;
 
 const GFNI_TILE_VECTORS: usize = GFNI_TILE_BYTES / GFNI_PAIR_BYTES;
 
@@ -240,25 +243,19 @@ pub unsafe fn finish_gfni_avx512(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Sweep all recovery outputs for one 1 KiB tile (`GFNI_TILE_VECTORS = 8` vector pairs)
-/// keeping all 16 output accumulators resident in `zmm0..zmm15` across the full batch.
+/// Sweep all recovery outputs for one 256-byte tile (`GFNI_TILE_VECTORS = 2` vector pairs),
+/// register-blocking 4 outputs x 2 pairs (`16` accumulator ZMMs) branchlessly across the batch.
 ///
 /// # Safety
 /// Requires AVX-512F, AVX-512BW, and GFNI CPU support. `out_tile.len()` must be a
 /// multiple of `GFNI_TILE_BYTES`, `slab_tile.len() >= batch_len * GFNI_TILE_BYTES`,
-/// `source_indices.len() >= batch_len`, every index in `source_indices[..batch_len]`
-/// must be `< source_count`, `coeffs.len() >= output_count * source_count`, and
-/// `batch_tables.len() >= output_count * slab_stride` with `batch_len <= slab_stride`.
+/// and `batch_tables.len() >= output_count * slab_stride` with `batch_len <= slab_stride`.
 #[doc(hidden)]
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
-#[allow(clippy::too_many_arguments)]
 pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
     slab_tile: &[u8],
     batch_len: usize,
     slab_stride: usize,
-    source_indices: &[usize],
-    source_count: usize,
-    coeffs: &[u16],
     batch_tables: &[GfniTable],
     out_tile: &mut [u8],
 ) {
@@ -269,130 +266,153 @@ pub unsafe fn mul_add_gfni_full_tile_all_outputs_avx512(
     let half = GFNI_TILE_BYTES / 2;
     let slab_ptr = slab_tile.as_ptr();
     let out_base = out_tile.as_mut_ptr();
+    let tables_ptr = batch_tables.as_ptr();
 
-    for out_idx in 0..output_count {
-        let out_lo_ptr = out_base.add(out_idx * GFNI_TILE_BYTES);
-        let out_hi_ptr = out_lo_ptr.add(half);
-        let mut acc_lo = [_mm512_setzero_si512(); GFNI_TILE_VECTORS];
-        let mut acc_hi = [_mm512_setzero_si512(); GFNI_TILE_VECTORS];
-        for k in 0..GFNI_TILE_VECTORS {
-            acc_lo[k] = _mm512_loadu_si512(out_lo_ptr.add(k * 64) as *const __m512i);
-            acc_hi[k] = _mm512_loadu_si512(out_hi_ptr.add(k * 64) as *const __m512i);
+    let mut out_idx = 0usize;
+    while out_idx + 4 <= output_count {
+        let mut acc_lo = [[_mm512_setzero_si512(); GFNI_TILE_VECTORS]; 4];
+        let mut acc_hi = [[_mm512_setzero_si512(); GFNI_TILE_VECTORS]; 4];
+        for o in 0..4 {
+            let lo_p = out_base.add((out_idx + o) * GFNI_TILE_BYTES);
+            let hi_p = lo_p.add(half);
+            for k in 0..GFNI_TILE_VECTORS {
+                acc_lo[o][k] = _mm512_loadu_si512(lo_p.add(k * 64) as *const __m512i);
+                acc_hi[o][k] = _mm512_loadu_si512(hi_p.add(k * 64) as *const __m512i);
+            }
         }
 
-        let coeff_row = coeffs.as_ptr().add(out_idx * source_count);
-        let table_row = batch_tables.as_ptr().add(out_idx * slab_stride);
-
         for slot in 0..batch_len {
-            let source_idx = *source_indices.get_unchecked(slot);
-            let coeff = *coeff_row.add(source_idx);
-            if coeff == 0 {
-                continue;
-            }
-            let in_lo_ptr = slab_ptr.add(slot * GFNI_TILE_BYTES);
-            let in_hi_ptr = in_lo_ptr.add(half);
+            let in_lo_p = slab_ptr.add(slot * GFNI_TILE_BYTES);
+            let in_hi_p = in_lo_p.add(half);
+            let in_lo0 = _mm512_loadu_si512(in_lo_p as *const __m512i);
+            let in_lo1 = _mm512_loadu_si512(in_lo_p.add(64) as *const __m512i);
+            let in_hi0 = _mm512_loadu_si512(in_hi_p as *const __m512i);
+            let in_hi1 = _mm512_loadu_si512(in_hi_p.add(64) as *const __m512i);
 
-            if coeff == 1 {
-                for k in 0..GFNI_TILE_VECTORS {
-                    let in_lo = _mm512_loadu_si512(in_lo_ptr.add(k * 64) as *const __m512i);
-                    let in_hi = _mm512_loadu_si512(in_hi_ptr.add(k * 64) as *const __m512i);
-                    acc_lo[k] = _mm512_xor_si512(acc_lo[k], in_lo);
-                    acc_hi[k] = _mm512_xor_si512(acc_hi[k], in_hi);
-                }
-                continue;
-            }
+            for o in 0..4 {
+                let t = &*tables_ptr.add((out_idx + o) * slab_stride + slot);
+                let m_ll = _mm512_set1_epi64(t.ll as i64);
+                let m_lh = _mm512_set1_epi64(t.lh as i64);
+                let m_hl = _mm512_set1_epi64(t.hl as i64);
+                let m_hh = _mm512_set1_epi64(t.hh as i64);
 
+                let t0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo0, m_ll);
+                let u0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi0, m_lh);
+                acc_lo[o][0] = _mm512_ternarylogic_epi32::<0x96>(acc_lo[o][0], t0, u0);
+                let t1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo0, m_hl);
+                let u1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi0, m_hh);
+                acc_hi[o][0] = _mm512_ternarylogic_epi32::<0x96>(acc_hi[o][0], t1, u1);
+
+                let t2 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo1, m_ll);
+                let u2 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi1, m_lh);
+                acc_lo[o][1] = _mm512_ternarylogic_epi32::<0x96>(acc_lo[o][1], t2, u2);
+                let t3 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo1, m_hl);
+                let u3 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi1, m_hh);
+                acc_hi[o][1] = _mm512_ternarylogic_epi32::<0x96>(acc_hi[o][1], t3, u3);
+            }
+        }
+
+        for o in 0..4 {
+            let lo_p = out_base.add((out_idx + o) * GFNI_TILE_BYTES);
+            let hi_p = lo_p.add(half);
+            for k in 0..GFNI_TILE_VECTORS {
+                _mm512_storeu_si512(lo_p.add(k * 64) as *mut __m512i, acc_lo[o][k]);
+                _mm512_storeu_si512(hi_p.add(k * 64) as *mut __m512i, acc_hi[o][k]);
+            }
+        }
+        out_idx += 4;
+    }
+
+    while out_idx < output_count {
+        let out_lo_ptr = out_base.add(out_idx * GFNI_TILE_BYTES);
+        let out_hi_ptr = out_lo_ptr.add(half);
+        let mut acc_lo0 = _mm512_loadu_si512(out_lo_ptr as *const __m512i);
+        let mut acc_lo1 = _mm512_loadu_si512(out_lo_ptr.add(64) as *const __m512i);
+        let mut acc_hi0 = _mm512_loadu_si512(out_hi_ptr as *const __m512i);
+        let mut acc_hi1 = _mm512_loadu_si512(out_hi_ptr.add(64) as *const __m512i);
+
+        let table_row = tables_ptr.add(out_idx * slab_stride);
+        for slot in 0..batch_len {
             let t = &*table_row.add(slot);
             let m_ll = _mm512_set1_epi64(t.ll as i64);
             let m_lh = _mm512_set1_epi64(t.lh as i64);
             let m_hl = _mm512_set1_epi64(t.hl as i64);
             let m_hh = _mm512_set1_epi64(t.hh as i64);
 
-            for k in 0..GFNI_TILE_VECTORS {
-                let in_lo = _mm512_loadu_si512(in_lo_ptr.add(k * 64) as *const __m512i);
-                let in_hi = _mm512_loadu_si512(in_hi_ptr.add(k * 64) as *const __m512i);
-                let t0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_ll);
-                let u0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_lh);
-                acc_lo[k] = _mm512_ternarylogic_epi32::<0x96>(acc_lo[k], t0, u0);
-                let t1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_hl);
-                let u1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_hh);
-                acc_hi[k] = _mm512_ternarylogic_epi32::<0x96>(acc_hi[k], t1, u1);
-            }
+            let in_lo_ptr = slab_ptr.add(slot * GFNI_TILE_BYTES);
+            let in_hi_ptr = in_lo_ptr.add(half);
+            let in_lo0 = _mm512_loadu_si512(in_lo_ptr as *const __m512i);
+            let in_lo1 = _mm512_loadu_si512(in_lo_ptr.add(64) as *const __m512i);
+            let in_hi0 = _mm512_loadu_si512(in_hi_ptr as *const __m512i);
+            let in_hi1 = _mm512_loadu_si512(in_hi_ptr.add(64) as *const __m512i);
+
+            let t0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo0, m_ll);
+            let u0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi0, m_lh);
+            acc_lo0 = _mm512_ternarylogic_epi32::<0x96>(acc_lo0, t0, u0);
+            let t1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo0, m_hl);
+            let u1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi0, m_hh);
+            acc_hi0 = _mm512_ternarylogic_epi32::<0x96>(acc_hi0, t1, u1);
+
+            let t2 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo1, m_ll);
+            let u2 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi1, m_lh);
+            acc_lo1 = _mm512_ternarylogic_epi32::<0x96>(acc_lo1, t2, u2);
+            let t3 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo1, m_hl);
+            let u3 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi1, m_hh);
+            acc_hi1 = _mm512_ternarylogic_epi32::<0x96>(acc_hi1, t3, u3);
         }
 
-        for k in 0..GFNI_TILE_VECTORS {
-            _mm512_storeu_si512(out_lo_ptr.add(k * 64) as *mut __m512i, acc_lo[k]);
-            _mm512_storeu_si512(out_hi_ptr.add(k * 64) as *mut __m512i, acc_hi[k]);
-        }
+        _mm512_storeu_si512(out_lo_ptr as *mut __m512i, acc_lo0);
+        _mm512_storeu_si512(out_lo_ptr.add(64) as *mut __m512i, acc_lo1);
+        _mm512_storeu_si512(out_hi_ptr as *mut __m512i, acc_hi0);
+        _mm512_storeu_si512(out_hi_ptr.add(64) as *mut __m512i, acc_hi1);
+        out_idx += 1;
     }
 }
 
-/// Tail-tile path for chunks whose trailing remainder is `< GFNI_TILE_BYTES` (`1..=7` pairs).
+/// Tail-tile path for chunks whose trailing remainder is one 128-byte vector pair (`< GFNI_TILE_BYTES`).
 #[target_feature(enable = "avx512f,avx512bw,gfni")]
-#[allow(clippy::too_many_arguments)]
 unsafe fn mul_add_gfni_tail_tile_all_outputs_avx512(
     slab_tile: &[u8],
     tile_bytes: usize,
     batch_len: usize,
     slab_stride: usize,
-    source_indices: &[usize],
-    source_count: usize,
-    coeffs: &[u16],
     batch_tables: &[GfniTable],
     out_tile: &mut [u8],
 ) {
-    debug_assert_eq!(tile_bytes % GFNI_PAIR_BYTES, 0);
-    let vecs = tile_bytes / GFNI_PAIR_BYTES;
-    if vecs == 0 {
-        return;
-    }
+    debug_assert_eq!(tile_bytes, GFNI_PAIR_BYTES);
     let output_count = out_tile.len() / tile_bytes;
     let half = tile_bytes / 2;
     let slab_ptr = slab_tile.as_ptr();
     let out_base = out_tile.as_mut_ptr();
+    let tables_ptr = batch_tables.as_ptr();
 
     for out_idx in 0..output_count {
         let out_lo_ptr = out_base.add(out_idx * tile_bytes);
         let out_hi_ptr = out_lo_ptr.add(half);
-        let coeff_row = coeffs.as_ptr().add(out_idx * source_count);
-        let table_row = batch_tables.as_ptr().add(out_idx * slab_stride);
+        let table_row = tables_ptr.add(out_idx * slab_stride);
 
-        for k in 0..vecs {
-            let mut acc_lo = _mm512_loadu_si512(out_lo_ptr.add(k * 64) as *const __m512i);
-            let mut acc_hi = _mm512_loadu_si512(out_hi_ptr.add(k * 64) as *const __m512i);
+        let mut acc_lo = _mm512_loadu_si512(out_lo_ptr as *const __m512i);
+        let mut acc_hi = _mm512_loadu_si512(out_hi_ptr as *const __m512i);
 
-            for slot in 0..batch_len {
-                let source_idx = *source_indices.get_unchecked(slot);
-                let coeff = *coeff_row.add(source_idx);
-                if coeff == 0 {
-                    continue;
-                }
-                let in_lo =
-                    _mm512_loadu_si512(slab_ptr.add(slot * tile_bytes + k * 64) as *const __m512i);
-                let in_hi = _mm512_loadu_si512(
-                    slab_ptr.add(slot * tile_bytes + half + k * 64) as *const __m512i
-                );
-                if coeff == 1 {
-                    acc_lo = _mm512_xor_si512(acc_lo, in_lo);
-                    acc_hi = _mm512_xor_si512(acc_hi, in_hi);
-                    continue;
-                }
-                let t = &*table_row.add(slot);
-                let m_ll = _mm512_set1_epi64(t.ll as i64);
-                let m_lh = _mm512_set1_epi64(t.lh as i64);
-                let m_hl = _mm512_set1_epi64(t.hl as i64);
-                let m_hh = _mm512_set1_epi64(t.hh as i64);
-                let t0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_ll);
-                let u0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_lh);
-                acc_lo = _mm512_ternarylogic_epi32::<0x96>(acc_lo, t0, u0);
-                let t1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_hl);
-                let u1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_hh);
-                acc_hi = _mm512_ternarylogic_epi32::<0x96>(acc_hi, t1, u1);
-            }
-
-            _mm512_storeu_si512(out_lo_ptr.add(k * 64) as *mut __m512i, acc_lo);
-            _mm512_storeu_si512(out_hi_ptr.add(k * 64) as *mut __m512i, acc_hi);
+        for slot in 0..batch_len {
+            let t = &*table_row.add(slot);
+            let in_lo = _mm512_loadu_si512(slab_ptr.add(slot * tile_bytes) as *const __m512i);
+            let in_hi =
+                _mm512_loadu_si512(slab_ptr.add(slot * tile_bytes + half) as *const __m512i);
+            let m_ll = _mm512_set1_epi64(t.ll as i64);
+            let m_lh = _mm512_set1_epi64(t.lh as i64);
+            let m_hl = _mm512_set1_epi64(t.hl as i64);
+            let m_hh = _mm512_set1_epi64(t.hh as i64);
+            let t0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_ll);
+            let u0 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_lh);
+            acc_lo = _mm512_ternarylogic_epi32::<0x96>(acc_lo, t0, u0);
+            let t1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_lo, m_hl);
+            let u1 = _mm512_gf2p8affine_epi64_epi8::<0>(in_hi, m_hh);
+            acc_hi = _mm512_ternarylogic_epi32::<0x96>(acc_hi, t1, u1);
         }
+
+        _mm512_storeu_si512(out_lo_ptr as *mut __m512i, acc_lo);
+        _mm512_storeu_si512(out_hi_ptr as *mut __m512i, acc_hi);
     }
 }
 
@@ -565,10 +585,7 @@ pub unsafe fn flush_gfni_tile_slots(
         .for_each(|(out_idx, table_row)| {
             let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
             for (slot, &source_idx) in source_indices.iter().enumerate() {
-                let coeff = coeff_row[source_idx];
-                if coeff > 1 {
-                    table_row[slot] = GfniTable::from_coeff(coeff);
-                }
+                table_row[slot] = GfniTable::from_coeff(coeff_row[source_idx]);
             }
         });
 
@@ -613,9 +630,6 @@ pub unsafe fn flush_gfni_tile_slots(
                             &local_slab.0[..batch_len * GFNI_TILE_BYTES],
                             batch_len,
                             GFNI_BATCH_CAP,
-                            source_indices,
-                            source_count,
-                            coeffs,
                             batch_tables_ref,
                             out_tile,
                         );
@@ -631,9 +645,6 @@ pub unsafe fn flush_gfni_tile_slots(
                         slab_tile,
                         batch_len,
                         GFNI_BATCH_CAP,
-                        source_indices,
-                        source_count,
-                        coeffs,
                         batch_tables_ref,
                         out_tile,
                     );
@@ -659,9 +670,6 @@ pub unsafe fn flush_gfni_tile_slots(
                     tail_bytes,
                     batch_len,
                     GFNI_BATCH_CAP,
-                    source_indices,
-                    source_count,
-                    coeffs,
                     batch_tables_ref,
                     tail_outputs,
                 );
@@ -674,9 +682,6 @@ pub unsafe fn flush_gfni_tile_slots(
                     tail_bytes,
                     batch_len,
                     GFNI_BATCH_CAP,
-                    source_indices,
-                    source_count,
-                    coeffs,
                     batch_tables_ref,
                     tail_outputs,
                 );
@@ -725,9 +730,11 @@ mod tests {
             return;
         }
 
-        let source_count = 36usize;
-        let output_count = 5usize;
-        for &chunk_len in &[0usize, 2, 16, 128, 130, 300, 1024, 1026, 1540] {
+        let source_count = 132usize;
+        let output_count = 9usize;
+        for &chunk_len in &[
+            0usize, 2, 16, 128, 130, 256, 258, 384, 512, 1024, 1026, 1540,
+        ] {
             let padded_bytes = gfni_padded_bytes(chunk_len);
             let inputs: Vec<Vec<u8>> = (0..source_count)
                 .map(|s| {

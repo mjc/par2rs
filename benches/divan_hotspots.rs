@@ -152,7 +152,6 @@ mod gf16_benches {
 
         let batch_len = GFNI_BATCH_CAP;
         let source_count = batch_len;
-        let source_indices: Vec<usize> = (0..batch_len).collect();
         let mut slab_tile = vec![0u8; batch_len * GFNI_TILE_BYTES];
         for slot in 0..batch_len {
             let src = make_bytes(GFNI_TILE_BYTES, slot + 3);
@@ -170,7 +169,7 @@ mod gf16_benches {
             coeffs.iter().map(|&c| GfniTable::from_coeff(c)).collect();
         let mut out_tile = vec![0u8; output_count * GFNI_TILE_BYTES];
 
-        // Report total GF16 multiply-add input-output byte work (batch_len * output_count * 1 KiB).
+        // Report total GF16 multiply-add input-output byte work (batch_len * output_count * tile).
         let work_bytes = (batch_len * output_count * GFNI_TILE_BYTES) as u64;
         bencher
             .counter(BytesCount::new(work_bytes))
@@ -180,9 +179,6 @@ mod gf16_benches {
                         black_box(&slab_tile),
                         batch_len,
                         GFNI_BATCH_CAP,
-                        black_box(&source_indices),
-                        source_count,
-                        black_box(&coeffs),
                         black_box(&batch_tables),
                         black_box(&mut out_tile),
                     );
@@ -204,6 +200,53 @@ mod gf16_benches {
         }
 
         let chunk_len = 128 * 1024;
+        let batch_len = GFNI_BATCH_CAP;
+        let source_count = batch_len;
+        let source_indices: Vec<usize> = (0..batch_len).collect();
+        let inputs: Vec<Vec<u8>> = (0..batch_len)
+            .map(|s| make_bytes(chunk_len, s + 5))
+            .collect();
+        let slot_refs: Vec<&[u8]> = inputs.iter().map(Vec::as_slice).collect();
+        let coeffs: Vec<u16> = (0..output_count * source_count)
+            .map(|i| (((i * 131 + 7) % 65533) + 2) as u16)
+            .collect();
+        let mut batch_tables = vec![GfniTable::zeroed(); output_count * GFNI_BATCH_CAP];
+        let mut output_tiles = vec![0u8; output_count * gfni_padded_bytes(chunk_len)];
+
+        let work_bytes = (batch_len * output_count * chunk_len) as u64;
+        bencher
+            .counter(BytesCount::new(work_bytes))
+            .bench_local(|| {
+                unsafe {
+                    flush_gfni_tile_slots(
+                        &mut batch_tables,
+                        black_box(&coeffs),
+                        source_count,
+                        output_count,
+                        black_box(&source_indices),
+                        chunk_len,
+                        black_box(&mut output_tiles),
+                        Some(black_box(&slot_refs)),
+                        &[],
+                    );
+                }
+                black_box(output_tiles[0])
+            });
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[divan::bench(args = [200], sample_count = 10)]
+    fn gfni_flush_2m_chunk_direct(bencher: Bencher, output_count: usize) {
+        use par2rs::reed_solomon::simd::gfni::{
+            flush_gfni_tile_slots, gfni_padded_bytes, is_gfni_avx512_supported, GfniTable,
+            GFNI_BATCH_CAP,
+        };
+
+        if !is_gfni_avx512_supported() {
+            return;
+        }
+
+        let chunk_len = 2 * 1024 * 1024;
         let batch_len = GFNI_BATCH_CAP;
         let source_count = batch_len;
         let source_indices: Vec<usize> = (0..batch_len).collect();
@@ -331,7 +374,7 @@ mod gf16_benches {
     #[divan::bench(args = [64, 200])]
     fn create_backend_128k_batch(bencher: Bencher, recovery_count: usize) {
         let chunk_len = 128 * 1024;
-        let source_count = 16usize;
+        let source_count = CreateRecoveryBackend::active_batch_capacity();
         let encoder = RecoveryBlockEncoder::new(chunk_len, source_count);
         let mut backend =
             CreateRecoveryBackend::new(encoder.base_values(), 0, recovery_count, chunk_len);
