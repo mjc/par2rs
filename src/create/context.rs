@@ -1506,18 +1506,6 @@ impl CreateContext {
         Ok(())
     }
 
-    /// Calculate optimal chunk size for processing.
-    /// Reference: par2cmdline-turbo/src/par2creator.cpp:329-360 CalculateProcessBlockSize()
-    #[cfg(test)]
-    fn calculate_chunk_size(&self) -> ChunkSize {
-        ChunkSize::new(calculate_chunk_size_impl(
-            self.block_size.as_usize(),
-            self.source_block_count as usize,
-            self.recovery_block_count as usize,
-            self.config.memory_limit.unwrap_or(DEFAULT_MEMORY_LIMIT),
-        ))
-    }
-
     /// Get the list of created output files
     pub fn output_files(&self) -> &[String] {
         &self.output_files

@@ -485,12 +485,110 @@ fn validate_pending_recovery_packet_seek<R: Read + Seek>(
 }
 
 #[cfg(unix)]
+fn validate_equal_len_recovery_batch_unix(
+    file: &std::fs::File,
+    batch: &[PendingRecoveryPacket],
+    bufs: &mut [Vec<u8>],
+) -> usize {
+    use crate::checksum::md5x2::Md5State;
+    use std::os::unix::fs::FileExt;
+
+    let count = batch.len();
+    debug_assert!(count >= 2 && count <= 16);
+    let packet_len = batch[0].length;
+    debug_assert!(batch.iter().all(|p| p.length == packet_len));
+
+    let mut states: [Md5State; 16] = std::array::from_fn(|_| Md5State::new());
+    let mut header_refs = [&[][..]; 16];
+    for i in 0..count {
+        header_refs[i] = &batch[i].hashed_header[..];
+    }
+    crate::checksum::md5mb::update_many_equal_len(&mut states[..count], &header_refs[..count]);
+
+    let mut rel_offset = MIN_PACKET_SIZE;
+    let mut remaining = packet_len - MIN_PACKET_SIZE;
+    let mut read_failed = false;
+
+    while remaining > 0 {
+        let to_read = remaining.min(RECOVERY_VALIDATE_CHUNK_SIZE as u64) as usize;
+        for i in 0..count {
+            let offset = batch[i].header_offset.saturating_add(rel_offset);
+            if file
+                .read_exact_at(&mut bufs[i][..to_read], offset)
+                .is_err()
+            {
+                read_failed = true;
+                break;
+            }
+        }
+        if read_failed {
+            break;
+        }
+        let mut slice_refs = [&[][..]; 16];
+        for i in 0..count {
+            slice_refs[i] = &bufs[i][..to_read];
+        }
+        crate::checksum::md5mb::update_many_equal_len(&mut states[..count], &slice_refs[..count]);
+        rel_offset += to_read as u64;
+        remaining -= to_read as u64;
+    }
+
+    if read_failed {
+        // Fall back per-packet so an I/O error on one packet does not reject valid siblings.
+        let scratch = &mut bufs[0];
+        return batch
+            .iter()
+            .map(|item| usize::from(validate_pending_recovery_packet_unix(file, item, scratch)))
+            .sum();
+    }
+
+    let mut valid = 0usize;
+    for (state, item) in states.into_iter().take(count).zip(batch.iter()) {
+        if state.finalize_bytes() == item.expected_md5 {
+            valid += 1;
+        }
+    }
+    valid
+}
+
+#[cfg(unix)]
 fn validate_pending_recovery_packets_parallel(
     _path: &std::path::Path,
     file: &std::fs::File,
     pending: &[PendingRecoveryPacket],
 ) -> usize {
     use rayon::prelude::*;
+
+    let lanes = crate::checksum::md5mb::active_md5_lanes().min(16);
+    if lanes >= 4 && pending.len() >= 4 {
+        return pending
+            .par_chunks(lanes)
+            .map_init(
+                || {
+                    (0..lanes)
+                        .map(|_| vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE])
+                        .collect::<Vec<_>>()
+                },
+                |bufs, chunk| {
+                    if chunk.len() >= 4
+                        && chunk.iter().all(|p| p.length == chunk[0].length)
+                    {
+                        validate_equal_len_recovery_batch_unix(file, chunk, bufs)
+                    } else {
+                        let scratch = &mut bufs[0];
+                        chunk
+                            .iter()
+                            .map(|item| {
+                                usize::from(validate_pending_recovery_packet_unix(
+                                    file, item, scratch,
+                                ))
+                            })
+                            .sum()
+                    }
+                },
+            )
+            .sum();
+    }
 
     pending
         .par_iter()
@@ -1437,6 +1535,36 @@ mod tests {
             assert_eq!(file_recovery_count, stream_recovery_count);
             assert_eq!(file_packets.len(), 2);
             assert_eq!(file_packets.len(), stream_packets.len());
+        }
+
+        #[test]
+        fn test_parse_file_recovery_packets_md5mb_batch_validation() {
+            use std::io::Write;
+
+            let set_id = [0x3Au8; 16];
+            let mut file_bytes = Vec::new();
+            // Emit 18 equal-length recovery packets (> 16 AVX-512 lanes) spanning > 64 KiB
+            // per packet, corrupting packet 5 and packet 17 to verify md5mb batch + tail paths.
+            let payload_len = 80 * 1024usize;
+            for exp in 0u32..18 {
+                let data: Vec<u8> = (0..payload_len)
+                    .map(|i| ((i.wrapping_mul(31) ^ (exp as usize * 17)) & 0xFF) as u8)
+                    .collect();
+                let mut pkt = build_valid_recovery_packet_bytes(set_id, exp, &data);
+                if exp == 5 || exp == 17 {
+                    let last = pkt.len() - 1;
+                    pkt[last] ^= 0xFF;
+                }
+                file_bytes.extend_from_slice(&pkt);
+            }
+
+            let mut tmp = tempfile::NamedTempFile::new().unwrap();
+            tmp.write_all(&file_bytes).unwrap();
+            tmp.flush().unwrap();
+
+            let (_packets, recovery_count) =
+                parse_packets_from_file_with_options(tmp.path(), false).unwrap();
+            assert_eq!(recovery_count, 16);
         }
     }
 }

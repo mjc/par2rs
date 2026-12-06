@@ -119,6 +119,17 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
         Some(&mut self.nodes[idx].value)
     }
 
+    #[cfg(unix)]
+    #[inline]
+    fn get_ref<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: std::borrow::Borrow<Q>,
+        Q: std::hash::Hash + Eq + ?Sized,
+    {
+        let &idx = self.map.get(key)?;
+        Some(&self.nodes[idx].value)
+    }
+
     fn insert(&mut self, key: K, value: V) -> &mut V {
         debug_assert!(self.capacity > 0);
         if let Some(&idx) = self.map.get(&key) {
@@ -274,6 +285,24 @@ pub trait SliceProvider {
         let len = chunk.valid_bytes.min(dst.len());
         dst[..len].copy_from_slice(&chunk.data[..len]);
         Ok(len)
+    }
+
+    /// Read a batch of `(slice_index, chunk_offset)` chunks into matching `dsts`
+    /// buffers, returning the valid byte count for each request.
+    ///
+    /// Providers backed by file descriptors may satisfy the batch in parallel via
+    /// positional `pread` to increase NVMe queue depth in multi-chunk repair.
+    fn read_chunks_into(
+        &mut self,
+        requests: &[(usize, usize)],
+        dsts: &mut [&mut [u8]],
+    ) -> Result<Vec<usize>> {
+        debug_assert_eq!(requests.len(), dsts.len());
+        let mut results = Vec::with_capacity(requests.len());
+        for (&(slice_index, chunk_offset), dst) in requests.iter().zip(dsts.iter_mut()) {
+            results.push(self.read_chunk_into(slice_index, chunk_offset, dst)?);
+        }
+        Ok(results)
     }
 
     /// Get the size of a slice
@@ -534,6 +563,146 @@ impl SliceProvider for ChunkedSliceProvider {
         )?;
         dst[bytes_to_read..target_len].fill(0);
         Ok(target_len)
+    }
+
+    fn read_chunks_into(
+        &mut self,
+        requests: &[(usize, usize)],
+        dsts: &mut [&mut [u8]],
+    ) -> Result<Vec<usize>> {
+        debug_assert_eq!(requests.len(), dsts.len());
+        #[cfg(unix)]
+        if requests.len() >= 2 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            use std::os::unix::fs::FileExt;
+
+            let mut results = vec![0usize; requests.len()];
+            // Process in windows <= MAX_OPEN_FILE_HANDLES so every distinct path in
+            // a window fits in `self.file_handles` simultaneously without eviction.
+            let mut base = 0usize;
+            while base < requests.len() {
+                let end = (base + MAX_OPEN_FILE_HANDLES).min(requests.len());
+                let req_win = &requests[base..end];
+                let dst_win = &mut dsts[base..end];
+                let res_win = &mut results[base..end];
+
+                // Stage 1 (sequential): validate requests, satisfy cache hits / zero-pad
+                // tails, and ensure every referenced file path is open in `file_handles`.
+                struct PendingRead<'a> {
+                    path: &'a Path,
+                    file_offset: u64,
+                    bytes_to_read: usize,
+                    target_len: usize,
+                }
+                let mut plans: Vec<Option<PendingRead<'_>>> = Vec::with_capacity(req_win.len());
+
+                for ((&(slice_index, chunk_offset), dst), res_slot) in req_win
+                    .iter()
+                    .zip(dst_win.iter_mut())
+                    .zip(res_win.iter_mut())
+                {
+                    let location = self
+                        .slice_locations
+                        .get(&slice_index)
+                        .ok_or(SliceProviderError::SliceNotFound { index: slice_index })?;
+                    let logical_size = location.logical_size.as_usize();
+                    if chunk_offset >= logical_size {
+                        return Err(SliceProviderError::InvalidChunkOffset {
+                            offset: chunk_offset,
+                            slice_size: logical_size,
+                        });
+                    }
+                    let target_len = dst.len().min(logical_size - chunk_offset);
+                    let actual_data_end = location.actual_size.as_usize();
+                    if chunk_offset >= actual_data_end {
+                        dst[..target_len].fill(0);
+                        *res_slot = target_len;
+                        plans.push(None);
+                        continue;
+                    }
+                    let single_chunk_mode = chunk_offset == 0
+                        && dst.len() >= self.logical_slice_size.as_usize().max(logical_size);
+                    if !single_chunk_mode {
+                        if let Some(cached_data) =
+                            self.chunk_cache.get_mut(&(slice_index, chunk_offset))
+                        {
+                            if cached_data.len() == target_len {
+                                dst[..target_len].copy_from_slice(cached_data);
+                                *res_slot = target_len;
+                                plans.push(None);
+                                continue;
+                            }
+                        }
+                    }
+
+                    let _ = Self::get_or_create_reader(&mut self.file_handles, &location.file_path)?;
+                    let bytes_to_read = (actual_data_end - chunk_offset).min(target_len);
+                    *res_slot = target_len;
+                    plans.push(Some(PendingRead {
+                        path: &location.file_path,
+                        file_offset: location.offset + chunk_offset as u64,
+                        bytes_to_read,
+                        target_len,
+                    }));
+                }
+
+                // Stage 2 (parallel): issue positional `pread`s across all pending slices
+                // without touching `BufReader`'s cursor position.
+                let file_handles = &self.file_handles;
+                dst_win
+                    .par_iter_mut()
+                    .zip(plans.par_iter())
+                    .try_for_each(|(dst, plan)| {
+                        let Some(plan) = plan else {
+                            return Ok(());
+                        };
+                        let file = file_handles
+                            .get_ref(plan.path)
+                            .expect("path pre-opened in stage 1")
+                            .reader
+                            .get_ref();
+                        let mut total = 0usize;
+                        let mut off = plan.file_offset;
+                        while total < plan.bytes_to_read {
+                            match file.read_at(&mut dst[total..plan.bytes_to_read], off) {
+                                Ok(0) => {
+                                    return Err(SliceProviderError::FileReadError {
+                                        path: plan.path.to_path_buf(),
+                                        source: std::io::Error::new(
+                                            std::io::ErrorKind::UnexpectedEof,
+                                            "unexpected end of file",
+                                        ),
+                                    });
+                                }
+                                Ok(n) => {
+                                    total += n;
+                                    off = off.saturating_add(n as u64);
+                                }
+                                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                                    continue;
+                                }
+                                Err(e) => {
+                                    return Err(SliceProviderError::FileReadError {
+                                        path: plan.path.to_path_buf(),
+                                        source: e,
+                                    });
+                                }
+                            }
+                        }
+                        dst[plan.bytes_to_read..plan.target_len].fill(0);
+                        Ok(())
+                    })?;
+
+                base = end;
+            }
+            return Ok(results);
+        }
+
+        let mut results = Vec::with_capacity(requests.len());
+        for (&(slice_index, chunk_offset), dst) in requests.iter().zip(dsts.iter_mut()) {
+            results.push(self.read_chunk_into(slice_index, chunk_offset, dst)?);
+        }
+        Ok(results)
     }
 
     fn get_slice_size(&self, slice_index: usize) -> Option<usize> {
@@ -916,5 +1085,85 @@ mod tests {
 
         let chunk = provider.get_recovery_chunk(0, 0, 0).unwrap();
         assert!(chunk.data.is_empty());
+    }
+
+    #[test]
+    fn test_chunked_slice_provider_read_chunks_into_parallel_matches_single() {
+        let mut f0 = NamedTempFile::new().unwrap();
+        let mut f1 = NamedTempFile::new().unwrap();
+        let slice_size = 4096usize;
+        let data0: Vec<u8> = (0..(slice_size * 2))
+            .map(|i| ((i * 19 + 3) % 256) as u8)
+            .collect();
+        let data1: Vec<u8> = (0..(slice_size + 777))
+            .map(|i| ((i * 43 + 11) % 256) as u8)
+            .collect();
+        f0.write_all(&data0).unwrap();
+        f0.flush().unwrap();
+        f1.write_all(&data1).unwrap();
+        f1.flush().unwrap();
+
+        let mut provider = ChunkedSliceProvider::new(slice_size);
+        provider.add_slice(
+            0,
+            SliceLocation {
+                file_path: f0.path().to_path_buf(),
+                offset: 0,
+                actual_size: ActualDataSize::new(slice_size),
+                logical_size: LogicalSliceSize::new(slice_size),
+                expected_crc: None,
+            },
+        );
+        provider.add_slice(
+            1,
+            SliceLocation {
+                file_path: f0.path().to_path_buf(),
+                offset: slice_size as u64,
+                actual_size: ActualDataSize::new(slice_size),
+                logical_size: LogicalSliceSize::new(slice_size),
+                expected_crc: None,
+            },
+        );
+        provider.add_slice(
+            2,
+            SliceLocation {
+                file_path: f1.path().to_path_buf(),
+                offset: 0,
+                actual_size: ActualDataSize::new(slice_size),
+                logical_size: LogicalSliceSize::new(slice_size),
+                expected_crc: None,
+            },
+        );
+        provider.add_slice(
+            3,
+            SliceLocation {
+                file_path: f1.path().to_path_buf(),
+                offset: slice_size as u64,
+                actual_size: ActualDataSize::new(777),
+                logical_size: LogicalSliceSize::new(slice_size),
+                expected_crc: None,
+            },
+        );
+
+        let requests = [(0usize, 512usize), (1, 512), (2, 512), (3, 512)];
+        let chunk_len = 1024usize;
+        let mut batch_bufs: Vec<Vec<u8>> = (0..requests.len())
+            .map(|_| vec![0xAAu8; chunk_len])
+            .collect();
+        let mut dst_refs: Vec<&mut [u8]> =
+            batch_bufs.iter_mut().map(Vec::as_mut_slice).collect();
+        let valid_counts = provider.read_chunks_into(&requests, &mut dst_refs).unwrap();
+        drop(dst_refs);
+
+        for (idx, &(slice_idx, off)) in requests.iter().enumerate() {
+            let mut single_buf = vec![0x55u8; chunk_len];
+            let single_valid = provider
+                .read_chunk_into(slice_idx, off, &mut single_buf)
+                .unwrap();
+            assert_eq!(valid_counts[idx], single_valid);
+            assert_eq!(batch_bufs[idx][..single_valid], single_buf[..single_valid]);
+        }
+        // Slice 3 has actual_size 777; at offset 512, bytes [265..1024] must be zero-padded.
+        assert!(batch_bufs[3][265..chunk_len].iter().all(|&b| b == 0));
     }
 }

@@ -2146,11 +2146,75 @@ impl ReconstructionEngine {
 
                 if use_batched {
                     let mut input_cursor = 0usize;
+                    let mut avail_reqs: Vec<(usize, usize)> = Vec::with_capacity(batch_cap);
+                    let mut avail_sources: Vec<usize> = Vec::with_capacity(batch_cap);
                     let fill_batch =
                         |batch: &mut [ReconBatchSlot],
                          cursor: &mut usize,
+                         avail_reqs: &mut Vec<(usize, usize)>,
+                         avail_sources: &mut Vec<usize>,
                          prov: &mut dyn crate::repair::slice_provider::SliceProvider|
                          -> std::result::Result<usize, String> {
+                            let start = *cursor;
+                            let take = batch.len().min(active_inputs.len().saturating_sub(start));
+                            if take == 0 {
+                                return Ok(0);
+                            }
+                            let window = &active_inputs[start..start + take];
+                            // Fast path: when all items in the window are `Available` slices
+                            // (90%+ of repair batches), dispatch them together via
+                            // `read_chunks_into` so `ChunkedSliceProvider` uses parallel `pread`.
+                            if window
+                                .iter()
+                                .all(|item| matches!(item, ReconInputSource::Available { .. }))
+                            {
+                                *cursor = start + take;
+                                avail_reqs.clear();
+                                avail_sources.clear();
+                                for item in window {
+                                    if let ReconInputSource::Available {
+                                        avail_idx,
+                                        source_idx,
+                                        global_idx,
+                                    } = *item
+                                    {
+                                        if num_chunks == 1 && avail_idx % 100 == 0 && total_avail > 0
+                                        {
+                                            let percentage =
+                                                (avail_idx as f64 / total_avail as f64) * 100.0;
+                                            print!("\rRepairing: {:.1}%", percentage);
+                                            std::io::Write::flush(&mut std::io::stdout()).ok();
+                                        }
+                                        avail_reqs.push((global_idx, chunk_offset));
+                                        avail_sources.push(source_idx);
+                                    }
+                                }
+                                let mut dsts: Vec<&mut [u8]> = batch[..take]
+                                    .iter_mut()
+                                    .map(|slot| &mut slot.data[..current_chunk_size])
+                                    .collect();
+                                let valid_counts = prov
+                                    .read_chunks_into(avail_reqs, &mut dsts)
+                                    .map_err(|e| format!("Failed to read input chunk batch: {}", e))?;
+                                drop(dsts);
+
+                                let mut filled = 0usize;
+                                for (i, valid_bytes) in valid_counts.into_iter().enumerate() {
+                                    if valid_bytes == 0 {
+                                        continue;
+                                    }
+                                    if valid_bytes < current_chunk_size {
+                                        batch[i].data[valid_bytes..current_chunk_size].fill(0);
+                                    }
+                                    if filled != i {
+                                        batch.swap(filled, i);
+                                    }
+                                    batch[filled].source_idx = avail_sources[i];
+                                    filled += 1;
+                                }
+                                return Ok(filled);
+                            }
+
                             let mut filled = 0usize;
                             while filled < batch.len() && *cursor < active_inputs.len() {
                                 let item = &active_inputs[*cursor];
@@ -2171,17 +2235,22 @@ impl ReconstructionEngine {
                             Ok(filled)
                         };
 
-                    let mut cur_len =
-                        match fill_batch(&mut cur_batch, &mut input_cursor, input_provider) {
-                            Ok(n) => n,
-                            Err(error_message) => {
-                                return ReconstructionResult {
-                                    success: false,
-                                    reconstructed_slices: HashMap::default(),
-                                    error_message: Some(error_message),
-                                };
-                            }
-                        };
+                    let mut cur_len = match fill_batch(
+                        &mut cur_batch,
+                        &mut input_cursor,
+                        &mut avail_reqs,
+                        &mut avail_sources,
+                        input_provider,
+                    ) {
+                        Ok(n) => n,
+                        Err(error_message) => {
+                            return ReconstructionResult {
+                                success: false,
+                                reconstructed_slices: HashMap::default(),
+                                error_message: Some(error_message),
+                            };
+                        }
+                    };
 
                     while cur_len > 0 {
                         if use_double_buffer {
@@ -2190,8 +2259,13 @@ impl ReconstructionEngine {
                                 s.spawn(|_| {
                                     backend.process_batch_slots(&cur_batch[..cur_len]);
                                 });
-                                next_res =
-                                    fill_batch(&mut next_batch, &mut input_cursor, input_provider);
+                                next_res = fill_batch(
+                                    &mut next_batch,
+                                    &mut input_cursor,
+                                    &mut avail_reqs,
+                                    &mut avail_sources,
+                                    input_provider,
+                                );
                             });
                             cur_len = match next_res {
                                 Ok(n) => n,
