@@ -1690,7 +1690,8 @@ mod tests {
         let (chunk_size, eff_batch) =
             plan_create_chunk_and_batch(block_size, 100, 2, DEFAULT_MEMORY_LIMIT);
         assert_eq!(chunk_size, block_size);
-        assert!(eff_batch >= 16);
+        let expected_min_batch = CreateRecoveryBackend::active_batch_capacity().min(16);
+        assert!(eff_batch >= expected_min_batch);
         assert!(block_size * (2 + eff_batch * 2) <= DEFAULT_MEMORY_LIMIT);
     }
 
