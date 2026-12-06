@@ -28,6 +28,9 @@ thiserror = "2.0.17"
 anyhow = "1.0"
 smallvec = { version = "1.15.1", features = ["const_generics"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Binaries
 [[bin]]
 name = "par2"

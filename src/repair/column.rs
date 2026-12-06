@@ -314,143 +314,16 @@ fn validate_confined_segments(raw: &str) -> std::result::Result<Vec<OsString>, S
 
 #[cfg(unix)]
 mod unix_confined {
+    use libc::{
+        c_int, mkdirat, mode_t, open, openat, ELOOP, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_NOFOLLOW,
+        O_RDONLY, O_WRONLY,
+    };
     use std::ffi::{CString, OsStr, OsString};
     use std::fs::File;
     use std::io;
-    use std::os::raw::{c_char, c_int};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
     use std::path::Path;
-
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    type RawMode = u16;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )))]
-    type RawMode = u32;
-
-    const O_RDONLY: c_int = 0;
-    const O_WRONLY: c_int = 1;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_CREAT: c_int = 0o100;
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const O_CLOEXEC: c_int = 0o2000000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    const O_DIRECTORY: c_int = 0o40000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        )
-    ))]
-    const O_NOFOLLOW: c_int = 0o100000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    const O_DIRECTORY: c_int = 0o200000;
-    #[cfg(all(
-        any(target_os = "linux", target_os = "android"),
-        not(any(
-            target_arch = "aarch64",
-            target_arch = "arm",
-            target_arch = "powerpc",
-            target_arch = "powerpc64"
-        ))
-    ))]
-    const O_NOFOLLOW: c_int = 0o400000;
-
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_CREAT: c_int = 0x0200;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_DIRECTORY: c_int = 0x0010_0000;
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    const O_CLOEXEC: c_int = 0x0100_0000;
-
-    #[cfg(target_os = "freebsd")]
-    const O_CREAT: c_int = 0x0200;
-    #[cfg(target_os = "freebsd")]
-    const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(target_os = "freebsd")]
-    const O_DIRECTORY: c_int = 0x0002_0000;
-    #[cfg(target_os = "freebsd")]
-    const O_CLOEXEC: c_int = 0x0010_0000;
-
-    #[cfg(target_os = "openbsd")]
-    const O_CREAT: c_int = 0x0200;
-    #[cfg(target_os = "openbsd")]
-    const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(target_os = "openbsd")]
-    const O_DIRECTORY: c_int = 0x0002_0000;
-    #[cfg(target_os = "openbsd")]
-    const O_CLOEXEC: c_int = 0x0001_0000;
-
-    #[cfg(target_os = "netbsd")]
-    const O_CREAT: c_int = 0x0200;
-    #[cfg(target_os = "netbsd")]
-    const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(target_os = "netbsd")]
-    const O_DIRECTORY: c_int = 0x0020_0000;
-    #[cfg(target_os = "netbsd")]
-    const O_CLOEXEC: c_int = 0x0040_0000;
-
-    #[cfg(target_os = "dragonfly")]
-    const O_CREAT: c_int = 0x0200;
-    #[cfg(target_os = "dragonfly")]
-    const O_NOFOLLOW: c_int = 0x0100;
-    #[cfg(target_os = "dragonfly")]
-    const O_DIRECTORY: c_int = 0x0800_0000;
-    #[cfg(target_os = "dragonfly")]
-    const O_CLOEXEC: c_int = 0x0002_0000;
-
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    const ELOOP_RAW: i32 = 40;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    ))]
-    const ELOOP_RAW: i32 = 62;
-
-    extern "C" {
-        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
-        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
-        fn mkdirat(dirfd: c_int, path: *const c_char, mode: RawMode) -> c_int;
-    }
 
     fn to_cstring(s: &OsStr) -> io::Result<CString> {
         CString::new(s.as_bytes()).map_err(|_| {
@@ -476,7 +349,7 @@ mod unix_confined {
     }
 
     fn map_open_err(err: io::Error, component: &OsStr) -> io::Error {
-        if err.raw_os_error() == Some(ELOOP_RAW) {
+        if err.raw_os_error() == Some(ELOOP) {
             io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -508,9 +381,8 @@ mod unix_confined {
                 Ok(fd) => fd,
                 Err(err) if err.kind() == io::ErrorKind::NotFound && write => {
                     loop {
-                        let rc = unsafe {
-                            mkdirat(dir_fd.as_raw_fd(), c_seg.as_ptr(), 0o777 as RawMode)
-                        };
+                        let rc =
+                            unsafe { mkdirat(dir_fd.as_raw_fd(), c_seg.as_ptr(), 0o777 as mode_t) };
                         if rc == 0 {
                             break;
                         }
@@ -594,48 +466,15 @@ mod windows_confined {
         write: bool,
     ) -> io::Result<File> {
         let canon_base = fs::canonicalize(base_dir)?;
-        let mut cur = canon_base.clone();
-
         let (dir_parts, file_name) = segments.split_at(segments.len() - 1);
-        for seg in dir_parts {
-            cur.push(seg);
-            match fs::symlink_metadata(&cur) {
-                Ok(meta) => {
-                    reject_if_reparse(&meta, &cur)?;
-                    if !meta.file_type().is_dir() {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!("non-directory parent component: {}", cur.display()),
-                        ));
-                    }
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound && write => {
-                    match fs::create_dir(&cur) {
-                        Ok(()) => {}
-                        Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                            let meta = fs::symlink_metadata(&cur)?;
-                            reject_if_reparse(&meta, &cur)?;
-                            if !meta.file_type().is_dir() {
-                                return Err(io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    format!("invalid parent component: {}", cur.display()),
-                                ));
-                            }
-                        }
-                        Err(create_err) => return Err(create_err),
-                    }
-                }
-                Err(err) => return Err(err),
-            }
-            if !fs::canonicalize(&cur)?.starts_with(&canon_base) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("directory escapes base directory: {}", cur.display()),
-                ));
-            }
+        if !dir_parts.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "confined nested subdirectories on Windows require DiskFileAccess::from_paths",
+            ));
         }
 
-        cur.push(&file_name[0]);
+        let cur = canon_base.join(&file_name[0]);
         match fs::symlink_metadata(&cur) {
             Ok(meta) => reject_if_reparse(&meta, &cur)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
@@ -657,13 +496,6 @@ mod windows_confined {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("target path is a directory: {}", cur.display()),
-            ));
-        }
-        let parent = cur.parent().unwrap_or(&canon_base);
-        if !fs::canonicalize(parent)?.starts_with(&canon_base) {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("target escapes base directory: {}", cur.display()),
             ));
         }
         Ok(file)
