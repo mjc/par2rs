@@ -1097,6 +1097,12 @@ pub fn flush_bitsliced_tile_slots(
     use rayon::prelude::*;
 
     let batch_len = source_indices.len();
+    if output_count == 0 || batch_len == 0 || chunk_len == 0 {
+        return;
+    }
+    if let Some(slots) = direct_slots {
+        debug_assert_eq!(slots.len(), batch_len);
+    }
 
     schedules
         .par_iter_mut()

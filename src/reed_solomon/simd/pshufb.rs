@@ -788,9 +788,12 @@ pub unsafe fn mul_add_shuffle2x_tile_all_outputs_avx2(
 ///
 /// When `direct_slots` is `Some(slots)`, transposes each 1 KiB tile lazily into a 12 KiB
 /// L1d-resident slab inside the parallel tile loop instead of pre-staging `pre_staged_slab`.
+///
+/// # Safety
+/// Requires AVX2 and SSSE3 CPU support.
 #[cfg(target_arch = "x86_64")]
 #[allow(clippy::too_many_arguments)]
-pub fn flush_shuffle2x_tile_slots(
+pub unsafe fn flush_shuffle2x_tile_slots(
     batch_tables: &mut [Shuffle2xTable],
     coeffs: &[u16],
     source_count: usize,
@@ -805,6 +808,12 @@ pub fn flush_shuffle2x_tile_slots(
     use rayon::prelude::*;
 
     let batch_len = source_indices.len();
+    if output_count == 0 || batch_len == 0 || chunk_len == 0 {
+        return;
+    }
+    if let Some(slots) = direct_slots {
+        debug_assert_eq!(slots.len(), batch_len);
+    }
     batch_tables
         .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
         .enumerate()

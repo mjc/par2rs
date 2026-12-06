@@ -1105,18 +1105,20 @@ impl TiledReconstructionBackend {
                     }
                     &slot_refs[..batch_len]
                 });
-                flush_shuffle2x_tile_slots(
-                    batch_tables,
-                    coeffs,
-                    source_count,
-                    output_count,
-                    &batch_source_indices[..batch_len],
-                    chunk_len,
-                    *current_padded_bytes,
-                    output_tiles,
-                    slot_slices,
-                    input_slab,
-                );
+                unsafe {
+                    flush_shuffle2x_tile_slots(
+                        batch_tables,
+                        coeffs,
+                        source_count,
+                        output_count,
+                        &batch_source_indices[..batch_len],
+                        chunk_len,
+                        *current_padded_bytes,
+                        output_tiles,
+                        slot_slices,
+                        input_slab,
+                    );
+                }
             }
         }
 
@@ -1663,8 +1665,6 @@ impl ReconstructionEngine {
                             }
                         }
                         SimdLevel::Ssse3 | SimdLevel::None => {
-                            #[cfg(not(target_arch = "x86_64"))]
-                            let _ = &dst_bytes;
                             for eq_idx in 0..num_missing {
                                 let factor = matrix_inv[out_idx][eq_idx].value();
                                 if factor == 0 {
@@ -1755,10 +1755,10 @@ impl ReconstructionEngine {
             chunk_size
         };
         // Cap the tiled backend + decoded chunk working set (num_missing tiled outputs,
-        // num_missing decoded chunk outputs, up to 24 input slab slots, and 1 scratch
-        // buffer) so reconstructing many large slices stays within a bounded footprint.
+        // num_missing decoded chunk outputs, backend slab, and double-buffered batch slots)
+        // so reconstructing many large slices stays within a bounded footprint.
         const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
-        let working_slots = num_missing.saturating_mul(2).saturating_add(25);
+        let working_slots = num_missing.saturating_mul(2).saturating_add(48);
         let budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / working_slots) & !63).max(4096);
         let chunk_size = requested_chunk_size.min(budget_chunk_size);
 

@@ -525,6 +525,7 @@ impl CreateRecoveryBackend {
             return;
         }
 
+        #[cfg(not(feature = "fearless-simd"))]
         let chunk_len = self.chunk_len;
         let source_count = self.source_count;
         #[cfg(not(feature = "fearless-simd"))]
@@ -585,18 +586,20 @@ impl CreateRecoveryBackend {
                     }
                     &slot_refs[..batch_len]
                 });
-                flush_shuffle2x_tile_slots(
-                    batch_tables,
-                    coeffs,
-                    source_count,
-                    recovery_count,
-                    &batch_source_indices[..batch_len],
-                    chunk_len,
-                    *current_padded_bytes,
-                    output_tiles,
-                    slot_slices,
-                    input_slab,
-                );
+                unsafe {
+                    flush_shuffle2x_tile_slots(
+                        batch_tables,
+                        coeffs,
+                        source_count,
+                        recovery_count,
+                        &batch_source_indices[..batch_len],
+                        chunk_len,
+                        *current_padded_bytes,
+                        output_tiles,
+                        slot_slices,
+                        input_slab,
+                    );
+                }
             }
         }
 
