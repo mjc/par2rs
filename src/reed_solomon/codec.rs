@@ -1091,7 +1091,6 @@ impl TiledReconstructionBackend {
             }
             #[cfg(target_arch = "x86_64")]
             TiledReconState::Shuffle2xAvx2 {
-                current_padded_bytes,
                 output_tiles,
                 input_slab,
                 batch_tables,
@@ -1113,7 +1112,6 @@ impl TiledReconstructionBackend {
                         output_count,
                         &batch_source_indices[..batch_len],
                         chunk_len,
-                        *current_padded_bytes,
                         output_tiles,
                         slot_slices,
                         input_slab,
@@ -1244,6 +1242,28 @@ pub struct ReconstructionEngine {
     total_input_slices: usize,
     recovery_slices: Vec<RecoverySlicePacket>,
     base_values: Vec<u16>,
+}
+
+const BATCHED_RECON_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn chunked_reconstruction_chunk_size(
+    slice_size: usize,
+    num_missing: usize,
+    requested_chunk_size: usize,
+) -> usize {
+    const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
+    let seq_slots = num_missing.saturating_mul(2).saturating_add(25);
+    let seq_budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / seq_slots) & !63).max(4096);
+    let seq_chunk_size = requested_chunk_size.min(seq_budget_chunk_size);
+    if slice_size.min(seq_chunk_size) <= BATCHED_RECON_MAX_CHUNK_BYTES {
+        let batch_slots = num_missing.saturating_mul(2).saturating_add(48);
+        let batch_budget_chunk_size =
+            ((MAX_RECONSTRUCT_WORKING_BYTES / batch_slots) & !63).max(4096);
+        requested_chunk_size.min(batch_budget_chunk_size)
+    } else {
+        seq_chunk_size
+    }
 }
 
 impl ReconstructionEngine {
@@ -1754,13 +1774,8 @@ impl ReconstructionEngine {
         } else {
             chunk_size
         };
-        // Cap the tiled backend + decoded chunk working set (num_missing tiled outputs,
-        // num_missing decoded chunk outputs, backend slab, and double-buffered batch slots)
-        // so reconstructing many large slices stays within a bounded footprint.
-        const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
-        let working_slots = num_missing.saturating_mul(2).saturating_add(48);
-        let budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / working_slots) & !63).max(4096);
-        let chunk_size = requested_chunk_size.min(budget_chunk_size);
+        let chunk_size =
+            chunked_reconstruction_chunk_size(self.slice_size, num_missing, requested_chunk_size);
 
         debug!(
             "Starting chunked Reed-Solomon reconstruction: {} missing slices, chunk size {} bytes",
@@ -1894,7 +1909,7 @@ impl ReconstructionEngine {
                 max_chunk_len,
             );
             let batch_cap = backend.batch_capacity().min(active_inputs.len().max(1));
-            let use_batched = max_chunk_len <= 4 * 1024 * 1024;
+            let use_batched = max_chunk_len <= BATCHED_RECON_MAX_CHUNK_BYTES;
             let use_double_buffer = use_batched && active_inputs.len() > batch_cap;
 
             let mut cur_batch: Vec<ReconBatchSlot> = if use_batched {
@@ -1989,10 +2004,14 @@ impl ReconstructionEngine {
 
                     while cur_len > 0 {
                         if use_double_buffer {
-                            let (next_res, ()) = rayon::join(
-                                || fill_batch(&mut next_batch, &mut input_cursor, input_provider),
-                                || backend.process_batch_slots(&cur_batch[..cur_len]),
-                            );
+                            let mut next_res = Ok(0);
+                            rayon::in_place_scope(|s| {
+                                s.spawn(|_| {
+                                    backend.process_batch_slots(&cur_batch[..cur_len]);
+                                });
+                                next_res =
+                                    fill_batch(&mut next_batch, &mut input_cursor, input_provider);
+                            });
                             cur_len = match next_res {
                                 Ok(n) => n,
                                 Err(error_message) => {
@@ -3565,5 +3584,133 @@ mod tests {
         process_slice_multiply_add(&input2, &mut output2, &tables);
         // Should process min(30, 60) = 30 bytes, rest unchanged
         assert!(output2[30..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn chunked_reconstruction_budget_preserves_sequential_one_pass() {
+        let six_mib = 6 * 1024 * 1024;
+        assert_eq!(
+            chunked_reconstruction_chunk_size(six_mib, 1, six_mib),
+            six_mib
+        );
+
+        // When slice/chunk size stays within the batched threshold, double-buffer slots apply.
+        let thirty_two_mib = 32 * 1024 * 1024;
+        assert!(
+            chunked_reconstruction_chunk_size(thirty_two_mib, 20, thirty_two_mib)
+                <= BATCHED_RECON_MAX_CHUNK_BYTES
+        );
+    }
+
+    #[test]
+    fn reconstruct_missing_slices_chunked_supports_non_send_provider() {
+        use crate::repair::slice_provider::{
+            ChunkData, RecoverySliceProvider, Result as SliceProviderResult, SliceProvider,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct NonSendProvider {
+            slices: Rc<RefCell<Vec<Vec<u8>>>>,
+            available: Vec<usize>,
+            slice_size: usize,
+        }
+
+        impl SliceProvider for NonSendProvider {
+            fn read_chunk(
+                &mut self,
+                slice_index: usize,
+                chunk_offset: usize,
+                chunk_size: usize,
+            ) -> SliceProviderResult<ChunkData> {
+                let slices = self.slices.borrow();
+                let data = &slices[slice_index];
+                let end = (chunk_offset + chunk_size).min(data.len());
+                Ok(ChunkData::new(data[chunk_offset..end].to_vec()))
+            }
+
+            fn is_slice_available(&self, slice_index: usize) -> bool {
+                self.available.contains(&slice_index)
+            }
+
+            fn available_slices(&self) -> Vec<usize> {
+                self.available.clone()
+            }
+
+            fn get_slice_size(&self, _slice_index: usize) -> Option<usize> {
+                Some(self.slice_size)
+            }
+
+            fn verify_slice(&mut self, _slice_index: usize) -> SliceProviderResult<Option<bool>> {
+                Ok(None)
+            }
+        }
+
+        let slice_size = 512usize;
+        let total_slices = 20usize; // > batch_cap (16 / 12) so double-buffered batching runs
+        let all_slices: Vec<Vec<u8>> = (0..total_slices)
+            .map(|i| {
+                (0..slice_size)
+                    .map(|j| ((i * 37 + j * 13 + 7) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let seed_engine = ReconstructionEngine::new(slice_size, total_slices, vec![]);
+        let mut rec0 = vec![0u8; slice_size];
+        for (idx, slice) in all_slices.iter().enumerate() {
+            let coeff = Galois16::new(seed_engine.base_values[idx]).pow(0);
+            let table = build_split_mul_table(coeff);
+            process_slice_multiply_add(slice, &mut rec0, &table);
+        }
+        let recovery_packet = RecoverySlicePacket {
+            length: (68 + rec0.len()) as u64,
+            md5: crate::domain::Md5Hash::new([0u8; 16]),
+            set_id: crate::domain::RecoverySetId::new([0u8; 16]),
+            type_of_packet: *b"PAR 2.0\0RecvSlic",
+            exponent: 0,
+            recovery_data: rec0.clone(),
+        };
+        let engine = ReconstructionEngine::new(slice_size, total_slices, vec![recovery_packet]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = dir.path().join("test.vol00+01.par2");
+        let rec_len = rec0.len();
+        std::fs::write(&rec_path, &rec0).expect("write recovery slice");
+        let mut recovery_provider = RecoverySliceProvider::new(slice_size);
+        recovery_provider.add_recovery_metadata(
+            0,
+            crate::RecoverySliceMetadata::from_file(
+                0,
+                crate::domain::RecoverySetId::new([0u8; 16]),
+                rec_path,
+                0,
+                rec_len,
+            ),
+        );
+
+        let missing_idx = 3usize;
+        let available: Vec<usize> = (0..total_slices).filter(|&i| i != missing_idx).collect();
+        let mut provider = NonSendProvider {
+            slices: Rc::new(RefCell::new(all_slices.clone())),
+            available,
+            slice_size,
+        };
+        let mut writers: HashMap<usize, Vec<u8>> = HashMap::default();
+        writers.insert(missing_idx, Vec::with_capacity(slice_size));
+
+        let res = engine.reconstruct_missing_slices_chunked(
+            &mut provider,
+            &recovery_provider,
+            &[missing_idx],
+            &mut writers,
+            slice_size,
+        );
+        assert!(
+            res.success,
+            "reconstruction failed: {:?}",
+            res.error_message
+        );
+        assert_eq!(writers[&missing_idx], all_slices[missing_idx]);
     }
 }

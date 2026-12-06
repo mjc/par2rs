@@ -572,7 +572,6 @@ impl CreateRecoveryBackend {
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
-                current_padded_bytes,
                 output_tiles,
                 input_slab,
                 batch_tables,
@@ -594,7 +593,6 @@ impl CreateRecoveryBackend {
                         recovery_count,
                         &batch_source_indices[..batch_len],
                         chunk_len,
-                        *current_padded_bytes,
                         output_tiles,
                         slot_slices,
                         input_slab,

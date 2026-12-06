@@ -800,7 +800,6 @@ pub unsafe fn flush_shuffle2x_tile_slots(
     output_count: usize,
     source_indices: &[usize],
     chunk_len: usize,
-    padded_bytes: usize,
     output_tiles: &mut [u8],
     direct_slots: Option<&[&[u8]]>,
     pre_staged_slab: &[u8],
@@ -811,6 +810,7 @@ pub unsafe fn flush_shuffle2x_tile_slots(
     if output_count == 0 || batch_len == 0 || chunk_len == 0 {
         return;
     }
+    let padded_bytes = shuffle2x_padded_bytes(chunk_len);
     if let Some(slots) = direct_slots {
         debug_assert_eq!(slots.len(), batch_len);
     }

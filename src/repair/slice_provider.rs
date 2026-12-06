@@ -243,7 +243,7 @@ impl ChunkData {
 }
 
 /// Trait for providing slice data on-demand
-pub trait SliceProvider: Send {
+pub trait SliceProvider {
     /// Read a chunk of data from a slice
     ///
     /// # Arguments
