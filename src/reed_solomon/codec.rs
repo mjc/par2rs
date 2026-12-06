@@ -19,7 +19,6 @@
 //! Uses James Plank's "Screaming Fast Galois Field Arithmetic" technique adapted
 //! for 16-bit fields (see `simd_pshufb.rs` for details).
 
-use crate::reed_solomon::alloc_aligned_vec;
 use crate::reed_solomon::galois::{gcd, Galois16};
 use crate::reed_solomon::simd::bitsliced::{
     finish_tile_bitsliced, mul_add_tile_all_outputs, plane_words_for_bytes, tile_layout,
@@ -29,6 +28,7 @@ use crate::reed_solomon::simd::bitsliced::{
 use crate::reed_solomon::simd::common::{process_slice_multiply_mode, WriteOp};
 use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::simd::{detect_simd_support, process_slice_multiply_add_simd, SimdLevel};
+use crate::reed_solomon::AlignedVec;
 use crate::RecoverySlicePacket;
 use log::debug;
 use rayon::prelude::*;
@@ -1533,7 +1533,7 @@ impl ReconstructionEngine {
         );
         backend.begin_chunk(self.slice_size);
 
-        let mut scratch: Option<Vec<u8>> = None;
+        let mut scratch: Option<AlignedVec> = None;
 
         for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(num_missing).enumerate() {
             if !prepared.source_nonzero[eq_idx] {
@@ -1543,7 +1543,7 @@ impl ReconstructionEngine {
             if data.len() >= self.slice_size {
                 backend.add_input(eq_idx, &data[..self.slice_size]);
             } else {
-                let buf = scratch.get_or_insert_with(|| alloc_aligned_vec(self.slice_size));
+                let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(self.slice_size));
                 buf[..data.len()].copy_from_slice(data);
                 buf[data.len()..self.slice_size].fill(0);
                 backend.add_input(eq_idx, buf);
@@ -1559,7 +1559,7 @@ impl ReconstructionEngine {
             if slice_data.len() >= self.slice_size {
                 backend.add_input(source_idx, &slice_data[..self.slice_size]);
             } else {
-                let buf = scratch.get_or_insert_with(|| alloc_aligned_vec(self.slice_size));
+                let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(self.slice_size));
                 buf[..slice_data.len()].copy_from_slice(slice_data);
                 buf[slice_data.len()..self.slice_size].fill(0);
                 backend.add_input(source_idx, buf);
@@ -1567,7 +1567,7 @@ impl ReconstructionEngine {
         }
 
         let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
-            .map(|_| alloc_aligned_vec(self.slice_size))
+            .map(|_| vec![0u8; self.slice_size])
             .collect();
         backend.finish_chunk_into(&mut output_buffers);
 
@@ -1693,11 +1693,18 @@ impl ReconstructionEngine {
         }
 
         let num_missing = global_missing_indices.len();
-        let chunk_size = if chunk_size == 0 {
+        let requested_chunk_size = if chunk_size == 0 {
             DEFAULT_CHUNK_SIZE
         } else {
             chunk_size
         };
+        // Cap the tiled backend + decoded chunk working set (num_missing tiled outputs,
+        // num_missing decoded chunk outputs, up to 24 input slab slots, and 1 scratch
+        // buffer) so reconstructing many large slices stays within a bounded footprint.
+        const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
+        let working_slots = num_missing.saturating_mul(2).saturating_add(25);
+        let budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / working_slots) & !63).max(4096);
+        let chunk_size = requested_chunk_size.min(budget_chunk_size);
 
         debug!(
             "Starting chunked Reed-Solomon reconstruction: {} missing slices, chunk size {} bytes",
@@ -1745,10 +1752,9 @@ impl ReconstructionEngine {
                 max_chunk_len,
             );
             // Allocate scratch and output buffers once outside the chunk loop (zero per-block allocs).
-            let mut scratch = alloc_aligned_vec(max_chunk_len);
-            let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
-                .map(|_| alloc_aligned_vec(max_chunk_len))
-                .collect();
+            let mut scratch = AlignedVec::new_zeroed(max_chunk_len);
+            let mut output_buffers: Vec<Vec<u8>> =
+                (0..num_missing).map(|_| vec![0u8; max_chunk_len]).collect();
 
             for chunk_idx in 0..num_chunks {
                 let chunk_offset = chunk_idx * chunk_size;

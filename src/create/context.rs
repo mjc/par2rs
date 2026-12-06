@@ -81,12 +81,24 @@ fn calculate_chunk_size_impl(
     recovery_block_count: usize,
     memory_limit: usize,
 ) -> usize {
-    let block_overhead = 2 + (source_block_count + 1).min(24);
-    let full_block_memory = block_size * (recovery_block_count + block_overhead);
+    let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+    let batch_cap = backend_batch_cap.min(source_block_count).max(1);
+    let raw_batch_slots = if source_block_count > batch_cap {
+        batch_cap.saturating_mul(2)
+    } else {
+        batch_cap
+    };
+    // Budget transfer buffers (2), backend input slab (backend_batch_cap),
+    // allocated raw batch slots (1 or 2 batches), and recovery output tiles.
+    let block_overhead = 2usize
+        .saturating_add(backend_batch_cap)
+        .saturating_add(raw_batch_slots);
+    let total_slots = recovery_block_count.saturating_add(block_overhead).max(1);
+    let full_block_memory = block_size.saturating_mul(total_slots);
     if full_block_memory <= memory_limit {
         return block_size.min(MAX_CREATE_CHUNK_SIZE);
     }
-    let chunk_size = memory_limit / (recovery_block_count + block_overhead);
+    let chunk_size = memory_limit / total_slots;
     let aligned = chunk_size & !3;
     aligned.clamp(4, block_size.min(MAX_CREATE_CHUNK_SIZE))
 }
@@ -1150,7 +1162,9 @@ mod tests {
         let block_size = 8 * 1024 * 1024;
         let recovery_count = 2;
         let source_count = 1_000;
-        let memory_limit = block_size * (recovery_count + 26);
+        let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+        let total_slots = recovery_count + 2 + backend_batch_cap + backend_batch_cap * 2;
+        let memory_limit = block_size * total_slots;
 
         let result =
             calculate_chunk_size_impl(block_size, source_count, recovery_count, memory_limit);
@@ -1159,9 +1173,26 @@ mod tests {
     }
 
     #[test]
+    fn chunk_size_budgets_double_buffered_raw_batches() {
+        // 23 source blocks > 16-slot batch (triggers double buffering on 16-slot backends)
+        let block_size = 1024 * 1024;
+        let memory_limit = 29 * 1024 * 1024;
+        let result = calculate_chunk_size_impl(block_size, 23, 3, memory_limit);
+        assert!(
+            result < block_size,
+            "29 MiB limit must chunk 1 MiB blocks when raw batches + slab exceed limit"
+        );
+        assert_eq!(result % 4, 0);
+    }
+
+    #[test]
     fn chunk_size_respects_explicit_memory_limit() {
         let block_size = 1024;
-        let result = calculate_chunk_size_impl(block_size, 2, 2, 128);
+        let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+        // Single batch (source_count = 2 <= backend_batch_cap): 2 + 2 + backend_batch_cap + 2 slots.
+        let total_slots = 2 + 2 + backend_batch_cap + 2;
+        let memory_limit = total_slots * 16;
+        let result = calculate_chunk_size_impl(block_size, 2, 2, memory_limit);
         assert_eq!(result, 16);
     }
 

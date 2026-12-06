@@ -653,12 +653,40 @@ impl DualMd5 {
     }
 
     /// Construct a `DualMd5` from two existing `Md5State` instances.
+    ///
+    /// If `lane0` has absorbed exactly 16 KiB, its 16 KiB prefix digest is
+    /// captured immediately. If `lane0` has already absorbed more than 16 KiB,
+    /// the prefix digest is unavailable unless provided via
+    /// [`DualMd5::from_states_with_16k`].
     #[inline]
-    pub const fn from_states(lane0: Md5State, lane1: Md5State) -> Self {
+    pub fn from_states(lane0: Md5State, lane1: Md5State) -> Self {
+        let hash_16k = if lane0.total_bytes() == HASH_16K_THRESHOLD {
+            Some(lane0.finalize_clone())
+        } else {
+            None
+        };
         Self {
             lane0,
             lane1,
-            hash_16k: None,
+            hash_16k,
+        }
+    }
+
+    /// Construct a `DualMd5` from two existing `Md5State` instances and an
+    /// already-captured 16 KiB prefix digest for lane 0.
+    #[inline]
+    pub fn from_states_with_16k(
+        lane0: Md5State,
+        lane1: Md5State,
+        hash_16k: Option<Md5Hash>,
+    ) -> Self {
+        let hash_16k = hash_16k.or_else(|| {
+            (lane0.total_bytes() == HASH_16K_THRESHOLD).then(|| lane0.finalize_clone())
+        });
+        Self {
+            lane0,
+            lane1,
+            hash_16k,
         }
     }
 
@@ -785,12 +813,26 @@ impl DualMd5 {
 
     /// Finalize lane 0 and return `(hash_16k, hash_full, total_bytes)`.
     ///
-    /// For inputs shorter than 16 KiB, `hash_16k` equals `hash_full`.
+    /// For inputs shorter than or equal to 16 KiB, `hash_16k` equals `hash_full`.
+    ///
+    /// # Panics
+    /// Panics if lane 0 absorbed more than 16 KiB without a captured 16 KiB
+    /// prefix digest (for example, when constructed via `from_states` from a
+    /// state already past 16 KiB).
     #[inline]
     pub fn finalize_lane0_with_16k(self) -> (Md5Hash, Md5Hash, u64) {
         let total = self.lane0.total_bytes();
         let hash_full = self.lane0.finalize();
-        let hash_16k = self.hash_16k.unwrap_or(hash_full);
+        let hash_16k = match self.hash_16k {
+            Some(h) => h,
+            None => {
+                assert!(
+                    total <= HASH_16K_THRESHOLD,
+                    "16 KiB prefix digest unavailable for lane0 state constructed past 16 KiB"
+                );
+                hash_full
+            }
+        };
         (hash_16k, hash_full, total)
     }
 }
@@ -1091,5 +1133,27 @@ mod tests {
         full0.extend_from_slice(&tail);
         assert_eq!(h0, ref_md5(&full0));
         assert_eq!(h1, ref_md5(&tail));
+    }
+
+    #[test]
+    fn test_dual_md5_from_states_exact_16k_captures_prefix() {
+        let prefix = pattern_bytes(16 * 1024, 0x63);
+        let tail = pattern_bytes(1, 0x99);
+
+        let mut lane0 = Md5State::new();
+        lane0.update(&prefix);
+        let lane1 = Md5State::new();
+
+        let mut dual = DualMd5::from_states(lane0, lane1);
+        assert_eq!(dual.hash_16k(), Some(ref_md5(&prefix)));
+
+        dual.update_both(&tail);
+        let (h16k, hfull, total) = dual.finalize_lane0_with_16k();
+
+        let mut full = prefix.clone();
+        full.extend_from_slice(&tail);
+        assert_eq!(total, (16 * 1024 + 1) as u64);
+        assert_eq!(h16k, ref_md5(&prefix));
+        assert_eq!(hfull, ref_md5(&full));
     }
 }

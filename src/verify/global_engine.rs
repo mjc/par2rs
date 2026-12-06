@@ -296,18 +296,41 @@ fn hash_aligned_blocks_2x_into(
     }
 }
 
-/// Read from `reader` into `buf` until full or EOF, retrying on `Interrupted`.
-fn read_full_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+/// Outcome of reading a batch buffer up to capacity, EOF, or an I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchReadOutcome {
+    bytes_read: usize,
+    hit_error: bool,
+}
+
+/// Read from `reader` into `buf` until full, EOF, or an I/O error, retrying on `Interrupted`.
+///
+/// Always reports the number of bytes read before an error so complete slices
+/// preceding the failing read can still be verified.
+fn read_full_or_eof<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> BatchReadOutcome {
     let mut total = 0usize;
     while total < buf.len() {
         match reader.read(&mut buf[total..]) {
-            Ok(0) => break,
+            Ok(0) => {
+                return BatchReadOutcome {
+                    bytes_read: total,
+                    hit_error: false,
+                };
+            }
             Ok(n) => total += n,
             Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
+            Err(_) => {
+                return BatchReadOutcome {
+                    bytes_read: total,
+                    hit_error: true,
+                };
+            }
         }
     }
-    Ok(total)
+    BatchReadOutcome {
+        bytes_read: total,
+        hit_error: false,
+    }
 }
 
 #[inline]
@@ -1014,12 +1037,14 @@ impl GlobalVerificationEngine {
             // skipped (pre-repair), fan out to 1 pair per task to use all cores.
             let min_pairs_per_task = if compute_file_hashes { 4 } else { 1 };
 
-            let mut curr_len = match read_full_or_eof(&mut file, &mut curr_buf) {
-                Ok(n) => n,
-                Err(_) => return (local_block_map, FileScanMetadata::new()),
-            };
+            let first_read = read_full_or_eof(&mut file, &mut curr_buf);
+            if first_read.bytes_read == 0 && first_read.hit_error {
+                return (local_block_map, FileScanMetadata::new());
+            }
+            let mut curr_len = first_read.bytes_read;
+            let mut curr_hit_error = first_read.hit_error;
             let mut curr_file_offset: u64 = 0;
-            let mut file_md5 = compute_file_hashes.then(StreamingFileMd5::new);
+            let mut file_md5 = (compute_file_hashes && !curr_hit_error).then(StreamingFileMd5::new);
 
             if curr_len == 0 {
                 at_eof = true;
@@ -1028,9 +1053,15 @@ impl GlobalVerificationEngine {
                     let full_blocks = curr_len / block_size_usize;
                     let full_bytes = full_blocks * block_size_usize;
                     let remainder = curr_len - full_bytes;
-                    let curr_is_eof = curr_len < batch_capacity;
+                    let curr_is_eof = !curr_hit_error && curr_len < batch_capacity;
+                    let can_prefetch = !curr_hit_error && !curr_is_eof;
 
                     if full_blocks == 0 {
+                        if curr_hit_error {
+                            file_md5 = None;
+                            state.bytes_in_buffer = BufferSize::new(0);
+                            break;
+                        }
                         if remainder > 0 {
                             state.buffer_position = BufferPosition::zero();
                             let partial_data = &curr_buf[..remainder];
@@ -1052,13 +1083,13 @@ impl GlobalVerificationEngine {
                     }
 
                     let md5_before_batch = file_md5.clone();
-                    let mut prefetch_result: Option<std::io::Result<usize>> = None;
+                    let mut prefetch_result: Option<BatchReadOutcome> = None;
 
                     if let Some(ref mut fmd5) = file_md5 {
                         rayon::join(
                             || fmd5.update(&curr_buf[..full_bytes]),
                             || {
-                                if !curr_is_eof {
+                                if can_prefetch {
                                     rayon::join(
                                         || {
                                             hash_aligned_blocks_2x_into(
@@ -1085,7 +1116,7 @@ impl GlobalVerificationEngine {
                                 }
                             },
                         );
-                    } else if !curr_is_eof {
+                    } else if can_prefetch {
                         rayon::join(
                             || {
                                 hash_aligned_blocks_2x_into(
@@ -1139,22 +1170,31 @@ impl GlobalVerificationEngine {
 
                         let mut loaded = take_curr;
                         let mut hit_eof = curr_is_eof && take_curr == avail_in_curr;
-                        let mut io_ok = true;
+                        let mut io_ok = !curr_hit_error;
 
-                        if loaded < buffer_capacity && !curr_is_eof {
+                        if curr_hit_error {
+                            // Do not attempt further reads or treat error truncation as EOF.
+                            hit_eof = true;
+                        } else if loaded < buffer_capacity && !curr_is_eof {
                             match prefetch_result {
-                                Some(Ok(n)) => {
-                                    let take_next = n.min(buffer_capacity - loaded);
+                                Some(outcome) => {
+                                    let take_next =
+                                        outcome.bytes_read.min(buffer_capacity - loaded);
                                     if take_next > 0 {
                                         buffer.as_mut_slice()[loaded..loaded + take_next]
                                             .copy_from_slice(&next_buf[..take_next]);
                                         loaded += take_next;
                                     }
-                                    if n < batch_capacity && take_next == n {
+                                    if outcome.hit_error {
+                                        io_ok = false;
+                                        hit_eof = true;
+                                    } else if outcome.bytes_read < batch_capacity
+                                        && take_next == outcome.bytes_read
+                                    {
                                         hit_eof = true;
                                     }
                                 }
-                                Some(Err(_)) | None => {
+                                None => {
                                     if file
                                         .seek(SeekFrom::Start(mismatch_offset + loaded as u64))
                                         .is_ok()
@@ -1216,6 +1256,14 @@ impl GlobalVerificationEngine {
                         Self::report_progress(reporter_lock, &state, file_size);
                     }
 
+                    if curr_hit_error {
+                        // All complete blocks preceding the I/O error are recorded; stop
+                        // without treating trailing bytes as EOF or publishing a full digest.
+                        file_md5 = None;
+                        state.bytes_in_buffer = BufferSize::new(0);
+                        break;
+                    }
+
                     if remainder > 0 {
                         let partial_data = &curr_buf[full_bytes..curr_len];
                         if let Some(ref mut fmd5) = file_md5 {
@@ -1241,20 +1289,34 @@ impl GlobalVerificationEngine {
                     }
 
                     match prefetch_result {
-                        Some(Ok(0)) => {
+                        Some(BatchReadOutcome {
+                            bytes_read: 0,
+                            hit_error: false,
+                        }) => {
                             state.bytes_in_buffer = BufferSize::new(0);
                             at_eof = true;
                             break;
                         }
-                        Some(Ok(n)) => {
-                            std::mem::swap(&mut curr_buf, &mut next_buf);
-                            curr_len = n;
-                            state.scan_phase.mark_advanced();
-                        }
-                        Some(Err(_)) | None => {
+                        Some(BatchReadOutcome {
+                            bytes_read: 0,
+                            hit_error: true,
+                        })
+                        | None => {
                             file_md5 = None;
                             state.bytes_in_buffer = BufferSize::new(0);
                             break;
+                        }
+                        Some(BatchReadOutcome {
+                            bytes_read: n,
+                            hit_error,
+                        }) => {
+                            std::mem::swap(&mut curr_buf, &mut next_buf);
+                            curr_len = n;
+                            curr_hit_error = hit_error;
+                            if hit_error {
+                                file_md5 = None;
+                            }
+                            state.scan_phase.mark_advanced();
                         }
                     }
                 }
@@ -5168,15 +5230,17 @@ mod tests {
                     .compute_file_hashes()
                     .unwrap();
 
-            let (p_map, p_meta) = engine.scan_single_file_with_options(
-                &file_path,
-                FileSize::new(data.len() as u64),
-                Some(file_id),
-                true,
-                true,
-                true,
-                &reporter_lock,
-            );
+            let (p_map, p_meta) = pool_2t.install(|| {
+                engine.scan_single_file_with_options(
+                    &file_path,
+                    FileSize::new(data.len() as u64),
+                    Some(file_id),
+                    true,
+                    true,
+                    true,
+                    &reporter_lock,
+                )
+            });
             let (s_map, s_meta) = engine.scan_single_file_with_options(
                 &file_path,
                 FileSize::new(data.len() as u64),
@@ -5233,15 +5297,17 @@ mod tests {
                 .compute_file_hashes()
                 .unwrap();
 
-        let (p_map, p_meta) = engine.scan_single_file_with_options(
-            &file_path,
-            FileSize::new(data.len() as u64),
-            Some(file_id),
-            true,
-            true,
-            true,
-            &reporter_lock,
-        );
+        let (p_map, p_meta) = pool_2t.install(|| {
+            engine.scan_single_file_with_options(
+                &file_path,
+                FileSize::new(data.len() as u64),
+                Some(file_id),
+                true,
+                true,
+                true,
+                &reporter_lock,
+            )
+        });
         let (s_map, s_meta) = engine.scan_single_file_with_options(
             &file_path,
             FileSize::new(data.len() as u64),
@@ -5392,7 +5458,11 @@ mod tests {
         let par_reporter = RecordingReporter::default();
         let seq_reporter = RecordingReporter::default();
 
-        let par_res = engine.verify_recovery_set(&par_reporter, true);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let par_res = pool.install(|| engine.verify_recovery_set(&par_reporter, true));
         let seq_res = engine.verify_recovery_set(&seq_reporter, false);
 
         assert_eq!(par_res.present_file_count, 4);
@@ -5414,5 +5484,43 @@ mod tests {
             *par_reporter.events.lock().unwrap(),
             *seq_reporter.events.lock().unwrap()
         );
+    }
+
+    #[test]
+    fn test_read_full_or_eof_preserves_prefix_before_io_error() {
+        struct PartialThenErrorReader {
+            data: Vec<u8>,
+            pos: usize,
+        }
+
+        impl std::io::Read for PartialThenErrorReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.data.len() {
+                    let n = (self.data.len() - self.pos).min(buf.len()).min(128);
+                    buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                    self.pos += n;
+                    return Ok(n);
+                }
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "simulated read error",
+                ))
+            }
+        }
+
+        let mut reader = PartialThenErrorReader {
+            data: vec![0x42u8; 300],
+            pos: 0,
+        };
+        let mut buf = vec![0u8; 512];
+        let outcome = read_full_or_eof(&mut reader, &mut buf);
+        assert_eq!(
+            outcome,
+            BatchReadOutcome {
+                bytes_read: 300,
+                hit_error: true,
+            }
+        );
+        assert!(buf[..300].iter().all(|&b| b == 0x42));
     }
 }

@@ -211,7 +211,10 @@ impl RecoveryDataLoader for FileSystemLoader {
 
         // Calculate actual bytes to read (don't go past end of data)
         let bytes_to_read = (self.data_size - chunk_offset).min(chunk_size);
-        let mut chunk = crate::reed_solomon::alloc_aligned_vec(bytes_to_read);
+        if bytes_to_read == 0 {
+            return Ok(Vec::new());
+        }
+        let mut chunk = vec![0u8; bytes_to_read];
         let absolute_offset = self.data_offset + chunk_offset as u64;
         read_exact_direct(&self.file_path, absolute_offset, &mut chunk)?;
         Ok(chunk)

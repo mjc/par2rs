@@ -354,8 +354,16 @@ pub fn parse_packets_from_file_with_options(
         return Ok(parse_packets_with_options(&mut buffered, true));
     }
 
-    let file_len = file.metadata()?.len();
-    parse_packets_from_open_file(path, file, file_len)
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        let mut buffered = std::io::BufReader::with_capacity(1024 * 1024, file);
+        return Ok(parse_packets_with_options(
+            &mut buffered,
+            include_recovery_slices,
+        ));
+    }
+
+    parse_packets_from_open_file(path, file, metadata.len())
 }
 
 /// Recovery slice packet discovered during the fast header scan, queued for
@@ -369,6 +377,7 @@ struct PendingRecoveryPacket {
 
 const MIN_RECOVERY_PACKET_SIZE: u64 = 68;
 const RECOVERY_VALIDATE_CHUNK_SIZE: usize = 64 * 1024;
+const MAX_PENDING_RECOVERY_BATCH: usize = 4096;
 
 #[cfg(unix)]
 #[inline]
@@ -586,6 +595,42 @@ fn validate_pending_recovery_packets_parallel(
         .sum()
 }
 
+fn validate_pending_recovery_batch(
+    path: &std::path::Path,
+    scan_file: &mut std::fs::File,
+    pending_recovery: &mut Vec<PendingRecoveryPacket>,
+) -> usize {
+    if pending_recovery.is_empty() {
+        return 0;
+    }
+
+    let valid = if pending_recovery.len() == 1 || rayon::current_num_threads() <= 1 {
+        let mut scratch = vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE];
+        pending_recovery
+            .iter()
+            .filter(|pending| {
+                #[cfg(unix)]
+                {
+                    validate_pending_recovery_packet_unix(scan_file, pending, &mut scratch)
+                }
+                #[cfg(windows)]
+                {
+                    validate_pending_recovery_packet_windows(scan_file, pending, &mut scratch)
+                }
+                #[cfg(not(any(unix, windows)))]
+                {
+                    validate_pending_recovery_packet_seek(scan_file, pending, &mut scratch)
+                }
+            })
+            .count()
+    } else {
+        validate_pending_recovery_packets_parallel(path, scan_file, pending_recovery)
+    };
+
+    pending_recovery.clear();
+    valid
+}
+
 fn parse_packets_from_open_file(
     path: &std::path::Path,
     mut scan_file: std::fs::File,
@@ -593,6 +638,7 @@ fn parse_packets_from_open_file(
 ) -> std::io::Result<(Vec<Packet>, usize)> {
     let mut packets = Vec::new();
     let mut pending_recovery = Vec::new();
+    let mut recovery_block_count = 0usize;
     let mut pos: u64 = 0;
 
     while pos + MIN_PACKET_SIZE <= file_len {
@@ -643,6 +689,13 @@ fn parse_packets_from_open_file(
                         expected_md5,
                         hashed_header,
                     });
+                    if pending_recovery.len() >= MAX_PENDING_RECOVERY_BATCH {
+                        recovery_block_count += validate_pending_recovery_batch(
+                            path,
+                            &mut scan_file,
+                            &mut pending_recovery,
+                        );
+                    }
                     pos = packet_end;
                     continue;
                 }
@@ -677,30 +730,8 @@ fn parse_packets_from_open_file(
         pos = packet_end;
     }
 
-    let recovery_block_count = if pending_recovery.is_empty() {
-        0
-    } else if pending_recovery.len() == 1 || rayon::current_num_threads() <= 1 {
-        let mut scratch = vec![0u8; RECOVERY_VALIDATE_CHUNK_SIZE];
-        pending_recovery
-            .iter()
-            .filter(|pending| {
-                #[cfg(unix)]
-                {
-                    validate_pending_recovery_packet_unix(&scan_file, pending, &mut scratch)
-                }
-                #[cfg(windows)]
-                {
-                    validate_pending_recovery_packet_windows(&scan_file, pending, &mut scratch)
-                }
-                #[cfg(not(any(unix, windows)))]
-                {
-                    validate_pending_recovery_packet_seek(&mut scan_file, pending, &mut scratch)
-                }
-            })
-            .count()
-    } else {
-        validate_pending_recovery_packets_parallel(path, &scan_file, &pending_recovery)
-    };
+    recovery_block_count +=
+        validate_pending_recovery_batch(path, &mut scan_file, &mut pending_recovery);
 
     Ok((packets, recovery_block_count))
 }
@@ -1310,15 +1341,37 @@ mod tests {
                 file_bytes.extend_from_slice(&pkt);
             }
 
-            // Append a second Creator packet after all recovery slices to confirm ordering.
-            file_bytes.extend_from_slice(creator_bytes);
+            // Append a second distinct Creator packet after all recovery slices to confirm ordering.
+            let second_creator = {
+                use md5::Digest;
+                let creator_info = b"par2rs-second-creator-order-test";
+                let packet_len = 64u64 + creator_info.len() as u64;
+                let mut pkt = Vec::with_capacity(packet_len as usize);
+                pkt.extend_from_slice(MAGIC_BYTES);
+                pkt.extend_from_slice(&packet_len.to_le_bytes());
+                pkt.extend_from_slice(&[0u8; 16]); // MD5 placeholder
+                pkt.extend_from_slice(&set_id);
+                pkt.extend_from_slice(creator_packet::TYPE_OF_PACKET);
+                pkt.extend_from_slice(creator_info);
+                let mut hasher = crate::checksum::new_md5_hasher();
+                hasher.update(&pkt[32..]);
+                let digest: [u8; 16] = hasher.finalize().into();
+                pkt[16..32].copy_from_slice(&digest);
+                pkt
+            };
+            file_bytes.extend_from_slice(&second_creator);
 
             let mut tmp = tempfile::NamedTempFile::new().unwrap();
             tmp.write_all(&file_bytes).unwrap();
             tmp.flush().unwrap();
 
-            let (file_packets, file_recovery_count) =
-                parse_packets_from_file_with_options(tmp.path(), false).unwrap();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(2)
+                .build()
+                .unwrap();
+            let (file_packets, file_recovery_count) = pool
+                .install(|| parse_packets_from_file_with_options(tmp.path(), false))
+                .unwrap();
 
             let mut cursor = Cursor::new(&file_bytes);
             let (stream_packets, stream_recovery_count) =
@@ -1328,8 +1381,13 @@ mod tests {
             assert_eq!(file_recovery_count, stream_recovery_count);
             assert_eq!(file_packets.len(), 2);
             assert_eq!(file_packets.len(), stream_packets.len());
-            assert!(matches!(file_packets[0], Packet::Creator(_)));
-            assert!(matches!(file_packets[1], Packet::Creator(_)));
+            match (&file_packets[0], &file_packets[1]) {
+                (Packet::Creator(first), Packet::Creator(second)) => {
+                    assert_ne!(first.creator_info, second.creator_info);
+                    assert_eq!(second.creator_info, b"par2rs-second-creator-order-test");
+                }
+                other => panic!("expected two distinct Creator packets in order, got {other:?}"),
+            }
         }
 
         #[test]

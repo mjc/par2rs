@@ -43,6 +43,11 @@ fn create_matches_field_reference_for_every_length_through_4111() {
             backend.finish_chunk(&mut blocks, max_len);
 
             for (index, (_, output)) in blocks.iter().enumerate() {
+                assert_eq!(
+                    output.len(),
+                    len,
+                    "length {len}, recovery {index}: output length mismatch"
+                );
                 let coeffs = &backend.coeffs[index * inputs.len()..][..source_count];
                 for (symbol, actual) in output.chunks(2).enumerate() {
                     let offset = symbol * 2;

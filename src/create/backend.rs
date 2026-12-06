@@ -188,6 +188,28 @@ impl CreateRecoveryBackend {
         }
     }
 
+    /// Return the input batch capacity of the backend that `CreateRecoveryBackend::new`
+    /// selects on the current target and feature set.
+    #[inline]
+    pub fn active_batch_capacity() -> usize {
+        #[cfg(feature = "fearless-simd")]
+        {
+            FearlessBackend::batch_capacity()
+        }
+        #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+        {
+            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+                SHUFFLE2X_BATCH_CAP
+            } else {
+                BATCH_CAP
+            }
+        }
+        #[cfg(all(not(feature = "fearless-simd"), not(target_arch = "x86_64")))]
+        {
+            BATCH_CAP
+        }
+    }
+
     #[inline]
     pub fn batch_capacity(&self) -> usize {
         match &self.state {
@@ -207,7 +229,9 @@ impl CreateRecoveryBackend {
         if slots.is_empty() || self.chunk_len == 0 || self.recovery_count == 0 {
             return;
         }
-        debug_assert_eq!(self.batch_len, 0);
+        if self.batch_len > 0 {
+            self.flush_batch();
+        }
         debug_assert!(slots.len() <= self.batch_capacity());
 
         let chunk_len = self.chunk_len;
@@ -767,5 +791,30 @@ mod tests {
             std::mem::size_of_val(backend.coeffs.as_slice()),
             200 * 2000 * std::mem::size_of::<u16>()
         );
+    }
+
+    #[test]
+    fn backend_process_batch_slots_flushes_pending_add_input() {
+        let block_size = 64;
+        let inputs = vec![vec![0x11u8; block_size], vec![0x22u8; block_size]];
+        let encoder = RecoveryBlockEncoder::new(block_size, inputs.len());
+        let mut backend = CreateRecoveryBackend::new(encoder.base_values(), 0, 2, block_size);
+        let mut recovery_blocks = backend.recovery_blocks(block_size);
+
+        backend.begin_chunk(block_size);
+        backend.add_input(0, &inputs[0]);
+        let mut slot1 = BatchInputSlot {
+            source_idx: 1,
+            data: AlignedVec::new_zeroed(block_size),
+        };
+        slot1.data.as_mut_slice().copy_from_slice(&inputs[1]);
+        backend.process_batch_slots(&[slot1]);
+        backend.finish_chunk(&mut recovery_blocks, block_size);
+
+        let refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        for (exponent, recovery_data) in &recovery_blocks {
+            let expected = encoder.encode_recovery_block(*exponent, &refs).unwrap();
+            assert_eq!(recovery_data, &expected, "mismatch for exponent={exponent}");
+        }
     }
 }

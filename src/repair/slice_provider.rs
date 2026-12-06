@@ -409,7 +409,7 @@ impl ChunkedSliceProvider {
 
             let target_len = chunk_size.min(logical_size - offset);
             let bytes_to_read = (actual_size - offset).min(target_len);
-            let mut buffer = crate::reed_solomon::alloc_aligned_vec(target_len);
+            let mut buffer = vec![0u8; target_len];
             Self::read_from_handle(
                 file_handles,
                 &location.file_path,
@@ -462,7 +462,7 @@ impl SliceProvider for ChunkedSliceProvider {
         }
 
         let bytes_to_read = (actual_data_end - chunk_offset).min(target_len);
-        let mut buffer = crate::reed_solomon::alloc_aligned_vec(target_len);
+        let mut buffer = vec![0u8; target_len];
         Self::read_from_handle(
             &mut self.file_handles,
             &location.file_path,
@@ -581,18 +581,24 @@ impl SliceProvider for ChunkedSliceProvider {
             )?;
         }
 
-        let bytes_read = handle
-            .reader
-            .read(&mut buffer[..location.actual_size.as_usize()])
-            .map_err(|e| {
-                handle.pos = None;
-                SliceProviderError::FileReadError {
-                    path: location.file_path.clone(),
-                    source: e,
+        let target_bytes = location.actual_size.as_usize();
+        let mut bytes_read = 0usize;
+        while bytes_read < target_bytes {
+            match handle.reader.read(&mut buffer[bytes_read..target_bytes]) {
+                Ok(0) => break,
+                Ok(n) => bytes_read += n,
+                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    handle.pos = None;
+                    return Err(SliceProviderError::FileReadError {
+                        path: location.file_path.clone(),
+                        source: e,
+                    });
                 }
-            })?;
+            }
+        }
         handle.pos = Some(location.offset + bytes_read as u64);
-        let is_valid = if bytes_read != location.actual_size.as_usize() {
+        let is_valid = if bytes_read != target_bytes {
             false
         } else {
             // Compute CRC32 on padded buffer
@@ -685,7 +691,10 @@ impl RecoverySliceProvider {
         }
 
         let bytes_to_read = (data_size - chunk_offset).min(chunk_size);
-        let mut chunk = crate::reed_solomon::alloc_aligned_vec(bytes_to_read);
+        if bytes_to_read == 0 {
+            return Ok(ChunkData::new(Vec::new()));
+        }
+        let mut chunk = vec![0u8; bytes_to_read];
         let read = self.read_recovery_chunk_into(exponent, chunk_offset, &mut chunk)?;
         chunk.truncate(read);
         Ok(ChunkData::new(chunk))
@@ -844,5 +853,68 @@ mod tests {
             assert!(buf.iter().all(|&b| b == idx as u8));
         }
         assert!(provider.file_handles.len() <= MAX_OPEN_FILE_HANDLES);
+    }
+
+    #[test]
+    fn test_verify_slice_handles_short_bufreader_boundary_without_false_failure() {
+        // Use a slice size that does not evenly divide the 64 KiB BufReader buffer so
+        // consecutive sequential verify_slice calls cross the internal buffer boundary.
+        let slice_size = 50_000usize;
+        let mut temp = NamedTempFile::new().unwrap();
+        let slice0: Vec<u8> = (0..slice_size).map(|i| (i % 251) as u8).collect();
+        let slice1: Vec<u8> = (0..slice_size).map(|i| ((i * 3 + 7) % 251) as u8).collect();
+        temp.write_all(&slice0).unwrap();
+        temp.write_all(&slice1).unwrap();
+        temp.flush().unwrap();
+
+        let crc0 = crate::checksum::compute_crc32(&slice0);
+        let crc1 = crate::checksum::compute_crc32(&slice1);
+
+        let mut provider = ChunkedSliceProvider::new(slice_size);
+        provider.add_slice(
+            0,
+            SliceLocation {
+                file_path: temp.path().to_path_buf(),
+                offset: 0,
+                actual_size: ActualDataSize::new(slice_size),
+                logical_size: LogicalSliceSize::new(slice_size),
+                expected_crc: Some(crc0),
+            },
+        );
+        provider.add_slice(
+            1,
+            SliceLocation {
+                file_path: temp.path().to_path_buf(),
+                offset: slice_size as u64,
+                actual_size: ActualDataSize::new(slice_size),
+                logical_size: LogicalSliceSize::new(slice_size),
+                expected_crc: Some(crc1),
+            },
+        );
+
+        assert_eq!(provider.verify_slice(0).unwrap(), Some(true));
+        assert_eq!(provider.verify_slice(1).unwrap(), Some(true));
+        // Cached result must also remain true.
+        assert_eq!(provider.verify_slice(1).unwrap(), Some(true));
+    }
+
+    #[test]
+    fn test_get_recovery_chunk_zero_length_returns_empty() {
+        let mut temp = NamedTempFile::new().unwrap();
+        temp.write_all(&[1, 2, 3, 4]).unwrap();
+        temp.flush().unwrap();
+
+        let mut provider = RecoverySliceProvider::new(4);
+        let metadata = RecoverySliceMetadata::from_file(
+            0,
+            crate::domain::RecoverySetId::new([0; 16]),
+            temp.path().to_path_buf(),
+            0,
+            4,
+        );
+        provider.add_recovery_metadata(0, metadata);
+
+        let chunk = provider.get_recovery_chunk(0, 0, 0).unwrap();
+        assert!(chunk.data.is_empty());
     }
 }
