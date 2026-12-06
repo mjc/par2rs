@@ -103,6 +103,80 @@ fn calculate_chunk_size_impl(
     aligned.clamp(4, block_size.min(MAX_CREATE_CHUNK_SIZE))
 }
 
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone)]
+struct FileMd5Hasher(md5::Md5);
+
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone)]
+struct FileMd5Hasher(Md5State);
+
+impl FileMd5Hasher {
+    #[inline]
+    fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use md5::Digest;
+            Self(md5::Md5::new())
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self(Md5State::new())
+        }
+    }
+
+    #[inline]
+    fn update(&mut self, data: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use md5::Digest;
+            self.0.update(data);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.0.update(data);
+        }
+    }
+
+    #[inline]
+    fn finalize_bytes(self) -> [u8; 16] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use md5::Digest;
+            self.0.finalize().into()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.0.finalize_bytes()
+        }
+    }
+}
+
+#[inline]
+fn hash_batch_blocks(
+    md5_slice: &mut [Md5State],
+    crc_slice: &mut [crc32fast::Hasher],
+    active_slots: &[crate::create::backend::BatchInputSlot],
+    chunk_len: usize,
+) {
+    md5_slice
+        .par_chunks_mut(2)
+        .zip(crc_slice.par_chunks_mut(2))
+        .zip(active_slots.par_chunks(2))
+        .for_each(|((md5s, crcs), slots)| {
+            let d0 = &slots[0].data[..chunk_len];
+            crcs[0].update(d0);
+            if md5s.len() == 2 {
+                let d1 = &slots[1].data[..chunk_len];
+                let (m0, rest_m) = md5s.split_at_mut(1);
+                Md5State::update_pair_distinct(&mut m0[0], d0, &mut rest_m[0], d1);
+                crcs[1].update(d1);
+            } else {
+                md5s[0].update(d0);
+            }
+        });
+}
+
 /// Per-file hash data computed during `encode_and_hash_files`.
 struct FileHashState {
     hash_16k: crate::domain::Md5Hash,
@@ -147,7 +221,7 @@ fn encode_and_hash_files(
 
     let mut file_handles: Vec<File> = Vec::with_capacity(source_files.len());
     let mut file_positions: Vec<u64> = Vec::with_capacity(source_files.len());
-    let mut file_md5_states: Vec<Md5State> = Vec::with_capacity(source_files.len());
+    let mut file_md5_states: Vec<FileMd5Hasher> = Vec::with_capacity(source_files.len());
     let mut file_16k_buffers: Vec<Vec<u8>> = Vec::with_capacity(source_files.len());
 
     let mut block_md5_states: Vec<Md5State> = Vec::with_capacity(source_block_count as usize);
@@ -160,7 +234,7 @@ fn encode_and_hash_files(
     for file in source_files {
         file_handles.push(open_for_reading(&file.path)?);
         file_positions.push(0);
-        file_md5_states.push(Md5State::new());
+        file_md5_states.push(FileMd5Hasher::new());
         file_16k_buffers.push(vec![0u8; (file.size as usize).min(16 * 1024)]);
 
         let block_count = file.calculate_block_count(block_size);
@@ -297,17 +371,7 @@ fn encode_and_hash_files(
                         || fill_batch(&mut next_batch),
                         || {
                             rayon::join(
-                                || {
-                                    md5_slice
-                                        .par_iter_mut()
-                                        .zip(crc_slice.par_iter_mut())
-                                        .zip(active_slots.par_iter())
-                                        .for_each(|((md5, crc), slot)| {
-                                            let data = &slot.data[..chunk_len];
-                                            md5.update(data);
-                                            crc.update(data);
-                                        });
-                                },
+                                || hash_batch_blocks(md5_slice, crc_slice, active_slots, chunk_len),
                                 || backend.process_batch_slots(active_slots),
                             )
                         },
@@ -316,17 +380,7 @@ fn encode_and_hash_files(
                     std::mem::swap(&mut cur_batch, &mut next_batch);
                 } else {
                     rayon::join(
-                        || {
-                            md5_slice
-                                .par_iter_mut()
-                                .zip(crc_slice.par_iter_mut())
-                                .zip(active_slots.par_iter())
-                                .for_each(|((md5, crc), slot)| {
-                                    let data = &slot.data[..chunk_len];
-                                    md5.update(data);
-                                    crc.update(data);
-                                });
-                        },
+                        || hash_batch_blocks(md5_slice, crc_slice, active_slots, chunk_len),
                         || backend.process_batch_slots(active_slots),
                     );
                     cur_len = 0;
@@ -353,7 +407,7 @@ fn encode_and_hash_files(
     let finalized_file_md5s: Vec<[u8; 16]> = if single_chunk_pass {
         file_md5_states
             .into_iter()
-            .map(Md5State::finalize_bytes)
+            .map(FileMd5Hasher::finalize_bytes)
             .collect()
     } else {
         let mut buf = vec![0u8; 64 * 1024];

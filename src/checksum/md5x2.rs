@@ -463,6 +463,87 @@ impl Md5State {
         }
     }
 
+    /// Absorb `data0` into `lane0` and `data1` into `lane1` concurrently,
+    /// using 2-way interleaved compression for their shared 64-byte blocks.
+    pub fn update_pair_distinct(lane0: &mut Self, data0: &[u8], lane1: &mut Self, data1: &[u8]) {
+        if (lane0.buf_len + data0.len()) < 64 || (lane1.buf_len + data1.len()) < 64 {
+            lane0.update(data0);
+            lane1.update(data1);
+            return;
+        }
+
+        lane0.total_len = lane0.total_len.wrapping_add(data0.len() as u64);
+        lane1.total_len = lane1.total_len.wrapping_add(data1.len() as u64);
+
+        let mut rest0 = data0;
+        let mut rest1 = data1;
+        if lane0.buf_len > 0 || lane1.buf_len > 0 {
+            let buffered0 = if lane0.buf_len > 0 {
+                let need = 64 - lane0.buf_len;
+                lane0.buf[lane0.buf_len..64].copy_from_slice(&data0[..need]);
+                rest0 = &data0[need..];
+                lane0.buf_len = 0;
+                true
+            } else {
+                rest0 = &data0[64..];
+                false
+            };
+            let buffered1 = if lane1.buf_len > 0 {
+                let need = 64 - lane1.buf_len;
+                lane1.buf[lane1.buf_len..64].copy_from_slice(&data1[..need]);
+                rest1 = &data1[need..];
+                lane1.buf_len = 0;
+                true
+            } else {
+                rest1 = &data1[64..];
+                false
+            };
+            let first0: &[u8; 64] = if buffered0 {
+                &lane0.buf
+            } else {
+                data0[..64].try_into().unwrap()
+            };
+            let first1: &[u8; 64] = if buffered1 {
+                &lane1.buf
+            } else {
+                data1[..64].try_into().unwrap()
+            };
+            compress_2x(&mut lane0.state, first0, &mut lane1.state, first1);
+        }
+
+        let (chunks0, rem0) = rest0.as_chunks::<64>();
+        let (chunks1, rem1) = rest1.as_chunks::<64>();
+        Self::compress_pair_blocks(&mut lane0.state, chunks0, &mut lane1.state, chunks1);
+        if !rem0.is_empty() {
+            lane0.buf[..rem0.len()].copy_from_slice(rem0);
+            lane0.buf_len = rem0.len();
+        }
+        if !rem1.is_empty() {
+            lane1.buf[..rem1.len()].copy_from_slice(rem1);
+            lane1.buf_len = rem1.len();
+        }
+    }
+
+    /// Compress matched slices of 64-byte blocks across two independent MD5 states.
+    #[inline]
+    pub fn compress_pair_blocks(
+        state0: &mut [u32; 4],
+        blocks0: &[[u8; 64]],
+        state1: &mut [u32; 4],
+        blocks1: &[[u8; 64]],
+    ) {
+        let common = blocks0.len().min(blocks1.len());
+        if common > 0 {
+            compress_2x_pairs(state0, &blocks0[..common], state1, &blocks1[..common]);
+        }
+        if blocks0.len() > common {
+            compress_1x_blocks(state0, &blocks0[common..]);
+        }
+        if blocks1.len() > common {
+            compress_1x_blocks(state1, &blocks1[common..]);
+        }
+    }
+
     /// Absorb the same byte slice `data` into two independent `Md5State` streams
     /// concurrently, using 2-way interleaved compression even when their 64-byte
     /// buffer phases differ.
@@ -1155,5 +1236,51 @@ mod tests {
         assert_eq!(total, (16 * 1024 + 1) as u64);
         assert_eq!(h16k, ref_md5(&prefix));
         assert_eq!(hfull, ref_md5(&full));
+    }
+
+    #[test]
+    fn test_update_pair_distinct_all_phases_and_mismatched_lengths() {
+        for phase0 in [0usize, 1, 31, 63] {
+            for phase1 in [0usize, 7, 32, 63] {
+                for len1_delta in [0usize, 37, 128] {
+                    let p0 = pattern_bytes(phase0, 0x11);
+                    let p1 = pattern_bytes(phase1, 0x22);
+                    let body0 = pattern_bytes(500, 0x33);
+                    let body1 = pattern_bytes(500 + len1_delta, 0x44);
+
+                    let mut s0 = Md5State::new();
+                    let mut s1 = Md5State::new();
+                    s0.update(&p0);
+                    s1.update(&p1);
+                    Md5State::update_pair_distinct(&mut s0, &body0, &mut s1, &body1);
+
+                    let mut full0 = p0;
+                    full0.extend_from_slice(&body0);
+                    let mut full1 = p1;
+                    full1.extend_from_slice(&body1);
+
+                    assert_eq!(s0.finalize(), ref_md5(&full0));
+                    assert_eq!(s1.finalize(), ref_md5(&full1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_compress_pair_blocks_matches_single_stream() {
+        let blocks0: Vec<[u8; 64]> = (0..5).map(|i| [0x10 + i as u8; 64]).collect();
+        let blocks1: Vec<[u8; 64]> = (0..3).map(|i| [0x80 + i as u8; 64]).collect();
+
+        let mut s0_a = INIT_STATE;
+        let mut s1_a = INIT_STATE;
+        compress_1x_blocks(&mut s0_a, &blocks0);
+        compress_1x_blocks(&mut s1_a, &blocks1);
+
+        let mut s0_b = INIT_STATE;
+        let mut s1_b = INIT_STATE;
+        Md5State::compress_pair_blocks(&mut s0_b, &blocks0, &mut s1_b, &blocks1);
+
+        assert_eq!(s0_a, s0_b);
+        assert_eq!(s1_a, s1_b);
     }
 }

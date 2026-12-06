@@ -21,11 +21,16 @@
 
 use crate::reed_solomon::galois::{gcd, Galois16};
 use crate::reed_solomon::simd::bitsliced::{
-    finish_tile_bitsliced, mul_add_tile_all_outputs, plane_words_for_bytes, tile_layout,
+    finish_tile_bitsliced, flush_bitsliced_tile_slots, plane_words_for_bytes, tile_layout,
     BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
     TILE_PLANE_WORDS,
 };
-use crate::reed_solomon::simd::common::{process_slice_multiply_mode, WriteOp};
+#[cfg(target_arch = "x86_64")]
+use crate::reed_solomon::simd::common::process_slice_xor;
+use crate::reed_solomon::simd::common::{
+    process_slice_multiply_add_coeff_scalar, process_slice_multiply_mode, WriteOp,
+};
+use crate::reed_solomon::simd::portable::process_slice_multiply_add_coeff_portable_simd;
 use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::simd::{detect_simd_support, process_slice_multiply_add_simd, SimdLevel};
 use crate::reed_solomon::AlignedVec;
@@ -37,7 +42,8 @@ use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
 use crate::reed_solomon::simd::pshufb::{
-    finish_shuffle2x_avx2, mul_add_shuffle2x_tile_all_outputs_avx2, prepare_shuffle2x_avx2,
+    finish_shuffle2x_avx2, flush_shuffle2x_tile_slots, prepare_shuffle2x_avx2,
+    process_slice_multiply_add_coeff_avx2, process_slices_multiply_add_coeff_avx2_x2,
     shuffle2x_padded_bytes, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
 };
 
@@ -818,6 +824,11 @@ enum TiledReconState {
     },
 }
 
+struct ReconBatchSlot {
+    source_idx: usize,
+    data: AlignedVec,
+}
+
 /// Parallel cache-tiled GF(2^16) reconstruction backend reusing the create-side
 /// bit-sliced (ARM64/non-AVX2) and split-byte AVX2 `shuffle2x` (x86-64) engines.
 struct TiledReconstructionBackend {
@@ -987,12 +998,61 @@ impl TiledReconstructionBackend {
         }
     }
 
+    #[inline]
+    fn batch_capacity(&self) -> usize {
+        match &self.state {
+            TiledReconState::BitSliced { .. } => BATCH_CAP,
+            #[cfg(target_arch = "x86_64")]
+            TiledReconState::Shuffle2xAvx2 { .. } => SHUFFLE2X_BATCH_CAP,
+        }
+    }
+
+    /// Stage and flush a prefilled batch of raw chunk slots using L1d per-tile staging.
+    fn process_batch_slots(&mut self, slots: &[ReconBatchSlot]) {
+        if slots.is_empty() || self.chunk_len == 0 || self.output_count == 0 {
+            return;
+        }
+        if self.batch_len > 0 {
+            self.flush_batch();
+        }
+        debug_assert!(slots.len() <= self.batch_capacity());
+
+        match &mut self.state {
+            TiledReconState::BitSliced {
+                batch_source_indices,
+                ..
+            } => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
+                    batch_source_indices[slot_idx] = slot.source_idx;
+                }
+            }
+            #[cfg(target_arch = "x86_64")]
+            TiledReconState::Shuffle2xAvx2 {
+                batch_source_indices,
+                ..
+            } => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
+                    batch_source_indices[slot_idx] = slot.source_idx;
+                }
+            }
+        }
+        self.batch_len = slots.len();
+        self.flush_batch_with_slots(Some(slots));
+    }
+
     fn flush_batch(&mut self) {
+        self.flush_batch_with_slots(None);
+    }
+
+    fn flush_batch_with_slots(&mut self, direct_slots: Option<&[ReconBatchSlot]>) {
         if self.batch_len == 0 || self.chunk_len == 0 || self.output_count == 0 {
             self.batch_len = 0;
             return;
         }
 
+        let chunk_len = self.chunk_len;
         let source_count = self.source_count;
         let output_count = self.output_count;
         let batch_len = self.batch_len;
@@ -1008,146 +1068,54 @@ impl TiledReconstructionBackend {
                 engine,
                 ..
             } => {
-                let total_plane_words = *current_plane_words;
-                let source_indices = &batch_source_indices[..batch_len];
-                let isa = engine.isa();
-
-                schedules
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(output_idx, schedule)| {
-                        let mut batch_coeffs = [0u16; BATCH_CAP];
-                        for (slot, &source_idx) in source_indices.iter().enumerate() {
-                            batch_coeffs[slot] = coeffs[output_idx * source_count + source_idx];
-                        }
-                        schedule.fill_from_coeffs(&batch_coeffs[..batch_len]);
-                    });
-
-                let schedules_ref = &*schedules;
-                let full_tiles = total_plane_words / TILE_PLANE_WORDS;
-                let tail_words = total_plane_words % TILE_PLANE_WORDS;
-                let full_out_tile_words = output_count * TILE_PLANE_WORDS * GF16_BITS;
-                let full_slab_tile_words = TILE_PLANE_WORDS * SLAB_PLANES;
-                let full_out_total = full_tiles * full_out_tile_words;
-                let full_slab_total = full_tiles * full_slab_tile_words;
-
-                let (full_outputs, tail_outputs) = output_tiles
-                    [..output_count * total_plane_words * GF16_BITS]
-                    .split_at_mut(full_out_total);
-                let (full_slabs, tail_slab) =
-                    input_slab[..total_plane_words * SLAB_PLANES].split_at(full_slab_total);
-
-                let mut run_full = || {
-                    full_outputs
-                        .par_chunks_exact_mut(full_out_tile_words)
-                        .zip(full_slabs.par_chunks_exact(full_slab_tile_words))
-                        .for_each(|(out_tile, slab_tile)| {
-                            mul_add_tile_all_outputs(
-                                schedules_ref,
-                                slab_tile,
-                                TILE_PLANE_WORDS,
-                                out_tile,
-                                isa,
-                            );
-                        });
-                };
-
-                let mut run_tail = || {
-                    mul_add_tile_all_outputs(
-                        schedules_ref,
-                        tail_slab,
-                        tail_words,
-                        tail_outputs,
-                        isa,
-                    );
-                };
-
-                if full_tiles > 0 && tail_words > 0 {
-                    rayon::join(run_full, run_tail);
-                } else if full_tiles > 0 {
-                    run_full();
-                } else if tail_words > 0 {
-                    run_tail();
-                }
+                let mut slot_refs = [&[][..]; BATCH_CAP];
+                let slot_slices = direct_slots.map(|slots| {
+                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
+                        *dst = &slot.data[..chunk_len];
+                    }
+                    &slot_refs[..batch_len]
+                });
+                flush_bitsliced_tile_slots(
+                    engine.isa(),
+                    schedules,
+                    coeffs,
+                    source_count,
+                    output_count,
+                    &batch_source_indices[..batch_len],
+                    chunk_len,
+                    *current_plane_words,
+                    output_tiles,
+                    slot_slices,
+                    input_slab,
+                );
             }
             #[cfg(target_arch = "x86_64")]
             TiledReconState::Shuffle2xAvx2 {
-                current_padded_bytes,
                 output_tiles,
                 input_slab,
                 batch_tables,
                 batch_source_indices,
                 ..
             } => {
-                let padded_bytes = *current_padded_bytes;
-                let source_indices = &batch_source_indices[..batch_len];
-
-                batch_tables
-                    .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
-                    .enumerate()
-                    .for_each(|(output_idx, table_row)| {
-                        let coeff_row =
-                            &coeffs[output_idx * source_count..(output_idx + 1) * source_count];
-                        for (slot, &source_idx) in source_indices.iter().enumerate() {
-                            let coeff = coeff_row[source_idx];
-                            if coeff > 1 {
-                                table_row[slot] = Shuffle2xTable::from_coeff(coeff);
-                            }
-                        }
-                    });
-
-                let batch_tables_ref = &*batch_tables;
-                let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
-                let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
-                let full_out_tile_bytes = output_count * SHUFFLE2X_TILE_BYTES;
-                let full_slab_tile_bytes = SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES;
-                let full_out_total = full_tiles * full_out_tile_bytes;
-                let full_slab_total = full_tiles * full_slab_tile_bytes;
-
-                let (full_outputs, tail_outputs) =
-                    output_tiles[..output_count * padded_bytes].split_at_mut(full_out_total);
-                let (full_slabs, tail_slab) =
-                    input_slab[..SHUFFLE2X_BATCH_CAP * padded_bytes].split_at(full_slab_total);
-
-                let mut run_full = || {
-                    full_outputs
-                        .par_chunks_exact_mut(full_out_tile_bytes)
-                        .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
-                        .for_each(|(out_tile, slab_tile)| unsafe {
-                            mul_add_shuffle2x_tile_all_outputs_avx2(
-                                slab_tile,
-                                SHUFFLE2X_TILE_BYTES,
-                                batch_len,
-                                SHUFFLE2X_BATCH_CAP,
-                                source_indices,
-                                source_count,
-                                coeffs,
-                                batch_tables_ref,
-                                out_tile,
-                            );
-                        });
-                };
-
-                let mut run_tail = || unsafe {
-                    mul_add_shuffle2x_tile_all_outputs_avx2(
-                        tail_slab,
-                        tail_bytes,
-                        batch_len,
-                        SHUFFLE2X_BATCH_CAP,
-                        source_indices,
-                        source_count,
+                let mut slot_refs = [&[][..]; SHUFFLE2X_BATCH_CAP];
+                let slot_slices = direct_slots.map(|slots| {
+                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
+                        *dst = &slot.data[..chunk_len];
+                    }
+                    &slot_refs[..batch_len]
+                });
+                unsafe {
+                    flush_shuffle2x_tile_slots(
+                        batch_tables,
                         coeffs,
-                        batch_tables_ref,
-                        tail_outputs,
+                        source_count,
+                        output_count,
+                        &batch_source_indices[..batch_len],
+                        chunk_len,
+                        output_tiles,
+                        slot_slices,
+                        input_slab,
                     );
-                };
-
-                if full_tiles > 0 && tail_bytes > 0 {
-                    rayon::join(run_full, run_tail);
-                } else if full_tiles > 0 {
-                    run_full();
-                } else if tail_bytes > 0 {
-                    run_tail();
                 }
             }
         }
@@ -1274,6 +1242,28 @@ pub struct ReconstructionEngine {
     total_input_slices: usize,
     recovery_slices: Vec<RecoverySlicePacket>,
     base_values: Vec<u16>,
+}
+
+const BATCHED_RECON_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+#[inline]
+fn chunked_reconstruction_chunk_size(
+    slice_size: usize,
+    num_missing: usize,
+    requested_chunk_size: usize,
+) -> usize {
+    const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
+    let seq_slots = num_missing.saturating_mul(2).saturating_add(25);
+    let seq_budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / seq_slots) & !63).max(4096);
+    let seq_chunk_size = requested_chunk_size.min(seq_budget_chunk_size);
+    if slice_size.min(seq_chunk_size) <= BATCHED_RECON_MAX_CHUNK_BYTES {
+        let batch_slots = num_missing.saturating_mul(2).saturating_add(48);
+        let batch_budget_chunk_size =
+            ((MAX_RECONSTRUCT_WORKING_BYTES / batch_slots) & !63).max(4096);
+        requested_chunk_size.min(batch_budget_chunk_size)
+    } else {
+        seq_chunk_size
+    }
 }
 
 impl ReconstructionEngine {
@@ -1609,16 +1599,21 @@ impl ReconstructionEngine {
             .map_err(|e| format!("Failed to invert matrix: {}", e))?;
         debug!("Matrix inverted successfully");
 
-        let mut slice_coefficients: Vec<Vec<Galois16>> = Vec::with_capacity(num_missing);
+        let mut slice_coefficients: Vec<Vec<u16>> = Vec::with_capacity(num_missing);
         for recovery_slice in self.recovery_slices.iter().take(num_missing) {
             let exponent = recovery_slice.exponent as u16;
-            let coeffs: Vec<Galois16> = valid_available
+            let coeffs: Vec<u16> = valid_available
                 .iter()
-                .map(|&global_idx| Galois16::new(self.base_values[global_idx]).pow(exponent))
+                .map(|&global_idx| {
+                    Galois16::new(self.base_values[global_idx])
+                        .pow(exponent)
+                        .value()
+                })
                 .collect();
             slice_coefficients.push(coeffs);
         }
 
+        let simd_level = *SIMD_LEVEL.get_or_init(detect_simd_support);
         let mut coeffs = vec![0u16; num_missing * total_sources];
         coeffs
             .par_chunks_exact_mut(total_sources)
@@ -1627,11 +1622,92 @@ impl ReconstructionEngine {
                 for eq_idx in 0..num_missing {
                     row[eq_idx] = matrix_inv[out_idx][eq_idx].value();
                 }
+                if num_present == 0 {
+                    return;
+                }
+
+                #[cfg(target_endian = "little")]
+                {
+                    let dst_bytes: &mut [u8] =
+                        bytemuck::cast_slice_mut(&mut row[num_missing..num_missing + num_present]);
+                    match simd_level {
+                        #[cfg(target_arch = "x86_64")]
+                        SimdLevel::Avx2 => {
+                            let mut pending: Option<(usize, u16)> = None;
+                            for eq_idx in 0..num_missing {
+                                let factor = matrix_inv[out_idx][eq_idx].value();
+                                if factor == 0 {
+                                    continue;
+                                }
+                                if factor == 1 {
+                                    let src_bytes: &[u8] =
+                                        bytemuck::cast_slice(&slice_coefficients[eq_idx]);
+                                    process_slice_xor(src_bytes, dst_bytes);
+                                    continue;
+                                }
+                                if let Some((eq_a, factor_a)) = pending.take() {
+                                    unsafe {
+                                        process_slices_multiply_add_coeff_avx2_x2(
+                                            bytemuck::cast_slice(&slice_coefficients[eq_a]),
+                                            factor_a,
+                                            bytemuck::cast_slice(&slice_coefficients[eq_idx]),
+                                            factor,
+                                            dst_bytes,
+                                        );
+                                    }
+                                } else {
+                                    pending = Some((eq_idx, factor));
+                                }
+                            }
+                            if let Some((eq_a, factor_a)) = pending {
+                                unsafe {
+                                    process_slice_multiply_add_coeff_avx2(
+                                        bytemuck::cast_slice(&slice_coefficients[eq_a]),
+                                        dst_bytes,
+                                        factor_a,
+                                    );
+                                }
+                            }
+                        }
+                        SimdLevel::PortableSimd => {
+                            for eq_idx in 0..num_missing {
+                                let factor = matrix_inv[out_idx][eq_idx].value();
+                                if factor == 0 {
+                                    continue;
+                                }
+                                unsafe {
+                                    process_slice_multiply_add_coeff_portable_simd(
+                                        bytemuck::cast_slice(&slice_coefficients[eq_idx]),
+                                        dst_bytes,
+                                        factor,
+                                    );
+                                }
+                            }
+                        }
+                        SimdLevel::Ssse3 | SimdLevel::None => {
+                            for eq_idx in 0..num_missing {
+                                let factor = matrix_inv[out_idx][eq_idx].value();
+                                if factor == 0 {
+                                    continue;
+                                }
+                                process_slice_multiply_add_coeff_scalar(
+                                    bytemuck::cast_slice(&slice_coefficients[eq_idx]),
+                                    dst_bytes,
+                                    factor,
+                                );
+                            }
+                        }
+                        #[cfg(not(target_arch = "x86_64"))]
+                        SimdLevel::Avx2 => {}
+                    }
+                }
+
+                #[cfg(not(target_endian = "little"))]
                 for avail_idx in 0..num_present {
                     let mut combined_coeff = Galois16::new(0);
                     for eq_idx in 0..num_missing {
-                        combined_coeff +=
-                            matrix_inv[out_idx][eq_idx] * slice_coefficients[eq_idx][avail_idx];
+                        combined_coeff += matrix_inv[out_idx][eq_idx]
+                            * Galois16::new(slice_coefficients[eq_idx][avail_idx]);
                     }
                     row[num_missing + avail_idx] = combined_coeff.value();
                 }
@@ -1698,13 +1774,8 @@ impl ReconstructionEngine {
         } else {
             chunk_size
         };
-        // Cap the tiled backend + decoded chunk working set (num_missing tiled outputs,
-        // num_missing decoded chunk outputs, up to 24 input slab slots, and 1 scratch
-        // buffer) so reconstructing many large slices stays within a bounded footprint.
-        const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
-        let working_slots = num_missing.saturating_mul(2).saturating_add(25);
-        let budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / working_slots) & !63).max(4096);
-        let chunk_size = requested_chunk_size.min(budget_chunk_size);
+        let chunk_size =
+            chunked_reconstruction_chunk_size(self.slice_size, num_missing, requested_chunk_size);
 
         debug!(
             "Starting chunked Reed-Solomon reconstruction: {} missing slices, chunk size {} bytes",
@@ -1744,6 +1815,92 @@ impl ReconstructionEngine {
         std::io::Write::flush(&mut std::io::stdout()).ok();
 
         if num_chunks > 0 {
+            enum ReconInputSource {
+                Recovery {
+                    source_idx: usize,
+                    exponent: usize,
+                },
+                Available {
+                    avail_idx: usize,
+                    source_idx: usize,
+                    global_idx: usize,
+                },
+            }
+
+            let read_recon_input =
+                |item: &ReconInputSource,
+                 dst: &mut [u8],
+                 num_chunks: usize,
+                 total_avail: usize,
+                 chunk_offset: usize,
+                 input_provider: &mut dyn crate::repair::slice_provider::SliceProvider|
+                 -> std::result::Result<Option<usize>, String> {
+                    let len = dst.len();
+                    match *item {
+                        ReconInputSource::Recovery {
+                            source_idx,
+                            exponent,
+                        } => {
+                            let valid_bytes = recovery_provider
+                                .read_recovery_chunk_into(exponent, chunk_offset, dst)
+                                .map_err(|e| format!("Failed to read recovery chunk: {}", e))?;
+                            if valid_bytes < len {
+                                dst[valid_bytes..len].fill(0);
+                            }
+                            Ok(Some(source_idx))
+                        }
+                        ReconInputSource::Available {
+                            avail_idx,
+                            source_idx,
+                            global_idx,
+                        } => {
+                            if num_chunks == 1 && avail_idx % 100 == 0 && total_avail > 0 {
+                                let percentage = (avail_idx as f64 / total_avail as f64) * 100.0;
+                                print!("\rRepairing: {:.1}%", percentage);
+                                std::io::Write::flush(&mut std::io::stdout()).ok();
+                            }
+                            let valid_bytes = input_provider
+                                .read_chunk_into(global_idx, chunk_offset, dst)
+                                .map_err(|e| {
+                                    format!(
+                                        "Failed to read input chunk from slice {}: {}",
+                                        global_idx, e
+                                    )
+                                })?;
+                            if valid_bytes == 0 {
+                                return Ok(None);
+                            }
+                            if valid_bytes < len {
+                                dst[valid_bytes..len].fill(0);
+                            }
+                            Ok(Some(source_idx))
+                        }
+                    }
+                };
+
+            let mut active_inputs: Vec<ReconInputSource> =
+                Vec::with_capacity(num_missing + valid_available.len());
+            for (eq_idx, recovery_slice) in
+                self.recovery_slices.iter().take(num_missing).enumerate()
+            {
+                if prepared.source_nonzero[eq_idx] {
+                    active_inputs.push(ReconInputSource::Recovery {
+                        source_idx: eq_idx,
+                        exponent: recovery_slice.exponent as usize,
+                    });
+                }
+            }
+            for (avail_idx, &global_idx) in valid_available.iter().enumerate() {
+                let source_idx = num_missing + avail_idx;
+                if prepared.source_nonzero[source_idx] {
+                    active_inputs.push(ReconInputSource::Available {
+                        avail_idx,
+                        source_idx,
+                        global_idx,
+                    });
+                }
+            }
+
             let max_chunk_len = self.slice_size.min(chunk_size);
             let mut backend = TiledReconstructionBackend::new(
                 num_missing,
@@ -1751,10 +1908,38 @@ impl ReconstructionEngine {
                 prepared.coeffs,
                 max_chunk_len,
             );
-            // Allocate scratch and output buffers once outside the chunk loop (zero per-block allocs).
-            let mut scratch = AlignedVec::new_zeroed(max_chunk_len);
+            let batch_cap = backend.batch_capacity().min(active_inputs.len().max(1));
+            let use_batched = max_chunk_len <= BATCHED_RECON_MAX_CHUNK_BYTES;
+            let use_double_buffer = use_batched && active_inputs.len() > batch_cap;
+
+            let mut cur_batch: Vec<ReconBatchSlot> = if use_batched {
+                (0..batch_cap)
+                    .map(|_| ReconBatchSlot {
+                        source_idx: 0,
+                        data: AlignedVec::new_zeroed(max_chunk_len),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut next_batch: Vec<ReconBatchSlot> = if use_double_buffer {
+                (0..batch_cap)
+                    .map(|_| ReconBatchSlot {
+                        source_idx: 0,
+                        data: AlignedVec::new_zeroed(max_chunk_len),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut scratch = if use_batched {
+                AlignedVec::new_zeroed(0)
+            } else {
+                AlignedVec::new_zeroed(max_chunk_len)
+            };
             let mut output_buffers: Vec<Vec<u8>> =
                 (0..num_missing).map(|_| vec![0u8; max_chunk_len]).collect();
+            let total_avail = valid_available.len();
 
             for chunk_idx in 0..num_chunks {
                 let chunk_offset = chunk_idx * chunk_size;
@@ -1778,75 +1963,93 @@ impl ReconstructionEngine {
 
                 backend.begin_chunk(current_chunk_size);
 
-                // Feed recovery slices
-                for (eq_idx, recovery_slice) in
-                    self.recovery_slices.iter().take(num_missing).enumerate()
-                {
-                    if !prepared.source_nonzero[eq_idx] {
-                        continue;
-                    }
-                    let dst = &mut scratch[..current_chunk_size];
-                    let valid_bytes = match recovery_provider.read_recovery_chunk_into(
-                        recovery_slice.exponent as usize,
-                        chunk_offset,
-                        dst,
-                    ) {
-                        Ok(bytes) => bytes,
-                        Err(e) => {
-                            return ReconstructionResult {
-                                success: false,
-                                reconstructed_slices: HashMap::default(),
-                                error_message: Some(format!(
-                                    "Failed to read recovery chunk: {}",
-                                    e
-                                )),
-                            };
-                        }
-                    };
+                if use_batched {
+                    let mut input_cursor = 0usize;
+                    let fill_batch =
+                        |batch: &mut [ReconBatchSlot],
+                         cursor: &mut usize,
+                         prov: &mut dyn crate::repair::slice_provider::SliceProvider|
+                         -> std::result::Result<usize, String> {
+                            let mut filled = 0usize;
+                            while filled < batch.len() && *cursor < active_inputs.len() {
+                                let item = &active_inputs[*cursor];
+                                *cursor += 1;
+                                let dst = &mut batch[filled].data[..current_chunk_size];
+                                if let Some(source_idx) = read_recon_input(
+                                    item,
+                                    dst,
+                                    num_chunks,
+                                    total_avail,
+                                    chunk_offset,
+                                    prov,
+                                )? {
+                                    batch[filled].source_idx = source_idx;
+                                    filled += 1;
+                                }
+                            }
+                            Ok(filled)
+                        };
 
-                    if valid_bytes < current_chunk_size {
-                        dst[valid_bytes..current_chunk_size].fill(0);
-                    }
-                    backend.add_input(eq_idx, &dst[..current_chunk_size]);
-                }
-
-                // Feed present input slices directly via reusable scratch buffer
-                let total_avail = valid_available.len();
-                for (avail_idx, &global_idx) in valid_available.iter().enumerate() {
-                    if num_chunks == 1 && avail_idx % 100 == 0 && total_avail > 0 {
-                        let percentage = (avail_idx as f64 / total_avail as f64) * 100.0;
-                        print!("\rRepairing: {:.1}%", percentage);
-                        std::io::Write::flush(&mut std::io::stdout()).ok();
-                    }
-
-                    let source_idx = num_missing + avail_idx;
-                    if !prepared.source_nonzero[source_idx] {
-                        continue;
-                    }
-
-                    let dst = &mut scratch[..current_chunk_size];
-                    let valid_bytes =
-                        match input_provider.read_chunk_into(global_idx, chunk_offset, dst) {
+                    let mut cur_len =
+                        match fill_batch(&mut cur_batch, &mut input_cursor, input_provider) {
                             Ok(n) => n,
-                            Err(e) => {
+                            Err(error_message) => {
                                 return ReconstructionResult {
                                     success: false,
                                     reconstructed_slices: HashMap::default(),
-                                    error_message: Some(format!(
-                                        "Failed to read input chunk from slice {}: {}",
-                                        global_idx, e
-                                    )),
+                                    error_message: Some(error_message),
                                 };
                             }
                         };
 
-                    if valid_bytes == 0 {
-                        continue;
+                    while cur_len > 0 {
+                        if use_double_buffer {
+                            let mut next_res = Ok(0);
+                            rayon::in_place_scope(|s| {
+                                s.spawn(|_| {
+                                    backend.process_batch_slots(&cur_batch[..cur_len]);
+                                });
+                                next_res =
+                                    fill_batch(&mut next_batch, &mut input_cursor, input_provider);
+                            });
+                            cur_len = match next_res {
+                                Ok(n) => n,
+                                Err(error_message) => {
+                                    return ReconstructionResult {
+                                        success: false,
+                                        reconstructed_slices: HashMap::default(),
+                                        error_message: Some(error_message),
+                                    };
+                                }
+                            };
+                            std::mem::swap(&mut cur_batch, &mut next_batch);
+                        } else {
+                            backend.process_batch_slots(&cur_batch[..cur_len]);
+                            cur_len = 0;
+                        }
                     }
-                    if valid_bytes < current_chunk_size {
-                        dst[valid_bytes..].fill(0);
+                } else {
+                    for item in &active_inputs {
+                        let dst = &mut scratch[..current_chunk_size];
+                        match read_recon_input(
+                            item,
+                            dst,
+                            num_chunks,
+                            total_avail,
+                            chunk_offset,
+                            input_provider,
+                        ) {
+                            Ok(Some(source_idx)) => backend.add_input(source_idx, dst),
+                            Ok(None) => {}
+                            Err(error_message) => {
+                                return ReconstructionResult {
+                                    success: false,
+                                    reconstructed_slices: HashMap::default(),
+                                    error_message: Some(error_message),
+                                };
+                            }
+                        }
                     }
-                    backend.add_input(source_idx, dst);
                 }
 
                 backend.finish_chunk_into(&mut output_buffers);
@@ -3381,5 +3584,133 @@ mod tests {
         process_slice_multiply_add(&input2, &mut output2, &tables);
         // Should process min(30, 60) = 30 bytes, rest unchanged
         assert!(output2[30..].iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn chunked_reconstruction_budget_preserves_sequential_one_pass() {
+        let six_mib = 6 * 1024 * 1024;
+        assert_eq!(
+            chunked_reconstruction_chunk_size(six_mib, 1, six_mib),
+            six_mib
+        );
+
+        // When slice/chunk size stays within the batched threshold, double-buffer slots apply.
+        let thirty_two_mib = 32 * 1024 * 1024;
+        assert!(
+            chunked_reconstruction_chunk_size(thirty_two_mib, 20, thirty_two_mib)
+                <= BATCHED_RECON_MAX_CHUNK_BYTES
+        );
+    }
+
+    #[test]
+    fn reconstruct_missing_slices_chunked_supports_non_send_provider() {
+        use crate::repair::slice_provider::{
+            ChunkData, RecoverySliceProvider, Result as SliceProviderResult, SliceProvider,
+        };
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct NonSendProvider {
+            slices: Rc<RefCell<Vec<Vec<u8>>>>,
+            available: Vec<usize>,
+            slice_size: usize,
+        }
+
+        impl SliceProvider for NonSendProvider {
+            fn read_chunk(
+                &mut self,
+                slice_index: usize,
+                chunk_offset: usize,
+                chunk_size: usize,
+            ) -> SliceProviderResult<ChunkData> {
+                let slices = self.slices.borrow();
+                let data = &slices[slice_index];
+                let end = (chunk_offset + chunk_size).min(data.len());
+                Ok(ChunkData::new(data[chunk_offset..end].to_vec()))
+            }
+
+            fn is_slice_available(&self, slice_index: usize) -> bool {
+                self.available.contains(&slice_index)
+            }
+
+            fn available_slices(&self) -> Vec<usize> {
+                self.available.clone()
+            }
+
+            fn get_slice_size(&self, _slice_index: usize) -> Option<usize> {
+                Some(self.slice_size)
+            }
+
+            fn verify_slice(&mut self, _slice_index: usize) -> SliceProviderResult<Option<bool>> {
+                Ok(None)
+            }
+        }
+
+        let slice_size = 512usize;
+        let total_slices = 20usize; // > batch_cap (16 / 12) so double-buffered batching runs
+        let all_slices: Vec<Vec<u8>> = (0..total_slices)
+            .map(|i| {
+                (0..slice_size)
+                    .map(|j| ((i * 37 + j * 13 + 7) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let seed_engine = ReconstructionEngine::new(slice_size, total_slices, vec![]);
+        let mut rec0 = vec![0u8; slice_size];
+        for (idx, slice) in all_slices.iter().enumerate() {
+            let coeff = Galois16::new(seed_engine.base_values[idx]).pow(0);
+            let table = build_split_mul_table(coeff);
+            process_slice_multiply_add(slice, &mut rec0, &table);
+        }
+        let recovery_packet = RecoverySlicePacket {
+            length: (68 + rec0.len()) as u64,
+            md5: crate::domain::Md5Hash::new([0u8; 16]),
+            set_id: crate::domain::RecoverySetId::new([0u8; 16]),
+            type_of_packet: *b"PAR 2.0\0RecvSlic",
+            exponent: 0,
+            recovery_data: rec0.clone(),
+        };
+        let engine = ReconstructionEngine::new(slice_size, total_slices, vec![recovery_packet]);
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rec_path = dir.path().join("test.vol00+01.par2");
+        let rec_len = rec0.len();
+        std::fs::write(&rec_path, &rec0).expect("write recovery slice");
+        let mut recovery_provider = RecoverySliceProvider::new(slice_size);
+        recovery_provider.add_recovery_metadata(
+            0,
+            crate::RecoverySliceMetadata::from_file(
+                0,
+                crate::domain::RecoverySetId::new([0u8; 16]),
+                rec_path,
+                0,
+                rec_len,
+            ),
+        );
+
+        let missing_idx = 3usize;
+        let available: Vec<usize> = (0..total_slices).filter(|&i| i != missing_idx).collect();
+        let mut provider = NonSendProvider {
+            slices: Rc::new(RefCell::new(all_slices.clone())),
+            available,
+            slice_size,
+        };
+        let mut writers: HashMap<usize, Vec<u8>> = HashMap::default();
+        writers.insert(missing_idx, Vec::with_capacity(slice_size));
+
+        let res = engine.reconstruct_missing_slices_chunked(
+            &mut provider,
+            &recovery_provider,
+            &[missing_idx],
+            &mut writers,
+            slice_size,
+        );
+        assert!(
+            res.success,
+            "reconstruction failed: {:?}",
+            res.error_message
+        );
+        assert_eq!(writers[&missing_idx], all_slices[missing_idx]);
     }
 }

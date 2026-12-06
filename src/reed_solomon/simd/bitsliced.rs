@@ -297,18 +297,32 @@ const M4RI_HALF_SLOTS: usize = M4RI_HALF_GROUPS + 1;
 /// Minimum recovery output count to amortize building the M4RI combo tables.
 const M4RI_MIN_OUTPUTS: usize = 8;
 
-type M4riHalfTable = [[[u64; 4]; M4RI_TABLE_LEN]; M4RI_HALF_GROUPS];
+const M4RI_PAIR_SLOTS: usize = M4RI_HALF_GROUPS.div_ceil(2);
+type M4riHalfTable<const W: usize> = [[[[u64; W]; 2]; M4RI_TABLE_LEN]; M4RI_PAIR_SLOTS];
+
+#[repr(C, align(64))]
+struct AlignedM4riScratch {
+    data: [u64; M4RI_PAIR_SLOTS * M4RI_TABLE_LEN * 2 * TILE_PLANE_WORDS],
+}
+
+impl AlignedM4riScratch {
+    #[inline(always)]
+    fn as_table<const W: usize>(&mut self) -> &mut M4riHalfTable<W> {
+        debug_assert!(W <= TILE_PLANE_WORDS);
+        let needed = M4RI_PAIR_SLOTS * M4RI_TABLE_LEN * 2 * W;
+        let (words, _) = self.data[..needed].as_chunks_mut::<W>();
+        let (pairs, _) = words.as_chunks_mut::<2>();
+        let (entries, _) = pairs.as_chunks_mut::<M4RI_TABLE_LEN>();
+        entries.try_into().unwrap()
+    }
+}
 
 thread_local! {
-    /// Per-thread reusable 42 KiB M4RI scratch table (eliminates per-strip 42 KiB
-    /// stack zero-initialization and stack probes).
-    static M4RI_SCRATCH: std::cell::RefCell<Box<M4riHalfTable>> =
-        std::cell::RefCell::new(
-            vec![[[0u64; 4]; M4RI_TABLE_LEN]; M4RI_HALF_GROUPS]
-                .into_boxed_slice()
-                .try_into()
-                .unwrap(),
-        );
+    /// Per-thread reusable cache-line-aligned M4RI scratch buffer (interleaved pairs so both pair halves stay within ARM64 `ldp` offset range).
+    static M4RI_SCRATCH: std::cell::RefCell<Box<AlignedM4riScratch>> =
+        std::cell::RefCell::new(Box::new(AlignedM4riScratch {
+            data: [0u64; M4RI_PAIR_SLOTS * M4RI_TABLE_LEN * 2 * TILE_PLANE_WORDS],
+        }));
 }
 
 /// Precomputed Method-of-Four-Russians XOR schedule for one output across a
@@ -671,7 +685,24 @@ unsafe fn mul_add_tile_all_outputs_avx512f(
     plane_words: usize,
     outputs_tile: &mut [u64],
 ) {
-    mul_add_tile_all_outputs_impl(schedules, slab_tile, plane_words, outputs_tile);
+    if let Some((planes, batch_len)) =
+        m4ri_eligible_tile(schedules, slab_tile, plane_words, outputs_tile)
+    {
+        M4RI_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            unsafe {
+                run_m4ri_tile_avx512f(
+                    planes,
+                    batch_len,
+                    schedules,
+                    outputs_tile,
+                    scratch.as_table::<8>(),
+                );
+            }
+        });
+        return;
+    }
+    mul_add_tile_all_outputs_fallback(schedules, slab_tile, plane_words, outputs_tile);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -682,7 +713,24 @@ unsafe fn mul_add_tile_all_outputs_avx2(
     plane_words: usize,
     outputs_tile: &mut [u64],
 ) {
-    mul_add_tile_all_outputs_impl(schedules, slab_tile, plane_words, outputs_tile);
+    if let Some((planes, batch_len)) =
+        m4ri_eligible_tile(schedules, slab_tile, plane_words, outputs_tile)
+    {
+        M4RI_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            unsafe {
+                run_m4ri_tile_avx2(
+                    planes,
+                    batch_len,
+                    schedules,
+                    outputs_tile,
+                    scratch.as_table::<4>(),
+                );
+            }
+        });
+        return;
+    }
+    mul_add_tile_all_outputs_fallback(schedules, slab_tile, plane_words, outputs_tile);
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -693,12 +741,108 @@ unsafe fn mul_add_tile_all_outputs_neon_sha3(
     plane_words: usize,
     outputs_tile: &mut [u64],
 ) {
-    mul_add_tile_all_outputs_impl(schedules, slab_tile, plane_words, outputs_tile);
+    const NEON_M4RI_W: usize = 8;
+    if let Some((planes, batch_len)) =
+        m4ri_eligible_tile(schedules, slab_tile, plane_words, outputs_tile)
+    {
+        M4RI_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            unsafe {
+                run_m4ri_tile_neon_sha3::<NEON_M4RI_W>(
+                    planes,
+                    batch_len,
+                    schedules,
+                    outputs_tile,
+                    scratch.as_table::<NEON_M4RI_W>(),
+                );
+            }
+        });
+        return;
+    }
+    mul_add_tile_all_outputs_fallback(schedules, slab_tile, plane_words, outputs_tile);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f")]
+unsafe fn run_m4ri_tile_avx512f(
+    planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES],
+    batch_len: usize,
+    schedules: &[BatchXorSchedule],
+    outputs_tile: &mut [u64],
+    table: &mut M4riHalfTable<8>,
+) {
+    run_m4ri_tile_generic::<8>(planes, batch_len, schedules, outputs_tile, table);
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn run_m4ri_tile_avx2(
+    planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES],
+    batch_len: usize,
+    schedules: &[BatchXorSchedule],
+    outputs_tile: &mut [u64],
+    table: &mut M4riHalfTable<4>,
+) {
+    run_m4ri_tile_generic::<4>(planes, batch_len, schedules, outputs_tile, table);
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha3")]
+unsafe fn run_m4ri_tile_neon_sha3<const W: usize>(
+    planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES],
+    batch_len: usize,
+    schedules: &[BatchXorSchedule],
+    outputs_tile: &mut [u64],
+    table: &mut M4riHalfTable<W>,
+) {
+    run_m4ri_tile_generic::<W>(planes, batch_len, schedules, outputs_tile, table);
+}
+
+#[inline(always)]
+fn run_m4ri_tile_generic<const W: usize>(
+    planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES],
+    batch_len: usize,
+    schedules: &[BatchXorSchedule],
+    outputs_tile: &mut [u64],
+    table: &mut M4riHalfTable<W>,
+) {
+    let planes0 = (batch_len * GF16_BITS).min(128);
+    let mut strip = 0usize;
+    while strip < TILE_PLANE_WORDS {
+        accumulate_m4ri_half::<W>(
+            planes,
+            0,
+            planes0,
+            strip,
+            schedules,
+            false,
+            outputs_tile,
+            table,
+        );
+        strip += W;
+    }
+    if batch_len > 8 {
+        let planes1 = (batch_len - 8) * GF16_BITS;
+        let mut strip = 0usize;
+        while strip < TILE_PLANE_WORDS {
+            accumulate_m4ri_half::<W>(
+                planes,
+                128,
+                planes1,
+                strip,
+                schedules,
+                true,
+                outputs_tile,
+                table,
+            );
+            strip += W;
+        }
+    }
 }
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn accumulate_m4ri_half(
+fn accumulate_m4ri_half<const W: usize>(
     planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES],
     base_plane: usize,
     active_planes: usize,
@@ -706,48 +850,50 @@ fn accumulate_m4ri_half(
     schedules: &[BatchXorSchedule],
     use_half1: bool,
     outputs_tile: &mut [u64],
-    table: &mut M4riHalfTable,
+    table: &mut M4riHalfTable<W>,
 ) {
     let num_groups = active_planes.min(M4RI_HALF_GROUPS * 6).div_ceil(6);
     let tail2_bits = active_planes.saturating_sub(M4RI_HALF_GROUPS * 6);
 
-    for (g, t) in table.iter_mut().enumerate().take(num_groups) {
-        t[0] = [0u64; 4];
+    for g in 0..num_groups {
+        let pair_idx = g >> 1;
+        let side = g & 1;
+        let t = &mut table[pair_idx];
+        t[0][side] = [0u64; W];
         let bits = (active_planes - g * 6).min(6);
         for bit in 0..bits {
             let src = &planes[base_plane + g * 6 + bit];
-            let p = [src[strip], src[strip + 1], src[strip + 2], src[strip + 3]];
+            let p: [u64; W] = src[strip..strip + W].try_into().unwrap();
             let stride = 1usize << bit;
             for j in 0..stride {
-                let prev = t[j];
-                t[stride + j] = [
-                    prev[0] ^ p[0],
-                    prev[1] ^ p[1],
-                    prev[2] ^ p[2],
-                    prev[3] ^ p[3],
-                ];
+                let prev = t[j][side];
+                let mut next = [0u64; W];
+                for k in 0..W {
+                    next[k] = prev[k] ^ p[k];
+                }
+                t[stride + j][side] = next;
             }
         }
     }
 
-    let mut tail2 = [[0u64; 4]; 4];
+    let mut tail2 = [[0u64; W]; 4];
     for bit in 0..tail2_bits {
         let src = &planes[base_plane + M4RI_HALF_GROUPS * 6 + bit];
-        let p = [src[strip], src[strip + 1], src[strip + 2], src[strip + 3]];
+        let p: [u64; W] = src[strip..strip + W].try_into().unwrap();
         let stride = 1usize << bit;
         for j in 0..stride {
             let prev = tail2[j];
-            tail2[stride + j] = [
-                prev[0] ^ p[0],
-                prev[1] ^ p[1],
-                prev[2] ^ p[2],
-                prev[3] ^ p[3],
-            ];
+            let mut next = [0u64; W];
+            for k in 0..W {
+                next[k] = prev[k] ^ p[k];
+            }
+            tail2[stride + j] = next;
         }
     }
 
-    let table_ref: &M4riHalfTable = table;
-    let active_tables = &table_ref[..num_groups];
+    let full_pairs = num_groups / 2;
+    let has_odd = (num_groups & 1) != 0;
+    let active_pair_tables = &table[..full_pairs];
 
     for (schedule, out_tile) in schedules
         .iter()
@@ -773,51 +919,66 @@ fn accumulate_m4ri_half(
             }
             let m = &half_masks[out_bit];
             let out_p = &mut out_planes[out_bit];
-            let mut acc = [
-                out_p[strip],
-                out_p[strip + 1],
-                out_p[strip + 2],
-                out_p[strip + 3],
-            ];
+            let mut acc: [u64; W] = out_p[strip..strip + W].try_into().unwrap();
 
-            let (t_pairs, t_rem) = active_tables.as_chunks::<2>();
-            let (m_pairs, m_rem) = m[..num_groups].as_chunks::<2>();
-            for (tp, &[m0, m1]) in t_pairs.iter().zip(m_pairs.iter()) {
-                let a = tp[0][(m0 & 63) as usize];
-                let b = tp[1][(m1 & 63) as usize];
-                acc[0] ^= a[0] ^ b[0];
-                acc[1] ^= a[1] ^ b[1];
-                acc[2] ^= a[2] ^ b[2];
-                acc[3] ^= a[3] ^ b[3];
+            for (t, &[m0, m1]) in active_pair_tables
+                .iter()
+                .zip(m[..full_pairs * 2].as_chunks::<2>().0.iter())
+            {
+                let a = t[(m0 & 63) as usize][0];
+                let b = t[(m1 & 63) as usize][1];
+                for k in 0..W {
+                    acc[k] ^= a[k] ^ b[k];
+                }
             }
-            if let ([t_last], &[m_last]) = (t_rem, m_rem) {
-                let a = t_last[(m_last & 63) as usize];
+            if has_odd {
+                let a = table[full_pairs][(m[num_groups - 1] & 63) as usize][0];
                 if tail2_bits > 0 {
                     let b = tail2[(m[M4RI_HALF_GROUPS] & 3) as usize];
-                    acc[0] ^= a[0] ^ b[0];
-                    acc[1] ^= a[1] ^ b[1];
-                    acc[2] ^= a[2] ^ b[2];
-                    acc[3] ^= a[3] ^ b[3];
+                    for k in 0..W {
+                        acc[k] ^= a[k] ^ b[k];
+                    }
                 } else {
-                    acc[0] ^= a[0];
-                    acc[1] ^= a[1];
-                    acc[2] ^= a[2];
-                    acc[3] ^= a[3];
+                    for k in 0..W {
+                        acc[k] ^= a[k];
+                    }
                 }
             } else if tail2_bits > 0 {
                 let b = tail2[(m[M4RI_HALF_GROUPS] & 3) as usize];
-                acc[0] ^= b[0];
-                acc[1] ^= b[1];
-                acc[2] ^= b[2];
-                acc[3] ^= b[3];
+                for k in 0..W {
+                    acc[k] ^= b[k];
+                }
             }
 
-            out_p[strip] = acc[0];
-            out_p[strip + 1] = acc[1];
-            out_p[strip + 2] = acc[2];
-            out_p[strip + 3] = acc[3];
+            out_p[strip..strip + W].copy_from_slice(&acc);
         }
     }
+}
+
+#[inline(always)]
+fn m4ri_eligible_tile<'a>(
+    schedules: &[BatchXorSchedule],
+    slab_tile: &'a [u64],
+    plane_words: usize,
+    outputs_tile: &[u64],
+) -> Option<(&'a [[u64; TILE_PLANE_WORDS]; SLAB_PLANES], usize)> {
+    let out_stride = plane_words * GF16_BITS;
+    debug_assert_eq!(outputs_tile.len(), schedules.len() * out_stride);
+    if schedules.is_empty() || plane_words != TILE_PLANE_WORDS || schedules.len() < M4RI_MIN_OUTPUTS
+    {
+        return None;
+    }
+    let batch_len = schedules
+        .iter()
+        .map(|s| s.batch_len as usize)
+        .max()
+        .unwrap_or(0);
+    if batch_len == 0 {
+        return None;
+    }
+    let (planes_slice, _) = slab_tile.as_chunks::<TILE_PLANE_WORDS>();
+    let planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES] = planes_slice.try_into().unwrap();
+    Some((planes, batch_len))
 }
 
 #[inline(always)]
@@ -827,55 +988,34 @@ fn mul_add_tile_all_outputs_impl(
     plane_words: usize,
     outputs_tile: &mut [u64],
 ) {
+    if let Some((planes, batch_len)) =
+        m4ri_eligible_tile(schedules, slab_tile, plane_words, outputs_tile)
+    {
+        M4RI_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            run_m4ri_tile_generic::<4>(
+                planes,
+                batch_len,
+                schedules,
+                outputs_tile,
+                scratch.as_table::<4>(),
+            );
+        });
+        return;
+    }
+    mul_add_tile_all_outputs_fallback(schedules, slab_tile, plane_words, outputs_tile);
+}
+
+#[inline(always)]
+fn mul_add_tile_all_outputs_fallback(
+    schedules: &[BatchXorSchedule],
+    slab_tile: &[u64],
+    plane_words: usize,
+    outputs_tile: &mut [u64],
+) {
     let out_stride = plane_words * GF16_BITS;
     debug_assert_eq!(outputs_tile.len(), schedules.len() * out_stride);
     if schedules.is_empty() {
-        return;
-    }
-
-    if plane_words == TILE_PLANE_WORDS && schedules.len() >= M4RI_MIN_OUTPUTS {
-        let batch_len = schedules
-            .iter()
-            .map(|s| s.batch_len as usize)
-            .max()
-            .unwrap_or(0);
-        if batch_len == 0 {
-            return;
-        }
-        let (planes_slice, _) = slab_tile.as_chunks::<TILE_PLANE_WORDS>();
-        let planes: &[[u64; TILE_PLANE_WORDS]; SLAB_PLANES] = planes_slice.try_into().unwrap();
-
-        M4RI_SCRATCH.with(|cell| {
-            let mut table = cell.borrow_mut();
-            let planes0 = (batch_len * GF16_BITS).min(128);
-            for strip in [0usize, 4usize] {
-                accumulate_m4ri_half(
-                    planes,
-                    0,
-                    planes0,
-                    strip,
-                    schedules,
-                    false,
-                    outputs_tile,
-                    &mut table,
-                );
-            }
-            if batch_len > 8 {
-                let planes1 = (batch_len - 8) * GF16_BITS;
-                for strip in [0usize, 4usize] {
-                    accumulate_m4ri_half(
-                        planes,
-                        128,
-                        planes1,
-                        strip,
-                        schedules,
-                        true,
-                        outputs_tile,
-                        &mut table,
-                    );
-                }
-            }
-        });
         return;
     }
 
@@ -933,6 +1073,132 @@ pub fn mul_add_batch_slab(
         let out_tile = &mut output_slice[out_tile_off..out_tile_off + plane_words * GF16_BITS];
         let slab_tile = &slab[slab_tile_off..slab_tile_off + plane_words * SLAB_PLANES];
         mul_add_tile_all_outputs(single, slab_tile, plane_words, out_tile, isa);
+    }
+}
+
+/// Build M4RI schedules and accumulate one batch of source chunks into tiled bit-sliced outputs.
+///
+/// When `direct_slots` is `Some(slots)`, transposes each 1 KiB tile lazily into a 16 KiB
+/// L1d-resident slab inside the parallel tile loop instead of pre-staging `pre_staged_slab`.
+#[allow(clippy::too_many_arguments)]
+pub fn flush_bitsliced_tile_slots(
+    isa: BitSliceIsa,
+    schedules: &mut [BatchXorSchedule],
+    coeffs: &[u16],
+    source_count: usize,
+    output_count: usize,
+    source_indices: &[usize],
+    chunk_len: usize,
+    total_plane_words: usize,
+    output_tiles: &mut [u64],
+    direct_slots: Option<&[&[u8]]>,
+    pre_staged_slab: &[u64],
+) {
+    use rayon::prelude::*;
+
+    let batch_len = source_indices.len();
+    if output_count == 0 || batch_len == 0 || chunk_len == 0 {
+        return;
+    }
+    if let Some(slots) = direct_slots {
+        debug_assert_eq!(slots.len(), batch_len);
+    }
+
+    schedules
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(out_idx, schedule)| {
+            let mut batch_coeffs = [0u16; BATCH_CAP];
+            let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
+            for (slot, &source_idx) in source_indices.iter().enumerate() {
+                batch_coeffs[slot] = coeff_row[source_idx];
+            }
+            schedule.fill_from_coeffs(&batch_coeffs[..batch_len]);
+        });
+
+    let schedules_ref = &*schedules;
+    let full_tiles = total_plane_words / TILE_PLANE_WORDS;
+    let tail_words = total_plane_words % TILE_PLANE_WORDS;
+    let full_out_tile_words = output_count * TILE_PLANE_WORDS * GF16_BITS;
+    let full_slab_tile_words = TILE_PLANE_WORDS * SLAB_PLANES;
+    let full_out_total = full_tiles * full_out_tile_words;
+    let full_slab_total = full_tiles * full_slab_tile_words;
+
+    let (full_outputs, tail_outputs) =
+        output_tiles[..output_count * total_plane_words * GF16_BITS].split_at_mut(full_out_total);
+
+    #[repr(C, align(64))]
+    struct AlignedBitTileSlab([u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+
+    let mut run_full = || {
+        if full_tiles == 0 {
+            return;
+        }
+        if let Some(slots) = direct_slots {
+            full_outputs
+                .par_chunks_exact_mut(full_out_tile_words)
+                .enumerate()
+                .for_each(|(tile_idx, out_tile)| {
+                    let byte_start = tile_idx * TILE_BYTES;
+                    let byte_end = (byte_start + TILE_BYTES).min(chunk_len);
+                    let mut local_slab = AlignedBitTileSlab([0u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+                    for (slot_idx, slot_data) in slots.iter().enumerate() {
+                        prepare_input_slot(
+                            &slot_data[byte_start..byte_end],
+                            &mut local_slab.0,
+                            slot_idx,
+                            isa,
+                        );
+                    }
+                    mul_add_tile_all_outputs(
+                        schedules_ref,
+                        &local_slab.0,
+                        TILE_PLANE_WORDS,
+                        out_tile,
+                        isa,
+                    );
+                });
+        } else {
+            let full_slabs = &pre_staged_slab[..full_slab_total];
+            full_outputs
+                .par_chunks_exact_mut(full_out_tile_words)
+                .zip(full_slabs.par_chunks_exact(full_slab_tile_words))
+                .for_each(|(out_tile, slab_tile)| {
+                    mul_add_tile_all_outputs(
+                        schedules_ref,
+                        slab_tile,
+                        TILE_PLANE_WORDS,
+                        out_tile,
+                        isa,
+                    );
+                });
+        }
+    };
+
+    if tail_words > 0 {
+        if let Some(slots) = direct_slots {
+            rayon::join(run_full, || {
+                let tail_byte_start = full_tiles * TILE_BYTES;
+                let mut tail_slab = AlignedBitTileSlab([0u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+                let active_tail = &mut tail_slab.0[..tail_words * SLAB_PLANES];
+                for (slot_idx, slot_data) in slots.iter().enumerate() {
+                    prepare_input_slot(
+                        &slot_data[tail_byte_start..chunk_len],
+                        active_tail,
+                        slot_idx,
+                        isa,
+                    );
+                }
+                mul_add_tile_all_outputs(schedules_ref, active_tail, tail_words, tail_outputs, isa);
+            });
+        } else {
+            let tail_slab = &pre_staged_slab[full_slab_total..total_plane_words * SLAB_PLANES];
+            rayon::join(run_full, || {
+                mul_add_tile_all_outputs(schedules_ref, tail_slab, tail_words, tail_outputs, isa);
+            });
+        }
+    } else {
+        run_full();
     }
 }
 
