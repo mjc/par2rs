@@ -266,31 +266,23 @@ fn process_slice_multiply_words_mode(
     let min_len = input.len().min(output.len());
     let num_words = min_len / 2;
 
-    // SAFETY: We're reinterpreting bytes as u16 words. This is safe because:
-    // - x86_64/ARM64 support unaligned loads/stores
-    // - We've validated we have num_words complete words
-    // - Odd trailing byte is handled separately below
     if num_words > 0 {
-        unsafe {
-            let in_words = std::slice::from_raw_parts(input.as_ptr() as *const u16, num_words);
-            let out_words =
-                std::slice::from_raw_parts_mut(output.as_mut_ptr() as *mut u16, num_words);
-            let low = &low[..];
-            let high = &high[..];
-
-            // Simple loop - compiler auto-unrolls optimally for each architecture
-            for idx in 0..num_words {
-                let in_word = in_words[idx];
-                let result = low[(in_word & 0xFF) as usize] ^ high[(in_word >> 8) as usize];
-                match mode {
-                    WriteOp::Direct => {
-                        out_words[idx] = result;
-                    }
-                    WriteOp::Add => {
-                        out_words[idx] ^= result;
-                    }
+        let low = &low[..];
+        let high = &high[..];
+        for (in_pair, out_pair) in input[..num_words * 2]
+            .chunks_exact(2)
+            .zip(output[..num_words * 2].chunks_exact_mut(2))
+        {
+            let in_word = u16::from_le_bytes([in_pair[0], in_pair[1]]);
+            let result = low[(in_word & 0xFF) as usize] ^ high[(in_word >> 8) as usize];
+            let out_bytes = match mode {
+                WriteOp::Direct => result.to_le_bytes(),
+                WriteOp::Add => {
+                    (u16::from_le_bytes([out_pair[0], out_pair[1]]) ^ result).to_le_bytes()
                 }
-            }
+            };
+            out_pair[0] = out_bytes[0];
+            out_pair[1] = out_bytes[1];
         }
     }
 

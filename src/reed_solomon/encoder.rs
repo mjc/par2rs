@@ -7,9 +7,11 @@
 
 use super::codec::{
     build_split_mul_table, process_slice_multiply_add, process_slice_multiply_direct, RsError,
-    RsResult,
+    RsResult, TiledReconstructionBackend,
 };
 use super::galois::{gcd, Galois16};
+use super::simd::common::process_slice_xor;
+use super::transform::{choose_eval_plan, eval_vandermonde_transform, EvalPlan};
 use rayon::prelude::*;
 
 /// Encoder for generating PAR2 recovery blocks
@@ -104,19 +106,33 @@ impl RecoveryBlockEncoder {
 
         // Allocate output buffer
         let mut recovery_data = vec![0u8; self.block_size];
+        let gf_table = Galois16::table();
 
         // For each input block, compute coefficient = base[i]^exponent and add contribution
         for (i, input_block) in input_blocks.iter().enumerate() {
-            let base = Galois16::new(self.base_values[i]);
+            let base = self.base_values[i];
+            let coeff_val = if base == 0 {
+                0
+            } else if exponent == 0 {
+                1
+            } else {
+                let log_val = gf_table.log[base as usize] as u64;
+                gf_table.antilog[((log_val * exponent as u64) % 65535) as usize]
+            };
 
-            // Compute base^exponent in GF(2^16)
-            let coefficient = base.pow(exponent);
+            if coeff_val == 0 {
+                continue;
+            }
+            if coeff_val == 1 {
+                if i == 0 {
+                    recovery_data.copy_from_slice(input_block);
+                } else {
+                    process_slice_xor(input_block, &mut recovery_data);
+                }
+                continue;
+            }
 
-            // Build multiplication table for this coefficient
-            let mul_table = build_split_mul_table(coefficient);
-
-            // First block: direct write (no XOR)
-            // Subsequent blocks: multiply-add (XOR accumulate)
+            let mul_table = build_split_mul_table(Galois16::new(coeff_val));
             if i == 0 {
                 process_slice_multiply_direct(input_block, &mut recovery_data, &mul_table);
             } else {
@@ -140,7 +156,122 @@ impl RecoveryBlockEncoder {
         exponents: &[u16],
         input_blocks: &[&[u8]],
     ) -> RsResult<Vec<(u16, Vec<u8>)>> {
-        // Generate recovery blocks in parallel
+        if exponents.is_empty() {
+            return Ok(Vec::new());
+        }
+        if input_blocks.len() != self.total_input_blocks {
+            return Err(RsError::InvalidInput(format!(
+                "Expected {} input blocks, got {}",
+                self.total_input_blocks,
+                input_blocks.len()
+            )));
+        }
+        for (i, block) in input_blocks.iter().enumerate() {
+            if block.len() != self.block_size {
+                return Err(RsError::InvalidInput(format!(
+                    "Input block {} has size {} but expected {}",
+                    i,
+                    block.len(),
+                    self.block_size
+                )));
+            }
+        }
+        if self.block_size == 0 || self.total_input_blocks == 0 {
+            return Ok(exponents
+                .iter()
+                .map(|&e| (e, vec![0u8; self.block_size]))
+                .collect());
+        }
+
+        let plan = if self.block_size.is_multiple_of(2) {
+            choose_eval_plan(self.total_input_blocks, exponents)
+        } else {
+            EvalPlan::Dense
+        };
+        if plan != EvalPlan::Dense {
+            let source_indices: Vec<usize> = (0..self.total_input_blocks).collect();
+            let mut outputs: Vec<Vec<u8>> = (0..exponents.len())
+                .map(|_| vec![0u8; self.block_size])
+                .collect();
+            {
+                let mut out_refs: Vec<&mut [u8]> =
+                    outputs.iter_mut().map(|v| v.as_mut_slice()).collect();
+                eval_vandermonde_transform(
+                    &self.base_values,
+                    &source_indices,
+                    input_blocks,
+                    exponents,
+                    &mut out_refs,
+                    plan,
+                );
+            }
+            return Ok(exponents.iter().copied().zip(outputs).collect());
+        }
+
+        let output_count = exponents.len();
+        let source_count = self.total_input_blocks;
+        if output_count >= 4
+            && source_count >= 8
+            && source_count
+                .saturating_mul(output_count)
+                .saturating_mul(self.block_size)
+                >= 512 * 1024
+        {
+            let gf_table = Galois16::table();
+            let mut coeffs = vec![0u16; output_count * source_count];
+            for (out_idx, &exp) in exponents.iter().enumerate() {
+                let row = &mut coeffs[out_idx * source_count..(out_idx + 1) * source_count];
+                for (src_idx, &base) in self.base_values.iter().enumerate() {
+                    row[src_idx] = if base == 0 {
+                        0
+                    } else if exp == 0 {
+                        1
+                    } else {
+                        let log_val = gf_table.log[base as usize] as u64;
+                        gf_table.antilog[((log_val * exp as u64) % 65535) as usize]
+                    };
+                }
+            }
+
+            let chunk_size = self.block_size.min(1024 * 1024);
+            let mut backend =
+                TiledReconstructionBackend::new(output_count, source_count, coeffs, chunk_size);
+            let mut outputs: Vec<Vec<u8>> = (0..output_count)
+                .map(|_| vec![0u8; self.block_size])
+                .collect();
+            let mut chunk_outputs: Vec<Vec<u8>> = if chunk_size < self.block_size {
+                (0..output_count).map(|_| vec![0u8; chunk_size]).collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut offset = 0usize;
+            let mut chunk_refs: Vec<&[u8]> = Vec::with_capacity(source_count);
+            while offset < self.block_size {
+                let chunk_len = (self.block_size - offset).min(chunk_size);
+                backend.begin_chunk(chunk_len);
+                chunk_refs.clear();
+                for &src in input_blocks {
+                    chunk_refs.push(&src[offset..offset + chunk_len]);
+                }
+                backend.process_direct_refs(0, &chunk_refs);
+                if chunk_size >= self.block_size {
+                    backend.finish_chunk_into(&mut outputs);
+                } else {
+                    for buf in &mut chunk_outputs {
+                        buf.resize(chunk_len, 0);
+                    }
+                    backend.finish_chunk_into(&mut chunk_outputs);
+                    for (dst, src) in outputs.iter_mut().zip(chunk_outputs.iter()) {
+                        dst[offset..offset + chunk_len].copy_from_slice(&src[..chunk_len]);
+                    }
+                }
+                offset += chunk_len;
+            }
+            return Ok(exponents.iter().copied().zip(outputs).collect());
+        }
+
+        // Lightweight path for small encode jobs avoids allocating tiled slabs/tables
         exponents
             .par_iter()
             .map(|&exponent| {

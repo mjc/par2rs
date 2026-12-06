@@ -32,6 +32,7 @@ pub mod encoder;
 pub mod galois;
 #[doc(hidden)]
 pub mod simd; // Public for tests/benchmarks, but hidden from docs // 32-byte aligned buffer allocation
+pub(crate) mod transform;
 
 pub mod builder;
 pub mod matrix; // Type-safe matrices with const generic dimensions // Compile-time validated Reed-Solomon builder
