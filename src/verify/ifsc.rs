@@ -375,16 +375,16 @@ fn prepare_candidate<'a>(
     base_dir: &Path,
     block_table: &'a GlobalBlockTable,
 ) -> Option<IfscCandidate<'a>> {
-    // Only enable the IFSC-first shortcut on platforms where we can either
-    // verify kernel file identity across open/revalidate (Unix dev/ino/ctime)
-    // or prevent concurrent modification/replacement while the handle is open
-    // (Windows FILE_SHARE_READ).
-    #[cfg(not(any(unix, windows)))]
+    // Restrict the IFSC-first shortcut to Unix, where handle and path
+    // revalidation can verify kernel file identity (`dev`/`ino`/`ctime`)
+    // across symlink and rename races without Win32 FFI.
+    #[cfg(not(unix))]
     {
         let _ = (index, desc, base_dir, block_table);
         return None;
     }
 
+    #[allow(unreachable_code)]
     let slots = complete_ifsc_slots(block_table, desc.file_id, desc.file_length)?;
     let block_size = block_table.block_size() as usize;
     let file_name = extract_file_name(desc);
