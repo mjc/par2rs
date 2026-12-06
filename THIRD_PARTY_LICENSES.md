@@ -5,11 +5,10 @@
 ## OpenSSL (`md5-x86_64.pl`, `md5-aarch64.pl`)
 
 - **Used in**: Modified inline-assembly single-stream MD5 loops in [`src/checksum/md5_asm.rs`](src/checksum/md5_asm.rs) (`compress_1x_blocks_x86` and `compress_1x_blocks_aarch64`).
-- **Upstream sources**:
-  - OpenSSL `crypto/md5/asm/md5-x86_64.pl` (originally authored by Marc Bevand and modified in OpenSSL)
-  - OpenSSL `crypto/md5/asm/md5-aarch64.pl`
-- **Copyright & License**:
-  Copyright 2005-2025 The OpenSSL Project Authors. All Rights Reserved.
+- **Upstream sources & copyright notices**:
+  - OpenSSL `crypto/md5/asm/md5-x86_64.pl` (OpenSSL 3.5.0; originally authored by Marc Bevand and modified in OpenSSL) — Copyright 2005-2025 The OpenSSL Project Authors. All Rights Reserved.
+  - OpenSSL `crypto/md5/asm/md5-aarch64.pl` (OpenSSL 3.5.0) — Copyright 2021-2025 The OpenSSL Project Authors. All Rights Reserved.
+- **License**:
   Licensed under the Apache License, Version 2.0 (see [`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt)). These inline-assembly ports are modified from upstream OpenSSL.
 
 ## ParPar (`animetosho/ParPar`)

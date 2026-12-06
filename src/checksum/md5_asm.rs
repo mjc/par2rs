@@ -4,13 +4,16 @@
 //! - `md5_pair_x86.inc`, `md5_pair_x86_sse2.inc`, `md5_pair_x86_avx512.inc`,
 //!   `md5_pair_aarch64.inc`, and `md5_x86_avx512.inc`: derived from
 //!   `animetosho/ParPar` (CC0-1.0 / Public Domain).
-//! - Single-stream x86-64 (`compress_1x_blocks_x86`) and AArch64
-//!   (`compress_1x_blocks_aarch64`) loops: modified inline-assembly ports derived
-//!   from OpenSSL `crypto/md5/asm/md5-x86_64.pl` (originally authored by Marc
-//!   Bevand and modified in OpenSSL) and `crypto/md5/asm/md5-aarch64.pl`.
+//! - Single-stream x86-64 (`compress_1x_blocks_x86`): modified inline-assembly
+//!   port derived from OpenSSL `crypto/md5/asm/md5-x86_64.pl` (originally
+//!   authored by Marc Bevand and modified in OpenSSL; OpenSSL 3.5.0).
 //!   Copyright 2005-2025 The OpenSSL Project Authors. All Rights Reserved.
-//!   Licensed under the Apache License, Version 2.0 (see `LICENSES/Apache-2.0.txt`
-//!   and `THIRD_PARTY_LICENSES.md`).
+//! - Single-stream AArch64 (`compress_1x_blocks_aarch64`): modified
+//!   inline-assembly port derived from OpenSSL `crypto/md5/asm/md5-aarch64.pl`
+//!   (OpenSSL 3.5.0).
+//!   Copyright 2021-2025 The OpenSSL Project Authors. All Rights Reserved.
+//! - Both OpenSSL-derived ports are licensed under the Apache License,
+//!   Version 2.0 (see `LICENSES/Apache-2.0.txt` and `THIRD_PARTY_LICENSES.md`).
 
 #[cfg(all(
     target_arch = "x86_64",
