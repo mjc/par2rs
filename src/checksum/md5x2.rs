@@ -1332,4 +1332,61 @@ mod tests {
         assert_eq!(s0_a, s0_b);
         assert_eq!(s1_a, s1_b);
     }
+
+    #[test]
+    fn test_compress_1x_and_2x_dispatched_match_scalar() {
+        let init_a = [0x1234_5678u32, 0x9abc_def0, 0x0fed_cba9, 0x7654_3210];
+        let init_b = [0xaaaa_5555u32, 0x0102_0304, 0xfedc_ba98, 0x1357_2468];
+
+        for &blk_count in &[0usize, 1, 2, 7, 64, 257] {
+            let blocks0: Vec<[u8; 64]> = (0..blk_count)
+                .map(|b| std::array::from_fn(|j| ((b * 29 + j * 13 + 5) & 0xFF) as u8))
+                .collect();
+            let blocks1: Vec<[u8; 64]> = (0..blk_count)
+                .map(|b| std::array::from_fn(|j| ((b * 41 + j * 19 + 97) & 0xFF) as u8))
+                .collect();
+
+            let mut s1_scalar = init_a;
+            let mut s1_fast = init_a;
+            compress_1x_blocks_scalar(&mut s1_scalar, &blocks0);
+            compress_1x_blocks(&mut s1_fast, &blocks0);
+            assert_eq!(s1_fast, s1_scalar, "1x mismatch at blk_count={blk_count}");
+
+            let mut p0_scalar = init_a;
+            let mut p1_scalar = init_b;
+            let mut p0_fast = init_a;
+            let mut p1_fast = init_b;
+            compress_2x_pairs_scalar(&mut p0_scalar, &blocks0, &mut p1_scalar, &blocks1);
+            compress_2x_pairs(&mut p0_fast, &blocks0, &mut p1_fast, &blocks1);
+            assert_eq!(
+                p0_fast, p0_scalar,
+                "2x lane0 mismatch blk_count={blk_count}"
+            );
+            assert_eq!(
+                p1_fast, p1_scalar,
+                "2x lane1 mismatch blk_count={blk_count}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_md5_state_multimegabyte_zero_pad_tail() {
+        let data_len = 2 * 1024 * 1024 + 137;
+        let pad_len = 512 * 1024 + 41;
+        let data = pattern_bytes(data_len, 0x4d);
+
+        let mut st = Md5State::new();
+        st.update(&data);
+        st.update_zero_pad(pad_len);
+        let got = st.finalize_and_reset();
+
+        let mut hasher = Md5::new();
+        hasher.update(&data);
+        hasher.update(vec![0u8; pad_len]);
+        let expected = Md5Hash::new(hasher.finalize().into());
+
+        assert_eq!(got, expected);
+        assert_eq!(st.total_bytes(), 0);
+        assert_eq!(st.finalize(), Md5Hash::new(Md5::digest([]).into()));
+    }
 }

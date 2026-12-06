@@ -190,7 +190,10 @@ pub fn compute_md5_crc32_simultaneous(data: &[u8]) -> (Md5Hash, Crc32Value) {
         md5_hasher.update(chunk);
     }
 
-    (md5_hasher.finalize(), Crc32Value::new(crc_hasher.finalize()))
+    (
+        md5_hasher.finalize(),
+        Crc32Value::new(crc_hasher.finalize()),
+    )
 }
 
 /// Compute MD5 and CRC32 simultaneously with zero-padding without heap allocation.
