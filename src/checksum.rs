@@ -1198,4 +1198,23 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_file_md5_hasher_clone_mid_block() {
+        let prefix: Vec<u8> = (0..73).map(|i| (i * 29 + 3) as u8).collect();
+        let tail_a: Vec<u8> = (0..57).map(|i| (i * 11 + 5) as u8).collect();
+        let tail_b: Vec<u8> = (0..91).map(|i| (i * 17 + 1) as u8).collect();
+
+        let mut base = FileMd5Hasher::new();
+        base.update(&prefix);
+        let mut branch_b = base.clone();
+
+        base.update(&tail_a);
+        branch_b.update(&tail_b);
+
+        let full_a = [prefix.as_slice(), tail_a.as_slice()].concat();
+        let full_b = [prefix.as_slice(), tail_b.as_slice()].concat();
+        assert_eq!(base.finalize_bytes(), compute_md5_bytes(&full_a));
+        assert_eq!(branch_b.finalize_bytes(), compute_md5_bytes(&full_b));
+    }
 }

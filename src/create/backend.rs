@@ -904,4 +904,37 @@ mod tests {
             assert_eq!(recovery_data, &expected, "mismatch for exponent={exponent}");
         }
     }
+
+    #[test]
+    fn backend_multi_tile_transfer_input_matches_encoder() {
+        let block_size = 1544; // Multi-tile (> 1024 bytes) with full + tail tile, 4-byte aligned
+        let source_count = 36; // Spans multiple GFNI (16) / Shuffle2x (16) / BitSliced (64) batches
+        let recovery_count = 5;
+        let inputs: Vec<Vec<u8>> = (0..source_count)
+            .map(|s| {
+                (0..block_size)
+                    .map(|i| ((s * 41 + i * 13 + 7) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let encoder = RecoveryBlockEncoder::new(block_size, source_count);
+        let mut backend =
+            CreateRecoveryBackend::new(encoder.base_values(), 1, recovery_count, block_size);
+        let mut recovery_blocks = backend.recovery_blocks(block_size);
+
+        backend.begin_chunk(block_size);
+        for (s, input) in inputs.iter().enumerate() {
+            let buf = backend.prepare_transfer_buffer(s);
+            buf.copy_from_slice(input);
+            backend.add_transfer_input(s, s);
+        }
+        backend.finish_chunk(&mut recovery_blocks, block_size);
+
+        let refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        for (exponent, recovery_data) in &recovery_blocks {
+            let expected = encoder.encode_recovery_block(*exponent, &refs).unwrap();
+            assert_eq!(recovery_data, &expected, "mismatch for exponent={exponent}");
+        }
+    }
 }

@@ -110,13 +110,20 @@ pub const fn gfni_padded_bytes(byte_len: usize) -> usize {
 /// applies the exact inverse `_mm512_unpack{lo,hi}_epi8` inside every 128-bit lane.
 ///
 /// # Safety
-/// Requires AVX-512F and AVX-512BW CPU support. `dst.len()` must be a non-zero
+/// Requires AVX-512F and AVX-512BW CPU support. `dst.len()` must be a
 /// multiple of `GFNI_PAIR_BYTES` and `>= src.len()`.
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn prepare_gfni_avx512(src: &[u8], dst: &mut [u8]) {
     let total_bytes = dst.len();
-    debug_assert_eq!(total_bytes % GFNI_PAIR_BYTES, 0);
-    debug_assert!(src.len() <= total_bytes);
+    assert!(
+        total_bytes.is_multiple_of(GFNI_PAIR_BYTES),
+        "dst.len() ({total_bytes}) must be a multiple of GFNI_PAIR_BYTES ({GFNI_PAIR_BYTES})"
+    );
+    assert!(
+        src.len() <= total_bytes,
+        "src.len() ({}) exceeds dst.len() ({total_bytes})",
+        src.len()
+    );
     if total_bytes == 0 {
         return;
     }
@@ -187,8 +194,15 @@ pub unsafe fn prepare_gfni_avx512(src: &[u8], dst: &mut [u8]) {
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn finish_gfni_avx512(src: &[u8], dst: &mut [u8]) {
     let total_bytes = src.len();
-    debug_assert_eq!(total_bytes % GFNI_PAIR_BYTES, 0);
-    debug_assert!(dst.len() <= total_bytes);
+    assert!(
+        total_bytes.is_multiple_of(GFNI_PAIR_BYTES),
+        "src.len() ({total_bytes}) must be a multiple of GFNI_PAIR_BYTES ({GFNI_PAIR_BYTES})"
+    );
+    assert!(
+        dst.len() <= total_bytes,
+        "dst.len() ({}) exceeds src.len() ({total_bytes})",
+        dst.len()
+    );
     if dst.is_empty() {
         return;
     }
@@ -377,7 +391,9 @@ unsafe fn mul_add_gfni_tail_tile_all_outputs_avx512(
 /// Stage one input chunk into a pre-allocated tile-major GFNI slab slot.
 ///
 /// # Safety
-/// Requires AVX-512F and AVX-512BW CPU support.
+/// Requires AVX-512F and AVX-512BW CPU support. `padded_bytes` must equal
+/// `gfni_padded_bytes(src.len())` (or a `GFNI_PAIR_BYTES` multiple `>= src.len()`),
+/// `slot < GFNI_BATCH_CAP`, and `input_slab.len() >= GFNI_BATCH_CAP * padded_bytes`.
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn prepare_gfni_slot_avx512(
     src: &[u8],
@@ -412,7 +428,9 @@ pub unsafe fn prepare_gfni_slot_avx512(
 /// Re-interleave all tiles of one GFNI output slice into linear `out_dst`.
 ///
 /// # Safety
-/// Requires AVX-512F and AVX-512BW CPU support.
+/// Requires AVX-512F and AVX-512BW CPU support. `output_tiles.len()` must be at least
+/// `output_count * gfni_padded_bytes(chunk_len)`, `output_idx < output_count`, and
+/// `out_dst.len() >= chunk_len`.
 #[target_feature(enable = "avx512f,avx512bw")]
 pub unsafe fn finish_gfni_output_tiles_avx512(
     output_tiles: &[u8],
@@ -453,6 +471,11 @@ pub unsafe fn finish_gfni_output_tiles_avx512(
 ///
 /// # Safety
 /// Requires GFNI, AVX-512F, AVX-512BW, and AVX-512VL CPU support.
+/// `source_indices.len()` must not exceed `GFNI_BATCH_CAP`, every `source_idx` in
+/// `source_indices` must be `< source_count`, `batch_tables.len() >= output_count * GFNI_BATCH_CAP`,
+/// `coeffs.len() >= output_count * source_count`, `output_tiles.len() >= output_count * gfni_padded_bytes(chunk_len)`,
+/// and either `direct_slots` provides `source_indices.len()` slices of length `>= chunk_len`
+/// or `pre_staged_slab.len() >= GFNI_BATCH_CAP * gfni_padded_bytes(chunk_len)`.
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn flush_gfni_tile_slots(
     batch_tables: &mut [GfniTable],
@@ -471,15 +494,44 @@ pub unsafe fn flush_gfni_tile_slots(
     if output_count == 0 || batch_len == 0 || chunk_len == 0 {
         return;
     }
+    assert!(
+        batch_len <= GFNI_BATCH_CAP,
+        "batch_len ({batch_len}) exceeds GFNI_BATCH_CAP ({GFNI_BATCH_CAP})"
+    );
     let padded_bytes = gfni_padded_bytes(chunk_len);
+    assert!(
+        batch_tables.len() >= output_count * GFNI_BATCH_CAP,
+        "batch_tables too small: {} < {}",
+        batch_tables.len(),
+        output_count * GFNI_BATCH_CAP
+    );
+    assert!(
+        coeffs.len() >= output_count * source_count,
+        "coeffs too small: {} < {}",
+        coeffs.len(),
+        output_count * source_count
+    );
+    assert!(
+        output_tiles.len() >= output_count * padded_bytes,
+        "output_tiles too small: {} < {}",
+        output_tiles.len(),
+        output_count * padded_bytes
+    );
     if let Some(slots) = direct_slots {
-        debug_assert_eq!(slots.len(), batch_len);
+        assert_eq!(slots.len(), batch_len);
         for slot in slots {
             assert!(slot.len() >= chunk_len);
         }
+    } else {
+        assert!(
+            pre_staged_slab.len() >= GFNI_BATCH_CAP * padded_bytes,
+            "pre_staged_slab too small: {} < {}",
+            pre_staged_slab.len(),
+            GFNI_BATCH_CAP * padded_bytes
+        );
     }
 
-    batch_tables
+    batch_tables[..output_count * GFNI_BATCH_CAP]
         .par_chunks_exact_mut(GFNI_BATCH_CAP)
         .enumerate()
         .for_each(|(out_idx, table_row)| {
@@ -645,9 +697,9 @@ mod tests {
             return;
         }
 
-        let source_count = 20usize;
+        let source_count = 36usize;
         let output_count = 5usize;
-        for &chunk_len in &[16usize, 128, 300, 1024, 1540] {
+        for &chunk_len in &[0usize, 2, 16, 128, 130, 300, 1024, 1026, 1540] {
             let padded_bytes = gfni_padded_bytes(chunk_len);
             let inputs: Vec<Vec<u8>> = (0..source_count)
                 .map(|s| {
@@ -661,6 +713,10 @@ mod tests {
                     (0..source_count).map(move |s| match (o, s) {
                         (0, _) => 1,
                         (1, s) if s % 5 == 0 => 0,
+                        // Exercise reusing `batch_tables` slots across `> 1` -> `<= 1` -> `> 1`.
+                        (2, s) if (GFNI_BATCH_CAP..GFNI_BATCH_CAP * 2).contains(&s) => {
+                            (s % 2) as u16
+                        }
                         _ => (((o * 131 + s * 97 + 3) % 65534) + 1) as u16,
                     })
                 })
