@@ -54,7 +54,18 @@ pub(super) fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<File
             }
             opts.open(path)?
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+
+            // FILE_SHARE_READ only: prevents concurrent writers, deletes, or renames
+            // while the IFSC handle is open.
+            OpenOptions::new()
+                .read(true)
+                .share_mode(0x0000_0001)
+                .open(path)?
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             OpenOptions::new().read(true).open(path)?
         }
@@ -364,6 +375,16 @@ fn prepare_candidate<'a>(
     base_dir: &Path,
     block_table: &'a GlobalBlockTable,
 ) -> Option<IfscCandidate<'a>> {
+    // Only enable the IFSC-first shortcut on platforms where we can either
+    // verify kernel file identity across open/revalidate (Unix dev/ino/ctime)
+    // or prevent concurrent modification/replacement while the handle is open
+    // (Windows FILE_SHARE_READ).
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (index, desc, base_dir, block_table);
+        return None;
+    }
+
     let slots = complete_ifsc_slots(block_table, desc.file_id, desc.file_length)?;
     let block_size = block_table.block_size() as usize;
     let file_name = extract_file_name(desc);
@@ -1040,13 +1061,15 @@ mod tests {
         let desc = make_desc(file_id, "replaced.bin", &data);
         let table = build_ifsc_table(file_id, &data, block_size, 0);
 
+        let orig_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         let staging_path = tmp.path().join("replaced.staging");
         let mut replacement = data.clone();
         replacement[5 * block_size + 10] ^= 0xFF;
-        File::create(&staging_path)
-            .unwrap()
-            .write_all(&replacement)
-            .unwrap();
+        {
+            let mut staging = File::create(&staging_path).unwrap();
+            staging.write_all(&replacement).unwrap();
+            staging.set_modified(orig_mtime).unwrap();
+        }
 
         let hook_path = path.clone();
         let _guard = set_post_verify_hook(move || {

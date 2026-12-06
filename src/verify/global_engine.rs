@@ -2845,6 +2845,8 @@ impl GlobalVerificationEngine {
                         suggested_next,
                     );
                     if !matched.is_match() {
+                        drop(curr_chunk);
+                        drop(next_chunk);
                         *file_hasher = hasher_at_block_start;
                         return Self::handoff_large_block_mismatch(
                             file,
@@ -3111,6 +3113,7 @@ impl GlobalVerificationEngine {
                 suggested_next,
             );
             if !matched.is_match() {
+                drop(scratch);
                 *file_hasher = hasher_at_block_start;
                 return Self::handoff_large_block_mismatch(
                     file,
@@ -3149,24 +3152,47 @@ impl GlobalVerificationEngine {
 
     fn record_file_hashes(
         file_path: &Path,
-        block_size: super::types::BlockSize,
+        _block_size: super::types::BlockSize,
         skip_full_md5: bool,
         metadata: &mut FileScanMetadata,
     ) {
-        if skip_full_md5 || super::ifsc::open_regular_file_nonblocking(file_path).is_err() {
+        use crate::checksum::FileMd5Hasher;
+        use std::io::Read;
+
+        if skip_full_md5 {
             return;
         }
+        let Ok(mut file) = super::ifsc::open_regular_file_nonblocking(file_path) else {
+            return;
+        };
 
-        let file_path_string = file_path.to_string_lossy().into_owned();
-        if let Ok(checksummer) =
-            crate::checksum::FileCheckSummer::new(file_path_string, block_size.as_usize())
-        {
-            if let Ok(results) = checksummer.compute_file_hashes() {
-                metadata.actual_file_hash = Some(results.hash_full);
-                metadata.actual_file_hash_16k = Some(results.hash_16k);
-                metadata.actual_file_size = Some(results.file_size);
+        let mut full_hasher = FileMd5Hasher::new();
+        let mut head_hasher = FileMd5Hasher::new();
+        let mut head_remaining = 16usize * 1024;
+        let mut total_bytes = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+
+        loop {
+            match file.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let chunk = &buf[..n];
+                    full_hasher.update(chunk);
+                    if head_remaining > 0 {
+                        let take = n.min(head_remaining);
+                        head_hasher.update(&chunk[..take]);
+                        head_remaining -= take;
+                    }
+                    total_bytes = total_bytes.saturating_add(n as u64);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return,
             }
         }
+
+        metadata.actual_file_hash = Some(Md5Hash::new(full_hasher.finalize_bytes()));
+        metadata.actual_file_hash_16k = Some(Md5Hash::new(head_hasher.finalize_bytes()));
+        metadata.actual_file_size = Some(total_bytes);
     }
 
     fn extra_file_matches_description(
