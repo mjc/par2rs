@@ -866,6 +866,7 @@ fn disk_file_access_rejects_traversal_absolute_and_symlink_escapes() {
     let file_id_abs = FileId::new([2; 16]);
     let file_id_link_file = FileId::new([3; 16]);
     let file_id_link_dir = FileId::new([4; 16]);
+    let file_id_nested_ok = FileId::new([5; 16]);
 
     #[cfg(unix)]
     {
@@ -891,6 +892,7 @@ fn disk_file_access_rejects_traversal_absolute_and_symlink_escapes() {
             make_info(file_id_abs, secret_path.to_string_lossy().into_owned()),
             make_info(file_id_link_file, "link_file.bin".to_string()),
             make_info(file_id_link_dir, "link_dir/secret.bin".to_string()),
+            make_info(file_id_nested_ok, "nested/sub/ok.bin".to_string()),
         ],
         recovery_slices_metadata: Vec::new(),
         file_slice_checksums: HashMap::default(),
@@ -898,6 +900,18 @@ fn disk_file_access_rejects_traversal_absolute_and_symlink_escapes() {
 
     let mut access = DiskFileAccess::new(&base, &set);
     let mut buf = [0u8; 19];
+
+    access
+        .write_file_range(file_id_nested_ok, 0, b"inside_confined_dir")
+        .unwrap();
+    let ok_n = access
+        .read_file_range(file_id_nested_ok, 0, &mut buf)
+        .unwrap();
+    assert_eq!(&buf[..ok_n], b"inside_confined_dir");
+    assert_eq!(
+        fs::read(base.join("nested/sub/ok.bin")).unwrap(),
+        b"inside_confined_dir"
+    );
 
     for bad_id in [file_id_trav, file_id_abs] {
         let err = access.read_file_range(bad_id, 0, &mut buf).unwrap_err();
@@ -907,11 +921,31 @@ fn disk_file_access_rejects_traversal_absolute_and_symlink_escapes() {
     }
 
     #[cfg(unix)]
-    for sym_id in [file_id_link_file, file_id_link_dir] {
-        let err = access.read_file_range(sym_id, 0, &mut buf).unwrap_err();
+    {
+        let err = access
+            .read_file_range(file_id_link_file, 0, &mut buf)
+            .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
-        let werr = access.write_file_range(sym_id, 0, b"xxxx").unwrap_err();
+        let werr = access
+            .write_file_range(file_id_link_file, 0, b"xxxx")
+            .unwrap_err();
         assert_eq!(werr.kind(), io::ErrorKind::PermissionDenied);
+
+        // `openat(..., O_DIRECTORY | O_NOFOLLOW)` yields `ENOTDIR` on Linux and `ELOOP` on BSD/macOS.
+        let derr = access
+            .read_file_range(file_id_link_dir, 0, &mut buf)
+            .unwrap_err();
+        assert!(matches!(
+            derr.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory
+        ));
+        let dwerr = access
+            .write_file_range(file_id_link_dir, 0, b"xxxx")
+            .unwrap_err();
+        assert!(matches!(
+            dwerr.kind(),
+            io::ErrorKind::PermissionDenied | io::ErrorKind::NotADirectory
+        ));
     }
 
     assert_eq!(fs::read(&secret_path).unwrap(), b"secret_outside_data");
@@ -1059,4 +1093,49 @@ fn zero_length_file_followed_by_non_empty_file_does_not_alias() {
     assert_eq!(outcome.slices_rebuilt, 0);
     assert_eq!(access.get(empty_id).unwrap(), &[][..]);
     assert_eq!(access.get(nonempty_id).unwrap(), non_empty.as_slice());
+}
+
+#[test]
+fn unverified_standard_rank_does_not_veto_column_repair() {
+    let slice = 1024u64;
+    let count = 32usize;
+    let exps: Vec<u32> = (0..count as u32).collect();
+    let (set, originals, mut access) = build_in_memory_set(
+        slice,
+        &[(
+            "unverified_std.bin",
+            deterministic_bytes(211, count * slice as usize),
+        )],
+        &exps,
+    );
+    let (fid, orig) = &originals[0];
+
+    let mut damage = DamageMap::new();
+    for s in 0..count {
+        let off = s as u64 * slice + (s as u64) * 2;
+        corrupt_range(&mut access, *fid, off..off + 2, 0x5C);
+        damage.add_range(*fid, off..off + 2);
+    }
+
+    // Limit allows column planning and execution (k=1 per class), but is smaller
+    // than the 32x32 standard rank matrix check.
+    let tight_limit = 2048usize;
+    let plan = plan_column_repair(&set, &damage, Some(tight_limit)).unwrap();
+    let est = plan.cost_estimate(Some(tight_limit));
+    assert_eq!(est.standard_cost, None);
+    assert!(!est.prefer_standard_repair);
+
+    let outcome = execute_column_repair(
+        &plan,
+        &set,
+        &mut access,
+        &ColumnRepairOptions {
+            memory_limit: Some(tight_limit),
+            fail_if_standard_cheaper: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(outcome.slices_rebuilt, count as u32);
+    assert_eq!(access.get(*fid).unwrap(), orig.as_slice());
 }

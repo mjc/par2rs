@@ -312,112 +312,373 @@ fn validate_confined_segments(raw: &str) -> std::result::Result<Vec<OsString>, S
     Ok(segments)
 }
 
-fn open_confined_file(base_dir: &Path, segments: &[OsString], write: bool) -> io::Result<File> {
-    let canon_base = fs::canonicalize(base_dir)?;
-    let mut cur = canon_base.clone();
+#[cfg(unix)]
+mod unix_confined {
+    use std::ffi::{CString, OsStr, OsString};
+    use std::fs::File;
+    use std::io;
+    use std::os::raw::{c_char, c_int};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
+    use std::path::Path;
 
-    let (dir_parts, file_name) = segments.split_at(segments.len() - 1);
-    for seg in dir_parts {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("symlink directory rejected: {}", cur.display()),
-                    ));
-                }
-                if !meta.file_type().is_dir() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!("non-directory parent component: {}", cur.display()),
-                    ));
-                }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    type RawMode = u16;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )))]
+    type RawMode = u32;
+
+    const O_RDONLY: c_int = 0;
+    const O_WRONLY: c_int = 1;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_CREAT: c_int = 0o100;
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const O_CLOEXEC: c_int = 0o2000000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_DIRECTORY: c_int = 0o40000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        )
+    ))]
+    const O_NOFOLLOW: c_int = 0o100000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const O_DIRECTORY: c_int = 0o200000;
+    #[cfg(all(
+        any(target_os = "linux", target_os = "android"),
+        not(any(
+            target_arch = "aarch64",
+            target_arch = "arm",
+            target_arch = "powerpc",
+            target_arch = "powerpc64"
+        ))
+    ))]
+    const O_NOFOLLOW: c_int = 0o400000;
+
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_DIRECTORY: c_int = 0x0010_0000;
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    const O_CLOEXEC: c_int = 0x0100_0000;
+
+    #[cfg(target_os = "freebsd")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "freebsd")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "freebsd")]
+    const O_DIRECTORY: c_int = 0x0002_0000;
+    #[cfg(target_os = "freebsd")]
+    const O_CLOEXEC: c_int = 0x0010_0000;
+
+    #[cfg(target_os = "openbsd")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "openbsd")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "openbsd")]
+    const O_DIRECTORY: c_int = 0x0002_0000;
+    #[cfg(target_os = "openbsd")]
+    const O_CLOEXEC: c_int = 0x0001_0000;
+
+    #[cfg(target_os = "netbsd")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "netbsd")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "netbsd")]
+    const O_DIRECTORY: c_int = 0x0020_0000;
+    #[cfg(target_os = "netbsd")]
+    const O_CLOEXEC: c_int = 0x0040_0000;
+
+    #[cfg(target_os = "dragonfly")]
+    const O_CREAT: c_int = 0x0200;
+    #[cfg(target_os = "dragonfly")]
+    const O_NOFOLLOW: c_int = 0x0100;
+    #[cfg(target_os = "dragonfly")]
+    const O_DIRECTORY: c_int = 0x0800_0000;
+    #[cfg(target_os = "dragonfly")]
+    const O_CLOEXEC: c_int = 0x0002_0000;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const ELOOP_RAW: i32 = 40;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))]
+    const ELOOP_RAW: i32 = 62;
+
+    extern "C" {
+        fn open(path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn openat(dirfd: c_int, path: *const c_char, oflag: c_int, ...) -> c_int;
+        fn mkdirat(dirfd: c_int, path: *const c_char, mode: RawMode) -> c_int;
+    }
+
+    fn to_cstring(s: &OsStr) -> io::Result<CString> {
+        CString::new(s.as_bytes()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "path component contains interior NUL byte",
+            )
+        })
+    }
+
+    fn retry_raw_fd(mut f: impl FnMut() -> c_int) -> io::Result<OwnedFd> {
+        loop {
+            let fd = f();
+            if fd >= 0 {
+                // SAFETY: `fd` is a newly opened descriptor owned exclusively by this caller.
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd) });
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound && write => {
-                match fs::create_dir(&cur) {
-                    Ok(()) => {}
-                    Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
-                        let meta = fs::symlink_metadata(&cur)?;
-                        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!("invalid parent component: {}", cur.display()),
-                            ));
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+    }
+
+    fn map_open_err(err: io::Error, component: &OsStr) -> io::Error {
+        if err.raw_os_error() == Some(ELOOP_RAW) {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "symlink component rejected under base directory: {}",
+                    component.to_string_lossy()
+                ),
+            )
+        } else {
+            err
+        }
+    }
+
+    pub(super) fn open_confined(
+        base_dir: &Path,
+        segments: &[OsString],
+        write: bool,
+    ) -> io::Result<File> {
+        let c_base = to_cstring(base_dir.as_os_str())?;
+        let mut dir_fd =
+            retry_raw_fd(|| unsafe { open(c_base.as_ptr(), O_RDONLY | O_DIRECTORY | O_CLOEXEC) })?;
+
+        let (dir_parts, file_name) = segments.split_at(segments.len() - 1);
+        for seg in dir_parts {
+            let c_seg = to_cstring(seg.as_os_str())?;
+            let dir_flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+            let next_fd = match retry_raw_fd(|| unsafe {
+                openat(dir_fd.as_raw_fd(), c_seg.as_ptr(), dir_flags)
+            }) {
+                Ok(fd) => fd,
+                Err(err) if err.kind() == io::ErrorKind::NotFound && write => {
+                    loop {
+                        let rc = unsafe {
+                            mkdirat(dir_fd.as_raw_fd(), c_seg.as_ptr(), 0o777 as RawMode)
+                        };
+                        if rc == 0 {
+                            break;
                         }
+                        let merr = io::Error::last_os_error();
+                        if merr.kind() == io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if merr.kind() == io::ErrorKind::AlreadyExists {
+                            break;
+                        }
+                        return Err(merr);
                     }
-                    Err(create_err) => return Err(create_err),
+                    retry_raw_fd(|| unsafe {
+                        openat(dir_fd.as_raw_fd(), c_seg.as_ptr(), dir_flags)
+                    })
+                    .map_err(|e| map_open_err(e, seg.as_os_str()))?
                 }
+                Err(err) => return Err(map_open_err(err, seg.as_os_str())),
+            };
+            dir_fd = next_fd;
+        }
+
+        let leaf = &file_name[0];
+        let c_leaf = to_cstring(leaf.as_os_str())?;
+        let leaf_flags = if write {
+            O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC
+        } else {
+            O_RDONLY | O_NOFOLLOW | O_CLOEXEC
+        };
+        let leaf_fd = retry_raw_fd(|| unsafe {
+            if write {
+                openat(
+                    dir_fd.as_raw_fd(),
+                    c_leaf.as_ptr(),
+                    leaf_flags,
+                    0o666 as c_int,
+                )
+            } else {
+                openat(dir_fd.as_raw_fd(), c_leaf.as_ptr(), leaf_flags)
             }
+        })
+        .map_err(|e| map_open_err(e, leaf.as_os_str()))?;
+
+        let file = File::from(leaf_fd);
+        if file.metadata()?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("target path is a directory: {}", leaf.to_string_lossy()),
+            ));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(windows)]
+mod windows_confined {
+    use std::ffi::OsString;
+    use std::fs::{self, File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::path::Path;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    fn reject_if_reparse(meta: &fs::Metadata, path: &Path) -> io::Result<()> {
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            || meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("reparse point or symlink rejected: {}", path.display()),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn open_confined(
+        base_dir: &Path,
+        segments: &[OsString],
+        write: bool,
+    ) -> io::Result<File> {
+        let canon_base = fs::canonicalize(base_dir)?;
+        let mut cur = canon_base.clone();
+
+        let (dir_parts, file_name) = segments.split_at(segments.len() - 1);
+        for seg in dir_parts {
+            cur.push(seg);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    reject_if_reparse(&meta, &cur)?;
+                    if !meta.file_type().is_dir() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("non-directory parent component: {}", cur.display()),
+                        ));
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound && write => {
+                    match fs::create_dir(&cur) {
+                        Ok(()) => {}
+                        Err(create_err) if create_err.kind() == io::ErrorKind::AlreadyExists => {
+                            let meta = fs::symlink_metadata(&cur)?;
+                            reject_if_reparse(&meta, &cur)?;
+                            if !meta.file_type().is_dir() {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("invalid parent component: {}", cur.display()),
+                                ));
+                            }
+                        }
+                        Err(create_err) => return Err(create_err),
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            if !fs::canonicalize(&cur)?.starts_with(&canon_base) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("directory escapes base directory: {}", cur.display()),
+                ));
+            }
+        }
+
+        cur.push(&file_name[0]);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => reject_if_reparse(&meta, &cur)?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let canon_dir = fs::canonicalize(&cur)?;
-        if !canon_dir.starts_with(&canon_base) {
+
+        let mut opts = OpenOptions::new();
+        if write {
+            opts.write(true).create(true).truncate(false);
+        } else {
+            opts.read(true);
+        }
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+
+        let file = opts.open(&cur)?;
+        let fmeta = file.metadata()?;
+        reject_if_reparse(&fmeta, &cur)?;
+        if fmeta.file_type().is_dir() {
             return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("directory escapes base directory: {}", cur.display()),
+                io::ErrorKind::InvalidInput,
+                format!("target path is a directory: {}", cur.display()),
             ));
         }
-    }
-
-    cur.push(&file_name[0]);
-    match fs::symlink_metadata(&cur) {
-        Ok(meta) if meta.file_type().is_symlink() => {
+        let parent = cur.parent().unwrap_or(&canon_base);
+        if !fs::canonicalize(parent)?.starts_with(&canon_base) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("symlink target rejected: {}", cur.display()),
+                format!("target escapes base directory: {}", cur.display()),
             ));
         }
-        Ok(_) => {}
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) => return Err(err),
+        Ok(file)
     }
+}
 
-    let mut opts = OpenOptions::new();
-    if write {
-        opts.write(true).create(true).truncate(false);
-    } else {
-        opts.read(true);
-    }
-    #[cfg(all(unix, target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0o400_000); // O_NOFOLLOW
-    }
-    #[cfg(all(unix, target_os = "macos"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x0100); // O_NOFOLLOW
-    }
-
-    let file = opts.open(&cur)?;
-    let lmeta = fs::symlink_metadata(&cur)?;
-    if lmeta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("symlink target rejected: {}", cur.display()),
-        ));
-    }
-    let parent = cur.parent().unwrap_or(&canon_base);
-    if !fs::canonicalize(parent)?.starts_with(&canon_base) {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("target escapes base directory: {}", cur.display()),
-        ));
-    }
+fn open_confined_file(base_dir: &Path, segments: &[OsString], write: bool) -> io::Result<File> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        let fmeta = file.metadata()?;
-        if fmeta.dev() != lmeta.dev() || fmeta.ino() != lmeta.ino() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("path changed concurrently during open: {}", cur.display()),
-            ));
-        }
+        unix_confined::open_confined(base_dir, segments, write)
     }
-
-    Ok(file)
+    #[cfg(windows)]
+    {
+        windows_confined::open_confined(base_dir, segments, write)
+    }
 }
 
 impl DiskFileAccess {
@@ -1352,6 +1613,7 @@ pub fn plan_column_repair(
     }
     let packed_read_bytes = usize::try_from(packed_read_bytes_u64).map_err(|_| overflow_err())?;
 
+    let basis_entry_bytes = std::mem::size_of::<(usize, Vec<Galois16>)>() as u64;
     let base_values_bytes = (layout.spans.len() as u64)
         .checked_mul(2)
         .ok_or_else(overflow_err)?;
@@ -1366,7 +1628,9 @@ pub fn plan_column_repair(
             .checked_add(inv_bytes)
             .ok_or_else(overflow_err)?;
         let mat_and_aug = k_sq.checked_mul(6).ok_or_else(overflow_err)?;
-        let meta = k.checked_mul(8).ok_or_else(overflow_err)?;
+        let meta = k
+            .checked_mul(basis_entry_bytes.saturating_add(16))
+            .ok_or_else(overflow_err)?;
         let scratch = mat_and_aug.checked_add(meta).ok_or_else(overflow_err)?;
         max_class_scratch = max_class_scratch.max(scratch);
         per_class_scratch.push(scratch);
@@ -1446,8 +1710,12 @@ pub fn plan_column_repair(
     } else {
         let std_basis_bytes = (whole_count as u64)
             .checked_mul(whole_count as u64)
-            .and_then(|v| v.checked_mul(2))
-            .and_then(|v| v.checked_add((whole_count as u64).checked_mul(8)?));
+            .and_then(|v| v.checked_mul(std::mem::size_of::<Galois16>() as u64))
+            .and_then(|v| {
+                let headers = (whole_count as u64).checked_mul(basis_entry_bytes)?;
+                let meta = (whole_count as u64).checked_mul(8)?;
+                v.checked_add(headers)?.checked_add(meta)
+            });
         let within_budget = match std_basis_bytes {
             Some(bytes) => {
                 base_values_bytes
@@ -1461,7 +1729,7 @@ pub fn plan_column_repair(
             let std_cols: Vec<u16> = damaged.iter().map(|d| base_values[d.global]).collect();
             select_independent_rows(&std_cols, &available_exps).len() == whole_count
         } else {
-            true
+            false
         }
     };
 
@@ -2216,6 +2484,7 @@ fn execute_inner(
     let accum_base = plan
         .syndrome_bytes
         .saturating_add(matrix_bytes)
+        .saturating_add(plan.base_values_bytes())
         .saturating_add(retained_budget);
     let accum_extra_for_tiled = tiled_tiles_bytes.saturating_add(
         one_accum_scratch
@@ -2391,6 +2660,7 @@ fn execute_inner(
     }
     drop(cur_bufs);
     drop(next_bufs);
+    drop(base_values);
 
     // 6. Fold tiled accumulator outputs into `syndromes` and free tiled buffers.
     if use_tiled_accum {
@@ -2438,7 +2708,8 @@ fn execute_inner(
         })
         .max()
         .unwrap_or(0);
-    let one_solve_scratch = TiledBatchScratch::byte_size(backend, max_solve_k);
+    let one_solve_scratch = TiledBatchScratch::byte_size(backend, max_solve_k)
+        .saturating_add((max_solve_k as u64).saturating_mul(std::mem::size_of::<&[u8]>() as u64));
     let one_unit_solve_mem = max_solve_tile_mem.saturating_add(one_solve_scratch);
     let solve_base = plan
         .syndrome_bytes
@@ -2467,6 +2738,7 @@ fn execute_inner(
         let solve_workers = (solve_rem / one_unit_solve_mem).clamp(1, max_threads as u64) as usize;
         if solve_workers == 1 {
             let mut scratch = TiledBatchScratch::new(backend, max_solve_k);
+            let mut syn_buf = Vec::with_capacity(max_solve_k);
             for ((out_buf, unit), syn_offs) in rebuilt
                 .iter_mut()
                 .zip(plan.units.iter())
@@ -2479,7 +2751,7 @@ fn execute_inner(
                     syn_offs,
                     &plan.classes,
                     &syndromes,
-                    Some(&mut scratch),
+                    Some((&mut scratch, &mut syn_buf)),
                 );
             }
         } else if solve_workers >= max_threads {
@@ -2488,8 +2760,13 @@ fn execute_inner(
                 .zip(plan.units.par_iter())
                 .zip(plan.unit_syndrome_offsets.par_iter())
                 .for_each_init(
-                    || TiledBatchScratch::new(backend, max_solve_k),
-                    |scratch, ((out_buf, unit), syn_offs)| {
+                    || {
+                        (
+                            TiledBatchScratch::new(backend, max_solve_k),
+                            Vec::with_capacity(max_solve_k),
+                        )
+                    },
+                    |(scratch, syn_buf), ((out_buf, unit), syn_offs)| {
                         solve_unit(
                             backend,
                             out_buf,
@@ -2497,38 +2774,45 @@ fn execute_inner(
                             syn_offs,
                             &plan.classes,
                             &syndromes,
-                            Some(scratch),
+                            Some((scratch, syn_buf)),
                         );
                     },
                 );
         } else {
             let chunk_size = rebuilt.len().div_ceil(solve_workers).max(1);
             let actual_workers = rebuilt.len().div_ceil(chunk_size);
-            let mut scratches: Vec<TiledBatchScratch> = (0..actual_workers)
-                .map(|_| TiledBatchScratch::new(backend, max_solve_k))
+            let mut worker_state: Vec<(TiledBatchScratch, Vec<&[u8]>)> = (0..actual_workers)
+                .map(|_| {
+                    (
+                        TiledBatchScratch::new(backend, max_solve_k),
+                        Vec::with_capacity(max_solve_k),
+                    )
+                })
                 .collect();
             rebuilt
                 .par_chunks_mut(chunk_size)
                 .zip(plan.units.par_chunks(chunk_size))
                 .zip(plan.unit_syndrome_offsets.par_chunks(chunk_size))
-                .zip(scratches.par_iter_mut())
-                .for_each(|(((out_chunk, unit_chunk), syn_chunk), scratch)| {
-                    for ((out_buf, unit), syn_offs) in out_chunk
-                        .iter_mut()
-                        .zip(unit_chunk.iter())
-                        .zip(syn_chunk.iter())
-                    {
-                        solve_unit(
-                            backend,
-                            out_buf,
-                            unit,
-                            syn_offs,
-                            &plan.classes,
-                            &syndromes,
-                            Some(scratch),
-                        );
-                    }
-                });
+                .zip(worker_state.par_iter_mut())
+                .for_each(
+                    |(((out_chunk, unit_chunk), syn_chunk), (scratch, syn_buf))| {
+                        for ((out_buf, unit), syn_offs) in out_chunk
+                            .iter_mut()
+                            .zip(unit_chunk.iter())
+                            .zip(syn_chunk.iter())
+                        {
+                            solve_unit(
+                                backend,
+                                out_buf,
+                                unit,
+                                syn_offs,
+                                &plan.classes,
+                                &syndromes,
+                                Some((scratch, syn_buf)),
+                            );
+                        }
+                    },
+                );
         }
     }
     drop(syndromes);
@@ -2651,6 +2935,9 @@ fn execute_inner(
             }
         }
     }
+
+    drop(check_bufs);
+    drop(retained);
 
     if !uncovered.is_empty() {
         let failed_desc: Vec<String> = uncovered
@@ -2847,44 +3134,48 @@ fn precompute_batch_row_coeffs(
     coeffs
 }
 
-fn solve_unit(
+fn solve_unit<'a>(
     backend: SimdBackend,
     out_buf: &mut [u8],
     unit: &Unit,
     syn_offs: &[usize],
     classes: &[Class],
-    syndromes: &[Vec<u8>],
-    scratch: Option<&mut TiledBatchScratch>,
+    syndromes: &'a [Vec<u8>],
+    tiled: Option<(&mut TiledBatchScratch, &mut Vec<&'a [u8]>)>,
 ) {
     let class = &classes[unit.class];
     let k = class.rows.len();
     let len = unit.len();
-    let syn_slices: Vec<&[u8]> = class
-        .slots
-        .iter()
-        .zip(syn_offs.iter())
-        .map(|(&slot, &off)| &syndromes[slot][off..off + len])
-        .collect();
 
     if k == 1 {
         let c = class.inverse[0];
+        let syn = &syndromes[class.slots[0]][syn_offs[0]..syn_offs[0] + len];
         if c == 1 {
-            out_buf[..len].copy_from_slice(syn_slices[0]);
+            out_buf[..len].copy_from_slice(syn);
         } else {
-            gf16_mul_add_direct(syn_slices[0], &mut out_buf[..len], c);
+            gf16_mul_add_direct(syn, &mut out_buf[..len], c);
         }
-    } else if let Some(scratch) = scratch.filter(|_| len >= TILED_SIMD_MIN_BYTES) {
+    } else if let Some((scratch, syn_slices)) = tiled.filter(|_| len >= TILED_SIMD_MIN_BYTES) {
+        syn_slices.clear();
+        for (&slot, &off) in class.slots.iter().zip(syn_offs.iter()) {
+            syn_slices.push(&syndromes[slot][off..off + len]);
+        }
         let mut acc = TiledOutputAccumulator::new(backend, k, len);
         let step = backend.batch_capacity().min(k).max(1);
+        let mut step_indices = [0usize; 64];
+        debug_assert!(step <= step_indices.len());
         let mut start = 0usize;
         while start < k {
             let end = (start + step).min(k);
-            let indices: Vec<usize> = (start..end).collect();
+            let count = end - start;
+            for (j, slot) in step_indices[..count].iter_mut().enumerate() {
+                *slot = start + j;
+            }
             acc.flush_batch(
                 scratch,
                 &class.inverse,
                 k,
-                &indices,
+                &step_indices[..count],
                 &syn_slices[start..end],
             );
             start = end;
@@ -2894,10 +3185,10 @@ fn solve_unit(
         }
     } else {
         for (i, dst) in out_buf.chunks_exact_mut(len).enumerate() {
-            for (r, &syn) in syn_slices.iter().enumerate() {
+            for (r, (&slot, &off)) in class.slots.iter().zip(syn_offs.iter()).enumerate() {
                 let c = class.inverse[i * k + r];
                 if c != 0 {
-                    gf16_mul_add_direct(syn, dst, c);
+                    gf16_mul_add_direct(&syndromes[slot][off..off + len], dst, c);
                 }
             }
         }
