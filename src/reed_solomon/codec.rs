@@ -25,15 +25,17 @@ use crate::reed_solomon::simd::bitsliced::{
     BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
     TILE_PLANE_WORDS,
 };
-#[cfg(target_arch = "x86_64")]
-use crate::reed_solomon::simd::common::process_slice_xor;
 use crate::reed_solomon::simd::common::{
-    process_slice_multiply_add_coeff_scalar, process_slice_multiply_mode, WriteOp,
+    process_slice_multiply_add_coeff_scalar, process_slice_multiply_mode, process_slice_xor,
+    WriteOp,
 };
 #[cfg(target_arch = "aarch64")]
 use crate::reed_solomon::simd::neon::process_slice_multiply_add_coeff_neon;
 use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::simd::{detect_simd_support, process_slice_multiply_add_simd, SimdLevel};
+use crate::reed_solomon::transform::{
+    choose_eval_plan, eval_vandermonde_transform, EvalPlan, TransformSyndromeAcc,
+};
 use crate::reed_solomon::AlignedVec;
 use crate::RecoverySlicePacket;
 use log::debug;
@@ -847,7 +849,7 @@ struct ReconBatchSlot {
 
 /// Parallel cache-tiled GF(2^16) reconstruction backend reusing the create-side
 /// bit-sliced (ARM64/non-AVX2) and split-byte AVX2 `shuffle2x` (x86-64) engines.
-struct TiledReconstructionBackend {
+pub(crate) struct TiledReconstructionBackend {
     output_count: usize,
     source_count: usize,
     chunk_len: usize,
@@ -857,7 +859,7 @@ struct TiledReconstructionBackend {
 }
 
 impl TiledReconstructionBackend {
-    fn new(
+    pub(crate) fn new(
         output_count: usize,
         source_count: usize,
         coeffs: Vec<u16>,
@@ -921,7 +923,7 @@ impl TiledReconstructionBackend {
     }
 
     #[inline]
-    fn begin_chunk(&mut self, chunk_len: usize) {
+    pub(crate) fn begin_chunk(&mut self, chunk_len: usize) {
         self.chunk_len = chunk_len;
         self.batch_len = 0;
 
@@ -965,7 +967,7 @@ impl TiledReconstructionBackend {
     }
 
     #[inline]
-    fn add_input(&mut self, source_idx: usize, input_chunk: &[u8]) {
+    pub(crate) fn add_input(&mut self, source_idx: usize, input_chunk: &[u8]) {
         debug_assert!(source_idx < self.source_count);
         debug_assert_eq!(input_chunk.len(), self.chunk_len);
         if self.chunk_len == 0 {
@@ -1228,11 +1230,11 @@ impl TiledReconstructionBackend {
         self.batch_len = 0;
     }
 
-    fn flush_and_begin_finish(&mut self) {
+    pub(crate) fn flush_and_begin_finish(&mut self) {
         self.flush_batch();
     }
 
-    fn finish_output_into(&self, output_idx: usize, out_dst: &mut [u8]) {
+    pub(crate) fn finish_output_into(&self, output_idx: usize, out_dst: &mut [u8]) {
         let chunk_len = self.chunk_len;
         let output_count = self.output_count;
         if chunk_len == 0 || output_count == 0 {
@@ -1318,7 +1320,7 @@ impl TiledReconstructionBackend {
         }
     }
 
-    fn finish_chunk_into(&mut self, output_buffers: &mut [Vec<u8>]) {
+    pub(crate) fn finish_chunk_into(&mut self, output_buffers: &mut [Vec<u8>]) {
         self.flush_batch();
 
         let chunk_len = self.chunk_len;
@@ -1410,6 +1412,95 @@ fn chunked_reconstruction_chunk_size(
     } else {
         seq_chunk_size
     }
+}
+
+fn invert_gf_matrix_flat(matrix_flat: &[u16], n: usize) -> Result<Vec<u16>, String> {
+    if n == 0 || matrix_flat.len() != n * n {
+        return Err("Invalid matrix dimensions".to_string());
+    }
+
+    const LIMIT: usize = 65535;
+    let table = Galois16::table();
+    let width = n * 2;
+    let mut aug = vec![0u16; n * width];
+    for i in 0..n {
+        let row = &mut aug[i * width..(i + 1) * width];
+        row[..n].copy_from_slice(&matrix_flat[i * n..(i + 1) * n]);
+        row[n + i] = 1;
+    }
+
+    // Gauss-Jordan elimination over GF(2^16) using flat storage and cached log/antilog tables.
+    for col in 0..n {
+        let mut pivot_row = None;
+        for row in col..n {
+            if aug[row * width + col] != 0 {
+                pivot_row = Some(row);
+                break;
+            }
+        }
+        let pivot_row = pivot_row.ok_or_else(|| format!("Singular matrix at column {}", col))?;
+
+        if pivot_row != col {
+            let (top, bot) = aug.split_at_mut(pivot_row * width);
+            top[col * width..(col + 1) * width].swap_with_slice(&mut bot[..width]);
+        }
+
+        let pivot = aug[col * width + col];
+        if pivot != 1 {
+            let pivot_log = table.log[pivot as usize] as usize;
+            let pivot_inv_log = if pivot_log == 0 { 0 } else { LIMIT - pivot_log };
+            let prow = &mut aug[col * width..(col + 1) * width];
+            for val in &mut prow[col..width] {
+                if *val != 0 {
+                    let mut sum = table.log[*val as usize] as usize + pivot_inv_log;
+                    if sum >= LIMIT {
+                        sum -= LIMIT;
+                    }
+                    *val = table.antilog[sum];
+                }
+            }
+        }
+
+        for row in 0..n {
+            if row == col {
+                continue;
+            }
+            let factor = aug[row * width + col];
+            if factor == 0 {
+                continue;
+            }
+            let (lo, hi) = if row < col {
+                let (a, b) = aug.split_at_mut(col * width);
+                (&mut a[row * width + col..row * width + width], &b[col..width])
+            } else {
+                let (a, b) = aug.split_at_mut(row * width);
+                (&mut b[col..width], &a[col * width + col..col * width + width])
+            };
+
+            if factor == 1 {
+                for (dst, &src) in lo.iter_mut().zip(hi.iter()) {
+                    *dst ^= src;
+                }
+            } else {
+                let factor_log = table.log[factor as usize] as usize;
+                for (dst, &src) in lo.iter_mut().zip(hi.iter()) {
+                    if src != 0 {
+                        let mut sum = table.log[src as usize] as usize + factor_log;
+                        if sum >= LIMIT {
+                            sum -= LIMIT;
+                        }
+                        *dst ^= table.antilog[sum];
+                    }
+                }
+            }
+        }
+    }
+
+    let mut inv_flat = vec![0u16; n * n];
+    for i in 0..n {
+        inv_flat[i * n..(i + 1) * n].copy_from_slice(&aug[i * width + n..(i + 1) * width]);
+    }
+    Ok(inv_flat)
 }
 
 impl ReconstructionEngine {
@@ -1638,15 +1729,24 @@ impl ReconstructionEngine {
             .filter(|&global_idx| global_idx < self.total_input_slices)
             .collect();
 
-        let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
-            Ok(p) => p,
-            Err(e) => {
-                return ReconstructionResult {
-                    success: false,
-                    reconstructed_slices: HashMap::default(),
-                    error_message: Some(e),
-                };
-            }
+        let all_u16_exp = self
+            .recovery_slices
+            .iter()
+            .take(num_missing)
+            .all(|p| p.exponent <= u16::MAX as u32);
+        let exp_u16: Vec<u16> = if all_u16_exp {
+            self.recovery_slices
+                .iter()
+                .take(num_missing)
+                .map(|p| p.exponent as u16)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let eval_plan = if all_u16_exp && self.slice_size > 0 {
+            choose_eval_plan(valid_available.len(), &exp_u16)
+        } else {
+            EvalPlan::Dense
         };
 
         let mut reconstructed_slices: HashMap<usize, Vec<u8>> = HashMap::default();
@@ -1660,6 +1760,121 @@ impl ReconstructionEngine {
                 error_message: None,
             };
         }
+
+        if eval_plan != EvalPlan::Dense {
+            let matrix_inv_flat = match self.invert_missing_matrix_flat(global_missing_indices) {
+                Ok(m) => m,
+                Err(e) => {
+                    return ReconstructionResult {
+                        success: false,
+                        reconstructed_slices: HashMap::default(),
+                        error_message: Some(e),
+                    };
+                }
+            };
+
+            let mut padded_short: Vec<(usize, Vec<u8>)> = Vec::new();
+            for (pos, &global_idx) in valid_available.iter().enumerate() {
+                let d = &all_slices[&global_idx];
+                if d.len() < self.slice_size {
+                    let mut buf = vec![0u8; self.slice_size];
+                    buf[..d.len()].copy_from_slice(d);
+                    padded_short.push((pos, buf));
+                }
+            }
+            let mut short_iter = padded_short.iter().peekable();
+            let mut avail_refs: Vec<&[u8]> = Vec::with_capacity(valid_available.len());
+            for (pos, &global_idx) in valid_available.iter().enumerate() {
+                if short_iter.peek().is_some_and(|&&(p, _)| p == pos) {
+                    let (_, buf) = short_iter.next().expect("peeked");
+                    avail_refs.push(&buf[..self.slice_size]);
+                } else {
+                    avail_refs.push(&all_slices[&global_idx][..self.slice_size]);
+                }
+            }
+
+            let mut syndromes: Vec<Vec<u8>> =
+                (0..num_missing).map(|_| vec![0u8; self.slice_size]).collect();
+            let mut syn_refs: Vec<&mut [u8]> =
+                syndromes.iter_mut().map(|v| v.as_mut_slice()).collect();
+            eval_vandermonde_transform(
+                &self.base_values,
+                &valid_available,
+                &avail_refs,
+                &exp_u16,
+                &mut syn_refs,
+                eval_plan,
+            );
+            drop(syn_refs);
+
+            for (r, pkt) in self.recovery_slices.iter().take(num_missing).enumerate() {
+                let copy_len = pkt.recovery_data.len().min(self.slice_size);
+                if copy_len > 0 {
+                    process_slice_xor(
+                        &pkt.recovery_data[..copy_len],
+                        &mut syndromes[r][..copy_len],
+                    );
+                }
+            }
+
+            let chunk_size =
+                chunked_reconstruction_chunk_size(self.slice_size, num_missing, self.slice_size);
+            let mut solve_backend = TiledReconstructionBackend::new(
+                num_missing,
+                num_missing,
+                matrix_inv_flat,
+                chunk_size,
+            );
+            let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
+                .map(|_| vec![0u8; self.slice_size])
+                .collect();
+            let mut chunk_outputs: Vec<Vec<u8>> = if chunk_size < self.slice_size {
+                (0..num_missing).map(|_| vec![0u8; chunk_size]).collect()
+            } else {
+                Vec::new()
+            };
+
+            let mut offset = 0usize;
+            while offset < self.slice_size {
+                let chunk_len = (self.slice_size - offset).min(chunk_size);
+                solve_backend.begin_chunk(chunk_len);
+                for (r, syn) in syndromes.iter().enumerate() {
+                    solve_backend.add_input(r, &syn[offset..offset + chunk_len]);
+                }
+                if chunk_size >= self.slice_size {
+                    solve_backend.finish_chunk_into(&mut output_buffers);
+                } else {
+                    for buf in &mut chunk_outputs {
+                        buf.resize(chunk_len, 0);
+                    }
+                    solve_backend.finish_chunk_into(&mut chunk_outputs);
+                    for (dst, src) in output_buffers.iter_mut().zip(chunk_outputs.iter()) {
+                        dst[offset..offset + chunk_len].copy_from_slice(&src[..chunk_len]);
+                    }
+                }
+                offset += chunk_len;
+            }
+
+            for (&missing_global_idx, buffer) in global_missing_indices.iter().zip(output_buffers) {
+                reconstructed_slices.insert(missing_global_idx, buffer);
+            }
+            return ReconstructionResult {
+                success: true,
+                reconstructed_slices,
+                error_message: None,
+            };
+        }
+
+        let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
+            Ok(p) => p,
+            Err(e) => {
+                return ReconstructionResult {
+                    success: false,
+                    reconstructed_slices: HashMap::default(),
+                    error_message: Some(e),
+                };
+            }
+        };
 
         let chunk_size =
             chunked_reconstruction_chunk_size(self.slice_size, num_missing, self.slice_size);
@@ -1994,6 +2209,170 @@ impl ReconstructionEngine {
         debug!("Total input slices: {}", self.total_input_slices);
         debug!("Available slices count: {}", valid_available.len());
         debug!("Missing slices: {:?}", global_missing_indices);
+
+        let all_u16_exp = self
+            .recovery_slices
+            .iter()
+            .take(num_missing)
+            .all(|p| p.exponent <= u16::MAX as u32);
+        let exp_u16: Vec<u16> = if all_u16_exp {
+            self.recovery_slices
+                .iter()
+                .take(num_missing)
+                .map(|p| p.exponent as u16)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let eval_plan = if all_u16_exp && self.slice_size > 0 {
+            choose_eval_plan(valid_available.len(), &exp_u16)
+        } else {
+            EvalPlan::Dense
+        };
+
+        if eval_plan != EvalPlan::Dense {
+            let matrix_inv_flat = match self.invert_missing_matrix_flat(global_missing_indices) {
+                Ok(m) => m,
+                Err(e) => {
+                    return ReconstructionResult {
+                        success: false,
+                        reconstructed_slices: HashMap::default(),
+                        error_message: Some(e),
+                    };
+                }
+            };
+            let (mut syn_acc, t_chunk_size) = TransformSyndromeAcc::new(
+                &self.base_values,
+                &valid_available,
+                &exp_u16,
+                requested_chunk_size.max(64 * 1024),
+                self.slice_size,
+                eval_plan,
+            );
+            let num_chunks = self.slice_size.div_ceil(t_chunk_size);
+            print!("\rRepairing: 0.0%");
+            std::io::Write::flush(&mut std::io::stdout()).ok();
+
+            let use_parallel = rayon::current_num_threads() > 1;
+            let mut syndromes: Vec<Vec<u8>> =
+                (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect();
+            let mut rec_scratch = vec![0u8; t_chunk_size];
+            let mut solve_backend = TiledReconstructionBackend::new(
+                num_missing,
+                num_missing,
+                matrix_inv_flat,
+                t_chunk_size,
+            );
+            let mut output_buffers: Vec<Vec<u8>> = if use_parallel {
+                (0..num_missing).map(|_| vec![0u8; t_chunk_size]).collect()
+            } else {
+                Vec::new()
+            };
+            let mut single_output_scratch: Vec<u8> = if use_parallel {
+                Vec::new()
+            } else {
+                vec![0u8; t_chunk_size]
+            };
+
+            for chunk_idx in 0..num_chunks {
+                let chunk_offset = chunk_idx * t_chunk_size;
+                let current_chunk_size = (self.slice_size - chunk_offset).min(t_chunk_size);
+                let percentage = (chunk_idx as f64 / num_chunks as f64) * 100.0;
+                print!("\rRepairing: {:.1}%", percentage);
+                std::io::Write::flush(&mut std::io::stdout()).ok();
+
+                if let Err(error_message) = syn_acc.compute_chunk_syndromes(
+                    &valid_available,
+                    chunk_offset,
+                    current_chunk_size,
+                    input_provider,
+                    &mut syndromes,
+                ) {
+                    return ReconstructionResult {
+                        success: false,
+                        reconstructed_slices: HashMap::default(),
+                        error_message: Some(error_message),
+                    };
+                }
+
+                for (r, pkt) in self.recovery_slices.iter().take(num_missing).enumerate() {
+                    let valid_bytes = match recovery_provider.read_recovery_chunk_into(
+                        pkt.exponent as usize,
+                        chunk_offset,
+                        &mut rec_scratch[..current_chunk_size],
+                    ) {
+                        Ok(n) => n,
+                        Err(e) => {
+                            return ReconstructionResult {
+                                success: false,
+                                reconstructed_slices: HashMap::default(),
+                                error_message: Some(format!(
+                                    "Failed to read recovery chunk: {}",
+                                    e
+                                )),
+                            };
+                        }
+                    };
+                    if valid_bytes > 0 {
+                        process_slice_xor(
+                            &rec_scratch[..valid_bytes],
+                            &mut syndromes[r][..valid_bytes],
+                        );
+                    }
+                }
+
+                solve_backend.begin_chunk(current_chunk_size);
+                for (r, syn) in syndromes.iter().enumerate() {
+                    solve_backend.add_input(r, &syn[..current_chunk_size]);
+                }
+
+                if use_parallel {
+                    solve_backend.finish_chunk_into(&mut output_buffers);
+                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                        if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
+                            let out_chunk = &output_buffers[out_idx][..current_chunk_size];
+                            if let Err(e) = writer.write_all(out_chunk) {
+                                return ReconstructionResult {
+                                    success: false,
+                                    reconstructed_slices: HashMap::default(),
+                                    error_message: Some(format!(
+                                        "Failed to write output chunk: {}",
+                                        e
+                                    )),
+                                };
+                            }
+                        }
+                    }
+                } else {
+                    solve_backend.flush_and_begin_finish();
+                    let out_scratch = &mut single_output_scratch[..current_chunk_size];
+                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                        if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
+                            solve_backend.finish_output_into(out_idx, out_scratch);
+                            if let Err(e) = writer.write_all(out_scratch) {
+                                return ReconstructionResult {
+                                    success: false,
+                                    reconstructed_slices: HashMap::default(),
+                                    error_message: Some(format!(
+                                        "Failed to write output chunk: {}",
+                                        e
+                                    )),
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+
+            print!("\rRepairing: 100.0%");
+            println!();
+            std::io::Write::flush(&mut std::io::stdout()).ok();
+            return ReconstructionResult {
+                success: true,
+                reconstructed_slices: HashMap::default(),
+                error_message: None,
+            };
+        }
 
         let prepared = match self.prepare_reconstruction(global_missing_indices, &valid_available) {
             Ok(p) => p,
@@ -2420,6 +2799,34 @@ impl ReconstructionEngine {
 
     /// Invert a matrix in GF(2^16) using Gaussian elimination
     /// Returns the inverted matrix
+    /// Build and invert the `num_missing x num_missing` Reed-Solomon submatrix for missing slices.
+    fn invert_missing_matrix_flat(
+        &self,
+        global_missing_indices: &[usize],
+    ) -> Result<Vec<u16>, String> {
+        let n = global_missing_indices.len();
+        if n == 0 {
+            return Err("Invalid matrix dimensions".to_string());
+        }
+        let gf_table = Galois16::table();
+        let mut matrix = vec![0u16; n * n];
+        for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(n).enumerate() {
+            let exponent = recovery_slice.exponent as u32;
+            let row = &mut matrix[eq_idx * n..(eq_idx + 1) * n];
+            for (col_idx, &global_missing_idx) in global_missing_indices.iter().enumerate() {
+                let base = self.base_values[global_missing_idx];
+                row[col_idx] = if base == 0 {
+                    0
+                } else {
+                    let log_val = gf_table.log[base as usize] as u32;
+                    gf_table.antilog[((log_val * exponent) % 65535) as usize]
+                };
+            }
+        }
+        invert_gf_matrix_flat(&matrix, n)
+            .map_err(|e| format!("Failed to invert matrix: {}", e))
+    }
+
     pub(crate) fn invert_gf_matrix(
         &self,
         matrix: &[Vec<Galois16>],
@@ -2428,94 +2835,19 @@ impl ReconstructionEngine {
         if n == 0 || matrix[0].len() != n {
             return Err("Invalid matrix dimensions".to_string());
         }
-
-        const LIMIT: usize = 65535;
-        let table = Galois16::table();
-        let width = n * 2;
-        let mut aug = vec![0u16; n * width];
+        let mut flat = vec![0u16; n * n];
         for i in 0..n {
-            let row = &mut aug[i * width..(i + 1) * width];
             for j in 0..n {
-                row[j] = matrix[i][j].value();
-            }
-            row[n + i] = 1;
-        }
-
-        // Gauss-Jordan elimination over GF(2^16) using flat storage and cached log/antilog tables.
-        for col in 0..n {
-            let mut pivot_row = None;
-            for row in col..n {
-                if aug[row * width + col] != 0 {
-                    pivot_row = Some(row);
-                    break;
-                }
-            }
-            let pivot_row = pivot_row.ok_or_else(|| format!("Singular matrix at column {}", col))?;
-
-            if pivot_row != col {
-                let (top, bot) = aug.split_at_mut(pivot_row * width);
-                top[col * width..(col + 1) * width].swap_with_slice(&mut bot[..width]);
-            }
-
-            let pivot = aug[col * width + col];
-            if pivot != 1 {
-                let pivot_log = table.log[pivot as usize] as usize;
-                let pivot_inv_log = if pivot_log == 0 { 0 } else { LIMIT - pivot_log };
-                let prow = &mut aug[col * width..(col + 1) * width];
-                for val in &mut prow[col..width] {
-                    if *val != 0 {
-                        let mut sum = table.log[*val as usize] as usize + pivot_inv_log;
-                        if sum >= LIMIT {
-                            sum -= LIMIT;
-                        }
-                        *val = table.antilog[sum];
-                    }
-                }
-            }
-
-            for row in 0..n {
-                if row == col {
-                    continue;
-                }
-                let factor = aug[row * width + col];
-                if factor == 0 {
-                    continue;
-                }
-                let (lo, hi) = if row < col {
-                    let (a, b) = aug.split_at_mut(col * width);
-                    (&mut a[row * width + col..row * width + width], &b[col..width])
-                } else {
-                    let (a, b) = aug.split_at_mut(row * width);
-                    (&mut b[col..width], &a[col * width + col..col * width + width])
-                };
-
-                if factor == 1 {
-                    for (dst, &src) in lo.iter_mut().zip(hi.iter()) {
-                        *dst ^= src;
-                    }
-                } else {
-                    let factor_log = table.log[factor as usize] as usize;
-                    for (dst, &src) in lo.iter_mut().zip(hi.iter()) {
-                        if src != 0 {
-                            let mut sum = table.log[src as usize] as usize + factor_log;
-                            if sum >= LIMIT {
-                                sum -= LIMIT;
-                            }
-                            *dst ^= table.antilog[sum];
-                        }
-                    }
-                }
+                flat[i * n + j] = matrix[i][j].value();
             }
         }
-
+        let inv_flat = invert_gf_matrix_flat(&flat, n)?;
         let mut inverse = vec![vec![Galois16::new(0); n]; n];
         for i in 0..n {
-            let row = &aug[i * width + n..(i + 1) * width];
             for j in 0..n {
-                inverse[i][j] = Galois16::new(row[j]);
+                inverse[i][j] = Galois16::new(inv_flat[i * n + j]);
             }
         }
-
         Ok(inverse)
     }
 

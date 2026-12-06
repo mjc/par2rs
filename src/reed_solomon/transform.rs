@@ -1835,6 +1835,511 @@ fn eval_strip_crt_255x257(
     out_bands
 }
 
+/// Chunked transform-assisted syndrome accumulator for `ReconstructionEngine`.
+///
+/// Computes `syn[r] = sum_{idx in valid_available} base_values[idx]^exponents[r] * avail[idx]`
+/// chunk-by-chunk within a bounded memory footprint.
+pub(crate) struct TransformSyndromeAcc {
+    ops: BandSimd,
+    mode: SyndromeAccMode,
+    exponents: Vec<u16>,
+}
+
+enum SyndromeAccMode {
+    Tree {
+        pre: PowerSumPrecompute,
+        num_strips: usize,
+        chunk_len: usize,
+        /// Per-strip streaming binary-tree stack: `(level, num_bands)`.
+        stacks: Vec<Vec<(usize, BandMatrix)>>,
+        steps_cursor: usize,
+        pushed_leaves: usize,
+    },
+    Crt {
+        pre: CrtPrecompute,
+        buckets: Vec<CrtBucket>,
+    },
+}
+
+pub(crate) struct CrtBucket {
+    pub(crate) outer_idx: usize,
+    /// `(inner_mod, pos_in_valid_available)`
+    pub(crate) items: Vec<(usize, usize)>,
+}
+
+impl TransformSyndromeAcc {
+    /// Plan a chunked transform accumulator and choose a memory-safe chunk size.
+    ///
+    /// Returns `(accumulator, chosen_chunk_size)`.
+    pub(crate) fn new(
+        base_values: &[u16],
+        valid_available: &[usize],
+        exponents: &[u16],
+        requested_chunk_size: usize,
+        slice_size: usize,
+        plan: EvalPlan,
+    ) -> (Self, usize) {
+        let ops = BandSimd::detect();
+        let gf_table = Galois16::table();
+        let m = exponents.len();
+        let active_bases: Vec<u16> = valid_available.iter().map(|&idx| base_values[idx]).collect();
+
+        // When M is large or memory budget for tree stack exceeds ~96 MiB at >= 32 KiB chunks,
+        // prefer streaming CRT buckets whose working buffer is independent of N and M.
+        let use_tree = match plan {
+            EvalPlan::PowerSumTree { .. } => {
+                let depth = (active_bases.len().max(2)).ilog2() as usize + 1;
+                let per_strip_stack_bytes = depth.saturating_mul(m).saturating_mul(STRIP_BYTES);
+                per_strip_stack_bytes.saturating_mul(4) <= 96 * 1024 * 1024
+            }
+            _ => false,
+        };
+
+        if use_tree {
+            if let EvalPlan::PowerSumTree { first_exp, count } = plan {
+                let depth = (active_bases.len().max(2)).ilog2() as usize + 1;
+                let per_strip = depth.saturating_mul(m).saturating_mul(STRIP_BYTES).max(1);
+                let max_strips = (96 * 1024 * 1024 / per_strip).max(1);
+                let budget_chunk = max_strips.saturating_mul(STRIP_BYTES);
+                let chosen = requested_chunk_size
+                    .min(budget_chunk)
+                    .min(slice_size.max(1))
+                    .max(STRIP_BYTES.min(slice_size.max(1)));
+                let pre = precompute_power_sum(&active_bases, first_exp, count);
+                return (
+                    Self {
+                        ops,
+                        mode: SyndromeAccMode::Tree {
+                            pre,
+                            num_strips: 0,
+                            chunk_len: 0,
+                            stacks: Vec::new(),
+                            steps_cursor: 0,
+                            pushed_leaves: 0,
+                        },
+                        exponents: exponents.to_vec(),
+                    },
+                    chosen,
+                );
+            }
+        }
+
+        let pre = CrtPrecompute::new(&active_bases, exponents, gf_table);
+        let slots_needed = if pre.prefer_u_outer { 257usize } else { 255usize };
+        let budget = 64 * 1024 * 1024usize;
+        let max_crt_chunk = ((budget / (slots_needed + m).max(1)) / STRIP_BYTES).max(4) * STRIP_BYTES;
+        let chosen = requested_chunk_size
+            .min(max_crt_chunk)
+            .min(slice_size.max(1))
+            .max(STRIP_BYTES.min(slice_size.max(1)));
+
+        let mut buckets = Vec::new();
+        if pre.prefer_u_outer {
+            for (u, grp) in pre.by_u.iter().enumerate() {
+                if !grp.is_empty() {
+                    buckets.push(CrtBucket {
+                        outer_idx: u,
+                        items: grp.clone(),
+                    });
+                }
+            }
+        } else {
+            for (v, grp) in pre.by_v.iter().enumerate() {
+                if !grp.is_empty() {
+                    buckets.push(CrtBucket {
+                        outer_idx: v,
+                        items: grp.clone(),
+                    });
+                }
+            }
+        }
+
+        (
+            Self {
+                ops,
+                mode: SyndromeAccMode::Crt { pre, buckets },
+                exponents: exponents.to_vec(),
+            },
+            chosen,
+        )
+    }
+
+    /// Evaluate all `exponents` for the chunk `[chunk_offset .. chunk_offset + chunk_len]`
+    /// directly from `input_provider`, returning raw uncompressed syndrome slices `out[0..M]`.
+    pub(crate) fn compute_chunk_syndromes(
+        &mut self,
+        valid_available: &[usize],
+        chunk_offset: usize,
+        chunk_len: usize,
+        input_provider: &mut dyn crate::repair::slice_provider::SliceProvider,
+        syndromes: &mut [Vec<u8>],
+    ) -> std::result::Result<(), String> {
+        let m = self.exponents.len();
+        debug_assert_eq!(syndromes.len(), m);
+        for s in syndromes.iter_mut() {
+            if s.len() < chunk_len {
+                s.resize(chunk_len, 0);
+            }
+            s[..chunk_len].fill(0);
+        }
+        if chunk_len == 0 || valid_available.is_empty() || m == 0 {
+            return Ok(());
+        }
+
+        let ops = self.ops;
+        let tables = transform_tables();
+        let gf_table = Galois16::table();
+        let num_strips = chunk_len.div_ceil(STRIP_BYTES);
+
+        match &mut self.mode {
+            SyndromeAccMode::Tree {
+                pre,
+                num_strips: stored_strips,
+                chunk_len: stored_len,
+                stacks,
+                steps_cursor,
+                pushed_leaves,
+            } => {
+                *stored_strips = num_strips;
+                *stored_len = chunk_len;
+                stacks.clear();
+                stacks.resize_with(num_strips, Vec::new);
+                *steps_cursor = 0;
+                *pushed_leaves = 0;
+
+                let batch_cap = 64usize.min(valid_available.len().max(1));
+                let mut read_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; chunk_len]).collect();
+                let mut reqs: Vec<(usize, usize)> = Vec::with_capacity(batch_cap);
+                let mut cursor = 0usize;
+
+                while cursor < valid_available.len() {
+                    let take = batch_cap.min(valid_available.len() - cursor);
+                    reqs.clear();
+                    for &global_idx in &valid_available[cursor..cursor + take] {
+                        reqs.push((global_idx, chunk_offset));
+                    }
+                    let mut dst_refs: Vec<&mut [u8]> =
+                        read_bufs[..take].iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let valid_counts = input_provider
+                        .read_chunks_into(&reqs, &mut dst_refs)
+                        .map_err(|e| format!("Failed to read input chunk batch: {e}"))?;
+                    drop(dst_refs);
+                    for (slot, valid) in valid_counts.into_iter().enumerate() {
+                        if valid < chunk_len {
+                            read_bufs[slot][valid..chunk_len].fill(0);
+                        }
+                    }
+
+                    let batch_start = cursor;
+                    for (slot_idx, slot_data) in read_bufs[..take].iter().enumerate() {
+                        let global_leaf_idx = batch_start + slot_idx;
+                        let mut merge_count = 0usize;
+                        while *steps_cursor + merge_count < pre.merge_steps.len()
+                            && pre.merge_steps[*steps_cursor + merge_count].0 == global_leaf_idx
+                        {
+                            merge_count += 1;
+                        }
+                        let step_slice = &pre.merge_steps[*steps_cursor..*steps_cursor + merge_count];
+                        *steps_cursor += merge_count;
+
+                        let process_strip = |(strip_idx, stack): (usize, &mut Vec<(usize, BandMatrix)>)| {
+                            let strip_off = strip_idx * STRIP_BYTES;
+                            let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
+                            let band_padded = ops.padded_bytes(strip_len);
+                            let mut scratch = BandMatrix::new(0, band_padded);
+                            let mut tmp_in = vec![0u8; band_padded];
+                            let mut cur_num = BandMatrix::new(1, band_padded);
+                            if pre.leaf_scales.is_empty() {
+                                ops.prepare_band(
+                                    &slot_data[strip_off..strip_off + strip_len],
+                                    cur_num.row_mut(0),
+                                );
+                            } else {
+                                ops.prepare_band(
+                                    &slot_data[strip_off..strip_off + strip_len],
+                                    &mut tmp_in,
+                                );
+                                ops.mul_add(&tmp_in, pre.leaf_scales[global_leaf_idx], cur_num.row_mut(0));
+                            }
+                            let mut cur_level = 0usize;
+                            for (_, _, step) in step_slice {
+                                let (_, left_num) = stack.pop().expect("left node");
+                                let l_den = &pre.dens[step.left_len];
+                                let r_den = &pre.dens[step.right_len];
+                                let num_len = (left_num.rows() + r_den.len() - 1)
+                                    .max(cur_num.rows() + l_den.len() - 1)
+                                    .min(m);
+                                let mut merged = BandMatrix::new(num_len, band_padded);
+                                band_poly_mul_scalar_acc(
+                                    &left_num,
+                                    0,
+                                    left_num.rows(),
+                                    r_den,
+                                    &mut merged,
+                                    0,
+                                    num_len,
+                                    &mut scratch,
+                                    tables,
+                                    ops,
+                                    gf_table,
+                                );
+                                band_poly_mul_scalar_acc(
+                                    &cur_num,
+                                    0,
+                                    cur_num.rows(),
+                                    l_den,
+                                    &mut merged,
+                                    0,
+                                    num_len,
+                                    &mut scratch,
+                                    tables,
+                                    ops,
+                                    gf_table,
+                                );
+                                cur_num = merged;
+                                cur_level += 1;
+                            }
+                            stack.push((cur_level, cur_num));
+                        };
+
+                        if num_strips > 1 && rayon::current_num_threads() > 1 {
+                            stacks.par_iter_mut().enumerate().for_each(process_strip);
+                        } else {
+                            stacks.iter_mut().enumerate().for_each(process_strip);
+                        }
+                        *pushed_leaves += 1;
+                    }
+                    cursor += take;
+                }
+
+                let finish_strip = |(strip_idx, stack): (usize, &mut Vec<(usize, BandMatrix)>)| {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
+                    let band_padded = ops.padded_bytes(strip_len);
+                    let mut scratch = BandMatrix::new(0, band_padded);
+                    for &(l_den_idx, r_den_idx, _) in &pre.final_pairs {
+                        let (_, right_num) = stack.pop().expect("right");
+                        let (_, left_num) = stack.pop().expect("left");
+                        let l_den = &pre.dens[l_den_idx];
+                        let r_den = &pre.dens[r_den_idx];
+                        let num_len = (left_num.rows() + r_den.len() - 1)
+                            .max(right_num.rows() + l_den.len() - 1)
+                            .min(m);
+                        let mut merged = BandMatrix::new(num_len, band_padded);
+                        band_poly_mul_scalar_acc(
+                            &left_num,
+                            0,
+                            left_num.rows(),
+                            r_den,
+                            &mut merged,
+                            0,
+                            num_len,
+                            &mut scratch,
+                            tables,
+                            ops,
+                            gf_table,
+                        );
+                        band_poly_mul_scalar_acc(
+                            &right_num,
+                            0,
+                            right_num.rows(),
+                            l_den,
+                            &mut merged,
+                            0,
+                            num_len,
+                            &mut scratch,
+                            tables,
+                            ops,
+                            gf_table,
+                        );
+                        stack.push((0, merged));
+                    }
+                    let (_, root_num) = stack.pop().expect("root node");
+                    let mut out_bands = BandMatrix::new(m, band_padded);
+                    band_poly_mul_scalar_acc(
+                        &root_num,
+                        0,
+                        root_num.rows(),
+                        &pre.inv_q,
+                        &mut out_bands,
+                        0,
+                        m,
+                        &mut scratch,
+                        tables,
+                        ops,
+                        gf_table,
+                    );
+                    finish_strip_outputs(ops, &out_bands, m, strip_len)
+                };
+
+                let strip_results: Vec<Vec<Vec<u8>>> =
+                    if num_strips > 1 && rayon::current_num_threads() > 1 {
+                        stacks.par_iter_mut().enumerate().map(finish_strip).collect()
+                    } else {
+                        stacks.iter_mut().enumerate().map(finish_strip).collect()
+                    };
+                for (strip_idx, strip_res) in strip_results.into_iter().enumerate() {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
+                    for (syn, src) in syndromes.iter_mut().zip(strip_res.iter()) {
+                        syn[strip_off..strip_off + strip_len].copy_from_slice(src);
+                    }
+                }
+            }
+            SyndromeAccMode::Crt { pre, buckets } => {
+                let inner_cap = if pre.prefer_u_outer { 257usize } else { 255usize };
+                let batch_cap = 64usize.min(valid_available.len().max(1));
+                let mut read_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; chunk_len]).collect();
+                let mut reqs: Vec<(usize, usize)> = Vec::with_capacity(batch_cap);
+
+                let mut strip_accs: Vec<BandMatrix> = (0..num_strips)
+                    .map(|strip_idx| {
+                        let strip_len = (chunk_len - strip_idx * STRIP_BYTES).min(STRIP_BYTES);
+                        BandMatrix::new(m, ops.padded_bytes(strip_len))
+                    })
+                    .collect();
+
+                let mut x_strips: Vec<BandMatrix> = (0..num_strips)
+                    .map(|strip_idx| {
+                        let strip_len = (chunk_len - strip_idx * STRIP_BYTES).min(STRIP_BYTES);
+                        BandMatrix::new(inner_cap, ops.padded_bytes(strip_len))
+                    })
+                    .collect();
+                let mut tmp_band = vec![0u8; ops.padded_bytes(STRIP_BYTES.min(chunk_len))];
+
+                for bucket in buckets.iter() {
+                    let mut present_inner: Vec<usize> = Vec::with_capacity(bucket.items.len());
+                    for x_strip in x_strips.iter_mut() {
+                        x_strip.clear_prefix(inner_cap);
+                    }
+
+                    let mut cursor = 0usize;
+                    while cursor < bucket.items.len() {
+                        let take = batch_cap.min(bucket.items.len() - cursor);
+                        reqs.clear();
+                        for &(_, src_pos) in &bucket.items[cursor..cursor + take] {
+                            reqs.push((valid_available[src_pos], chunk_offset));
+                        }
+                        let mut dst_refs: Vec<&mut [u8]> =
+                            read_bufs[..take].iter_mut().map(|v| v.as_mut_slice()).collect();
+                        let valid_counts = input_provider
+                            .read_chunks_into(&reqs, &mut dst_refs)
+                            .map_err(|e| format!("Failed to read input chunk batch: {e}"))?;
+                        drop(dst_refs);
+
+                        for (slot_idx, valid) in valid_counts.into_iter().enumerate() {
+                            if valid == 0 {
+                                continue;
+                            }
+                            if valid < chunk_len {
+                                read_bufs[slot_idx][valid..chunk_len].fill(0);
+                            }
+                            let inner_idx = bucket.items[cursor + slot_idx].0;
+                            present_inner.push(inner_idx);
+                            let raw_slice = &read_bufs[slot_idx];
+                            for (strip_idx, x_strip) in x_strips.iter_mut().enumerate() {
+                                let strip_off = strip_idx * STRIP_BYTES;
+                                let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
+                                let band_padded = ops.padded_bytes(strip_len);
+                                ops.prepare_band(
+                                    &raw_slice[strip_off..strip_off + strip_len],
+                                    &mut tmp_band[..band_padded],
+                                );
+                                ops.xor_into(&tmp_band[..band_padded], x_strip.row_mut(inner_idx));
+                            }
+                        }
+                        cursor += take;
+                    }
+
+                    if present_inner.is_empty() {
+                        continue;
+                    }
+                    present_inner.sort_unstable();
+                    present_inner.dedup();
+
+                    let run_bucket_strip = |(strip_idx, (x_strip, syn_strip)): (usize, (&BandMatrix, &mut BandMatrix))| {
+                        let strip_len = (chunk_len - strip_idx * STRIP_BYTES).min(STRIP_BYTES);
+                        let band_padded = ops.padded_bytes(strip_len);
+                        let mut scratch = BandMatrix::new(0, band_padded);
+                        if !pre.prefer_u_outer {
+                            let v = bucket.outer_idx;
+                            let mut f_255 = BandMatrix::new(255, band_padded);
+                            let mut dft_tmp = BandMatrix::new(255, band_padded);
+                            if present_inner.len() * pre.unique_p.len() <= 1760 {
+                                for &p in &pre.unique_p {
+                                    let dst = f_255.row_mut(p);
+                                    dst.fill(0);
+                                    for &u in &present_inner {
+                                        let c = tables.omega_255[(u * p) % 255];
+                                        ops.mul_add(x_strip.row(u), c, dst);
+                                    }
+                                }
+                            } else {
+                                dft_255_crt(x_strip, &present_inner, &mut f_255, &mut dft_tmp, tables, ops);
+                            }
+                            for (r, &(p, q)) in pre.exp_pq.iter().enumerate() {
+                                let c = tables.omega_257[(v * q) % 257];
+                                ops.mul_add(f_255.row(p), c, syn_strip.row_mut(r));
+                            }
+                        } else {
+                            let u = bucket.outer_idx;
+                            let mut y_257 = BandMatrix::new(257, band_padded);
+                            if present_inner.len() * pre.unique_q.len() <= 4800 {
+                                for &q in &pre.unique_q {
+                                    let dst = y_257.row_mut(q);
+                                    dst.fill(0);
+                                    for &v in &present_inner {
+                                        let c = tables.omega_257[(v * q) % 257];
+                                        ops.mul_add(x_strip.row(v), c, dst);
+                                    }
+                                }
+                            } else {
+                                rader_257_transform(
+                                    x_strip,
+                                    &present_inner,
+                                    &mut y_257,
+                                    &mut scratch,
+                                    band_padded,
+                                    tables,
+                                    ops,
+                                );
+                            }
+                            for (r, &(p, q)) in pre.exp_pq.iter().enumerate() {
+                                let c = tables.omega_255[(u * p) % 255];
+                                ops.mul_add(y_257.row(q), c, syn_strip.row_mut(r));
+                            }
+                        }
+                    };
+
+                    if num_strips > 1 && rayon::current_num_threads() > 1 {
+                        x_strips
+                            .par_iter()
+                            .zip(strip_accs.par_iter_mut())
+                            .enumerate()
+                            .for_each(run_bucket_strip);
+                    } else {
+                        x_strips
+                            .iter()
+                            .zip(strip_accs.iter_mut())
+                            .enumerate()
+                            .for_each(run_bucket_strip);
+                    }
+                }
+
+                for (strip_idx, syn_strip) in strip_accs.iter().enumerate() {
+                    let strip_off = strip_idx * STRIP_BYTES;
+                    let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
+                    for (r, syn) in syndromes.iter_mut().enumerate() {
+                        ops.finish_band(syn_strip.row(r), &mut syn[strip_off..strip_off + strip_len]);
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
