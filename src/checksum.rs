@@ -97,6 +97,16 @@ impl FileMd5Hasher {
         }
     }
 
+    /// Feed `zero_pad` zero bytes into the MD5 state without heap allocation.
+    #[inline]
+    pub fn update_zero_pad(&mut self, mut zero_pad: usize) {
+        while zero_pad > 0 {
+            let chunk = zero_pad.min(ZERO_PAD_BUFFER.len());
+            self.update(&ZERO_PAD_BUFFER[..chunk]);
+            zero_pad -= chunk;
+        }
+    }
+
     /// Finalize the MD5 digest and return raw digest bytes.
     #[inline]
     pub fn finalize_bytes(self) -> [u8; 16] {
@@ -509,6 +519,10 @@ impl HashAccumulator {
     pub(crate) fn from_dual(dual: DualMd5) -> Self {
         let (file_md5, hash_16k) = dual.into_lane0_with_16k();
         Self { file_md5, hash_16k }
+    }
+
+    pub(crate) fn into_dual(self) -> DualMd5 {
+        DualMd5::from_states_with_16k(self.file_md5, Md5State::new(), self.hash_16k)
     }
 
     #[inline]

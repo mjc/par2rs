@@ -145,6 +145,54 @@ mod md5_benches {
                 black_box(hasher.finalize_bytes())
             });
     }
+
+    #[divan::bench(sample_count = 10)]
+    fn large_block_16m_dual_md5_and_crc(bencher: Bencher) {
+        use par2rs::checksum::md5x2::DualMd5;
+
+        let len = 16 * 1024 * 1024;
+        let data = make_bytes(len, 31);
+        bencher
+            .counter(BytesCount::new(len as u64))
+            .bench_local(|| {
+                let mut dual = DualMd5::new();
+                let mut crc = crc32fast::Hasher::new();
+                for chunk in black_box(&data).chunks(256 * 1024) {
+                    dual.update_both(chunk);
+                    crc.update(chunk);
+                }
+                let blk_md5 = dual.finalize_lane1_and_reset();
+                let (_, file_md5, _) = dual.finalize_lane0_with_16k();
+                black_box((blk_md5, file_md5, crc.finalize()))
+            });
+    }
+
+    #[divan::bench(sample_count = 10)]
+    fn large_block_16m_parallel_file_and_block(bencher: Bencher) {
+        let len = 16 * 1024 * 1024;
+        let data = make_bytes(len, 31);
+        bencher
+            .counter(BytesCount::new(len as u64))
+            .bench_local(|| {
+                let mut file_md5 = FileMd5Hasher::new();
+                let mut block_md5 = FileMd5Hasher::new();
+                let mut crc = crc32fast::Hasher::new();
+                for chunk in black_box(&data).chunks(1024 * 1024) {
+                    rayon::join(
+                        || file_md5.update(chunk),
+                        || {
+                            block_md5.update(chunk);
+                            crc.update(chunk);
+                        },
+                    );
+                }
+                black_box((
+                    file_md5.finalize_bytes(),
+                    block_md5.finalize_bytes(),
+                    crc.finalize(),
+                ))
+            });
+    }
 }
 
 // ============================================================================
