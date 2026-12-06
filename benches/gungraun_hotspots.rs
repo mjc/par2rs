@@ -97,15 +97,14 @@ struct Shuffle2xTileFixture {
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn setup_shuffle2x_tile(output_count: usize) -> Option<Shuffle2xTileFixture> {
+fn setup_shuffle2x_tile(output_count: usize) -> Shuffle2xTileFixture {
     use par2rs::reed_solomon::simd::pshufb::{
         prepare_shuffle2x_avx2, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
     };
-    if !(std::arch::is_x86_feature_detected!("avx2")
-        && std::arch::is_x86_feature_detected!("ssse3"))
-    {
-        return None;
-    }
+    assert!(
+        std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("ssse3"),
+        "bench_shuffle2x_avx2_tile requires AVX2 and SSSE3 support"
+    );
     let batch_len = SHUFFLE2X_BATCH_CAP;
     let source_indices: Vec<usize> = (0..batch_len).collect();
     let mut slab_tile = vec![0u8; batch_len * SHUFFLE2X_TILE_BYTES];
@@ -126,25 +125,22 @@ fn setup_shuffle2x_tile(output_count: usize) -> Option<Shuffle2xTileFixture> {
         .map(|&c| Shuffle2xTable::from_coeff(c))
         .collect();
     let out_tile = vec![0u8; output_count * SHUFFLE2X_TILE_BYTES];
-    Some(Shuffle2xTileFixture {
+    Shuffle2xTileFixture {
         slab_tile,
         source_indices,
         coeffs,
         batch_tables,
         out_tile,
-    })
+    }
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[library_benchmark]
 #[bench::outputs_64(args = [64], setup = setup_shuffle2x_tile)]
 #[bench::outputs_200(args = [200], setup = setup_shuffle2x_tile)]
-fn bench_shuffle2x_avx2_tile(fixture: Option<Shuffle2xTileFixture>) -> u8 {
+fn bench_shuffle2x_avx2_tile(mut f: Shuffle2xTileFixture) -> u8 {
     use par2rs::reed_solomon::simd::pshufb::{
         mul_add_shuffle2x_tile_all_outputs_avx2, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
-    };
-    let Some(mut f) = fixture else {
-        return 0;
     };
     unsafe {
         mul_add_shuffle2x_tile_all_outputs_avx2(

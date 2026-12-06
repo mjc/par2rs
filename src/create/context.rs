@@ -68,6 +68,62 @@ fn write_recovery_slice_packet<W: std::io::Write>(
     writer.write_all(recovery_data)
 }
 
+/// Compute `(chunk_size, batch_cap)` for creation streaming.
+///
+/// Prefers keeping `chunk_size == block_size` (single-pass full-block mode so
+/// multi-block files are hashed inline without a second full-file MD5 read):
+/// if the backend's full batch capacity (e.g. 64 slots on AVX-512 GFNI) would
+/// force multi-chunk splitting while a smaller batch capacity still fits a full
+/// block within `memory_limit`, shrinks `batch_cap` so both sizing and batch
+/// allocation share the same effective capacity.
+fn plan_create_chunk_and_batch(
+    block_size: usize,
+    source_block_count: usize,
+    recovery_block_count: usize,
+    memory_limit: usize,
+) -> (usize, usize) {
+    let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+    let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+    let max_batch_cap = backend_batch_cap.min(source_block_count).max(1);
+    let slots_for = |cap: usize| -> usize {
+        let raw_batch_slots = if source_block_count > cap {
+            cap.saturating_mul(2)
+        } else {
+            cap
+        };
+        recovery_block_count
+            .saturating_add(staging_slots)
+            .saturating_add(raw_batch_slots)
+            .max(1)
+    };
+
+    let full_slots = slots_for(max_batch_cap);
+    if block_size.saturating_mul(full_slots) <= memory_limit {
+        return (block_size.min(MAX_CREATE_CHUNK_SIZE), max_batch_cap);
+    }
+
+    // If full-block mode fits by reducing batch_cap (e.g. 64 -> 20 on GFNI),
+    // keep chunk_size == block_size so we avoid a second full-file MD5 read.
+    if block_size > 0 && block_size <= MAX_CREATE_CHUNK_SIZE {
+        let max_total_slots = memory_limit / block_size;
+        let fixed_slots = recovery_block_count.saturating_add(staging_slots);
+        if max_total_slots > fixed_slots {
+            let max_raw_slots = max_total_slots - fixed_slots;
+            let shrunk_cap = (max_raw_slots / 2).min(max_batch_cap);
+            if shrunk_cap >= 1 && block_size.saturating_mul(slots_for(shrunk_cap)) <= memory_limit {
+                return (block_size, shrunk_cap);
+            }
+        }
+    }
+
+    let chunk_size = memory_limit / full_slots;
+    let aligned = chunk_size & !3;
+    (
+        aligned.clamp(4, block_size.min(MAX_CREATE_CHUNK_SIZE)),
+        max_batch_cap,
+    )
+}
+
 /// Compute the chunk size for chunked processing.
 ///
 /// Returns the number of bytes to process per chunk. Equal to `block_size` when
@@ -81,25 +137,13 @@ fn calculate_chunk_size_impl(
     recovery_block_count: usize,
     memory_limit: usize,
 ) -> usize {
-    let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
-    let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
-    let batch_cap = backend_batch_cap.min(source_block_count).max(1);
-    let raw_batch_slots = if source_block_count > batch_cap {
-        batch_cap.saturating_mul(2)
-    } else {
-        batch_cap
-    };
-    // Budget backend staging buffers (0 on direct-slot tile paths, batch_cap on fearless-simd),
-    // allocated raw batch slots (1 or 2 batches), and recovery output tiles.
-    let block_overhead = staging_slots.saturating_add(raw_batch_slots);
-    let total_slots = recovery_block_count.saturating_add(block_overhead).max(1);
-    let full_block_memory = block_size.saturating_mul(total_slots);
-    if full_block_memory <= memory_limit {
-        return block_size.min(MAX_CREATE_CHUNK_SIZE);
-    }
-    let chunk_size = memory_limit / total_slots;
-    let aligned = chunk_size & !3;
-    aligned.clamp(4, block_size.min(MAX_CREATE_CHUNK_SIZE))
+    plan_create_chunk_and_batch(
+        block_size,
+        source_block_count,
+        recovery_block_count,
+        memory_limit,
+    )
+    .0
 }
 
 use crate::checksum::FileMd5Hasher;
@@ -153,6 +197,7 @@ fn encode_and_hash_files(
     source_files: &[SourceFileInfo],
     block_size: u64,
     chunk_size: usize,
+    effective_batch_cap: usize,
     source_block_count: u32,
     base_values: &[u16],
     first_recovery_block: u32,
@@ -209,6 +254,7 @@ fn encode_and_hash_files(
         let mut recovery_blocks = backend.recovery_blocks(block_size as usize);
         let batch_cap = backend
             .batch_capacity()
+            .min(effective_batch_cap)
             .min(source_block_count as usize)
             .max(1);
         let needs_double_buffer = (source_block_count as usize) > batch_cap;
@@ -860,7 +906,14 @@ impl CreateContext {
 
         let encoder =
             RecoveryBlockEncoder::new(self.block_size.as_usize(), self.source_block_count as usize);
-        let chunk_size = self.calculate_chunk_size();
+        let memory_limit = self.config.memory_limit.unwrap_or(DEFAULT_MEMORY_LIMIT);
+        let (planned_chunk_size, planned_batch_cap) = plan_create_chunk_and_batch(
+            self.block_size.as_usize(),
+            self.source_block_count as usize,
+            self.recovery_block_count as usize,
+            memory_limit,
+        );
+        let chunk_size = ChunkSize::new(planned_chunk_size);
 
         self.reporter.report_scanning_files(
             0,
@@ -875,6 +928,7 @@ impl CreateContext {
             &self.source_files,
             self.block_size.as_u64(),
             chunk_size.as_usize(),
+            planned_batch_cap,
             self.source_block_count,
             encoder.base_values(),
             self.config.first_recovery_block,
@@ -1186,16 +1240,40 @@ mod tests {
         let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
         let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
         let source_count = backend_batch_cap + 1;
-        // Double buffering needs 2 * backend_batch_cap raw batch slots; 1 slot less must chunk.
-        let memory_limit =
-            (recovery_count + staging_slots + backend_batch_cap * 2 - 1) * block_size;
+        // 1 slot below full double-buffered batch shrinks batch_cap to keep full-block mode
+        // while staying within memory_limit.
+        let tight_limit = (recovery_count + staging_slots + backend_batch_cap * 2 - 1) * block_size;
+        let (chunk_size, eff_batch) =
+            plan_create_chunk_and_batch(block_size, source_count, recovery_count, tight_limit);
+        assert_eq!(chunk_size, block_size);
+        assert!(eff_batch < backend_batch_cap);
+        assert!(
+            block_size * (recovery_count + staging_slots + eff_batch * 2) <= tight_limit,
+            "shrunk double-buffered batch must stay within memory limit"
+        );
+
+        // Below even a 1-slot double-buffered batch must split into chunks.
+        let sub_min_limit = (recovery_count + staging_slots + 1) * block_size;
         let result =
-            calculate_chunk_size_impl(block_size, source_count, recovery_count, memory_limit);
+            calculate_chunk_size_impl(block_size, source_count, recovery_count, sub_min_limit);
         assert!(
             result < block_size,
-            "budget below double-buffered raw batch footprint must chunk"
+            "budget below minimum double-buffered raw batch footprint must chunk"
         );
         assert_eq!(result % 4, 0);
+    }
+
+    #[cfg(not(feature = "fearless-simd"))]
+    #[test]
+    fn chunk_size_keeps_full_block_pass_for_large_gfni_blocks_within_1gib() {
+        // 2,400 MiB (100 x 24 MiB source blocks), 2 recovery blocks, 1 GiB limit:
+        // shrinking effective batch_cap keeps chunk_size == block_size (single-pass MD5).
+        let block_size = 24 * 1024 * 1024;
+        let (chunk_size, eff_batch) =
+            plan_create_chunk_and_batch(block_size, 100, 2, DEFAULT_MEMORY_LIMIT);
+        assert_eq!(chunk_size, block_size);
+        assert!(eff_batch >= 16);
+        assert!(block_size * (2 + eff_batch * 2) <= DEFAULT_MEMORY_LIMIT);
     }
 
     #[test]

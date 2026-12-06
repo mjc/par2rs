@@ -90,6 +90,11 @@ const PARALLEL_MAX_BATCH_BLOCKS: usize = 16;
 const PARALLEL_MAX_SINGLE_BLOCK_BYTES: usize = 8 * 1024 * 1024;
 /// Consecutive aligned block matches in Phase 2 before re-entering batched SIMD scanning.
 const PHASE2_REENTRY_MATCH_STREAK: usize = 2;
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_PHASE2_BATCH_REENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 /// Byte threshold for PAR2's 16 KiB file prefix MD5.
 const HASH_16K_THRESHOLD: u64 = 16 * 1024;
 
@@ -1261,9 +1266,10 @@ impl GlobalVerificationEngine {
                         break;
                     }
 
-                    // Handle partial block at end of file
+                    // Handle partial block at end of file (skip zero-padding after a read error
+                    // so unread bytes cannot produce a spurious zero-padded match).
                     if !state.can_fit_block(block_size) {
-                        if state.remainder_size(block_size) > 0 {
+                        if state.remainder_size(block_size) > 0 && !phase2_io_error {
                             let partial_data =
                                 buffer.slice_from(state.buffer_position, state.bytes_in_buffer);
                             self.try_match_partial_block_with_hint(
@@ -1395,17 +1401,23 @@ impl GlobalVerificationEngine {
                     }
 
                     // After resynchronizing on consecutive valid blocks, re-enter batched SIMD
-                    // `md5mb` scanning so remaining intact regions of multi-GB damaged files
+                    // `md5mb` scanning so remaining intact regions (including displaced files)
                     // do not stay stuck in single-threaded scalar `compute_md5_only`.
+                    let reentry_pos = state.buffer_position.as_usize();
+                    let reentry_avail =
+                        state.bytes_in_buffer.as_usize().saturating_sub(reentry_pos);
                     if can_reenter_batched
                         && consecutive_matches >= PHASE2_REENTRY_MATCH_STREAK
                         && !at_eof
-                        && state.buffer_position == BufferPosition::zero()
+                        && !phase2_io_error
+                        && reentry_avail > 0
                         && state.bytes_in_buffer.as_usize() == buffer_capacity
-                        && file_size
-                            .as_u64()
-                            .saturating_sub(state.bytes_processed.as_u64())
-                            >= (block_size_usize as u64).saturating_mul(4)
+                        && file_size.as_u64().saturating_sub(
+                            state
+                                .bytes_processed
+                                .as_u64()
+                                .saturating_add(reentry_pos as u64),
+                        ) >= (block_size_usize as u64).saturating_mul(4)
                     {
                         if curr_buf.is_empty() {
                             curr_buf.resize(batch_capacity, 0);
@@ -1417,9 +1429,15 @@ impl GlobalVerificationEngine {
                                 (Md5Hash::new([0u8; 16]), Crc32Value::new(0)),
                             );
                         }
-                        let initial_avail = state.bytes_in_buffer.as_usize();
-                        curr_buf[..initial_avail]
-                            .copy_from_slice(&buffer.as_slice()[..initial_avail]);
+                        curr_buf[..reentry_avail].copy_from_slice(
+                            &buffer.as_slice()[reentry_pos..reentry_pos + reentry_avail],
+                        );
+                        if reentry_pos > 0 {
+                            state.bytes_processed.advance_by_bytes(reentry_pos as u64);
+                            state.buffer_position = BufferPosition::zero();
+                        }
+                        #[cfg(test)]
+                        TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(c.get() + 1));
 
                         match self.run_batched_aligned_segment(
                             &mut file,
@@ -1427,7 +1445,7 @@ impl GlobalVerificationEngine {
                             &mut next_buf,
                             &mut block_hashes,
                             &mut buffer,
-                            initial_avail,
+                            reentry_avail,
                             use_parallel_batch_tasks,
                             block_size,
                             file_size,
@@ -5909,6 +5927,7 @@ mod tests {
                 .unwrap();
 
         for parallel in [true, false] {
+            TEST_PHASE2_BATCH_REENTRIES.with(|c| c.set(0));
             let (map, meta) = engine.scan_single_file_with_options(
                 &displaced_path,
                 FileSize::new(displaced.len() as u64),
@@ -5918,6 +5937,13 @@ mod tests {
                 true,
                 &reporter_lock,
             );
+            let reentries = TEST_PHASE2_BATCH_REENTRIES.with(|c| c.get());
+            if parallel && rayon::current_num_threads() > 1 {
+                assert!(
+                    reentries >= 1,
+                    "expected displaced parallel scan to re-enter batched SIMD mode"
+                );
+            }
             assert_eq!(map.len(), full_block_count - 1);
             assert!(!meta.found_blocks.iter().any(|&(_, _, blk)| blk == 24));
             assert!(meta.found_blocks.contains(&(500, file_id, 0)));
