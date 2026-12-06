@@ -8,6 +8,7 @@ mod error;
 mod file_verification;
 mod global_engine;
 mod global_table;
+mod ifsc;
 mod scanner_state;
 mod types;
 mod utils;
