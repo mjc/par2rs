@@ -537,6 +537,7 @@ pub const fn shuffle2x_padded_bytes(byte_len: usize) -> usize {
 /// # Safety
 /// Requires AVX2 + SSSE3 support. `dst.len()` must be `shuffle2x_padded_bytes(src.len())`.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2", enable = "ssse3")]
 pub unsafe fn prepare_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
     let padded = shuffle2x_padded_bytes(src.len());
@@ -572,6 +573,7 @@ pub unsafe fn prepare_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
 /// # Safety
 /// Requires AVX2 + SSSE3 support. `src.len()` must be at least `shuffle2x_padded_bytes(dst.len())`.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2", enable = "ssse3")]
 pub unsafe fn finish_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
     let padded = shuffle2x_padded_bytes(dst.len());
@@ -613,6 +615,7 @@ pub unsafe fn finish_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
 /// # Safety
 /// Requires AVX2 + SSSE3 support. All slice lengths must be equal and a multiple of 32.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2", enable = "ssse3")]
 pub unsafe fn mul_add_shuffle2x_avx2_x2(
     src_a: &[u8],
@@ -673,6 +676,7 @@ pub unsafe fn mul_add_shuffle2x_avx2_x2(
 /// # Safety
 /// Requires AVX2 + SSSE3 support. Slice lengths must be equal and a multiple of 32.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2", enable = "ssse3")]
 pub unsafe fn mul_add_shuffle2x_avx2_x1(src: &[u8], table: &Shuffle2xTable, dst: &mut [u8]) {
     let len = dst.len();
@@ -730,6 +734,7 @@ unsafe fn xor_shuffle2x_avx2(src: &[u8], dst: &mut [u8]) {
 /// # Safety
 /// Requires AVX2 + SSSE3 support.
 #[cfg(target_arch = "x86_64")]
+#[inline]
 #[target_feature(enable = "avx2", enable = "ssse3")]
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn mul_add_shuffle2x_tile_all_outputs_avx2(
@@ -810,24 +815,120 @@ pub unsafe fn flush_shuffle2x_tile_slots(
     if output_count == 0 || batch_len == 0 || chunk_len == 0 {
         return;
     }
+    assert!(
+        batch_len <= SHUFFLE2X_BATCH_CAP,
+        "batch_len ({batch_len}) exceeds SHUFFLE2X_BATCH_CAP ({SHUFFLE2X_BATCH_CAP})"
+    );
     let padded_bytes = shuffle2x_padded_bytes(chunk_len);
+    assert!(
+        batch_tables.len() >= output_count * SHUFFLE2X_BATCH_CAP,
+        "batch_tables too small: {} < {}",
+        batch_tables.len(),
+        output_count * SHUFFLE2X_BATCH_CAP
+    );
+    assert!(
+        coeffs.len() >= output_count * source_count,
+        "coeffs too small: {} < {}",
+        coeffs.len(),
+        output_count * source_count
+    );
+    assert!(
+        output_tiles.len() >= output_count * padded_bytes,
+        "output_tiles too small: {} < {}",
+        output_tiles.len(),
+        output_count * padded_bytes
+    );
     if let Some(slots) = direct_slots {
-        debug_assert_eq!(slots.len(), batch_len);
+        assert_eq!(slots.len(), batch_len);
+        for slot in slots {
+            assert!(slot.len() >= chunk_len);
+        }
+    } else {
+        assert!(
+            pre_staged_slab.len() >= SHUFFLE2X_BATCH_CAP * padded_bytes,
+            "pre_staged_slab too small: {} < {}",
+            pre_staged_slab.len(),
+            SHUFFLE2X_BATCH_CAP * padded_bytes
+        );
     }
-    batch_tables
-        .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
-        .enumerate()
-        .for_each(|(out_idx, table_row)| {
+
+    // Encode each output's active slot schedule once per batch so tiles skip zero
+    // coefficients and avoid repeating `coeff_row[source_indices[slot]]` gathers.
+    // Tag values: 0 = done, 1 = xor(slot), 2 = x1(slot), 3 = x2(slot_a, slot_b).
+    #[derive(Clone, Copy, Default)]
+    struct RowOp {
+        kind: u8,
+        slot_a: u8,
+        slot_b: u8,
+    }
+    let schedule_stride = SHUFFLE2X_BATCH_CAP;
+    let mut row_ops = vec![RowOp::default(); output_count * schedule_stride];
+
+    let build_row_schedule =
+        |out_idx: usize, table_row: &mut [Shuffle2xTable], ops_row: &mut [RowOp]| {
             let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
+            let mut op_len = 0usize;
+            let mut pending: Option<u8> = None;
             for (slot, &source_idx) in source_indices.iter().enumerate() {
                 let coeff = coeff_row[source_idx];
-                if coeff > 1 {
-                    table_row[slot] = Shuffle2xTable::from_coeff(coeff);
+                if coeff == 0 {
+                    continue;
+                }
+                if coeff == 1 {
+                    ops_row[op_len] = RowOp {
+                        kind: 1,
+                        slot_a: slot as u8,
+                        slot_b: 0,
+                    };
+                    op_len += 1;
+                    continue;
+                }
+                table_row[slot] = Shuffle2xTable::from_coeff(coeff);
+                if let Some(slot_a) = pending.take() {
+                    ops_row[op_len] = RowOp {
+                        kind: 3,
+                        slot_a,
+                        slot_b: slot as u8,
+                    };
+                    op_len += 1;
+                } else {
+                    pending = Some(slot as u8);
                 }
             }
-        });
+            if let Some(slot_a) = pending {
+                ops_row[op_len] = RowOp {
+                    kind: 2,
+                    slot_a,
+                    slot_b: 0,
+                };
+                op_len += 1;
+            }
+            if op_len < ops_row.len() {
+                ops_row[op_len].kind = 0;
+            }
+        };
+
+    let use_parallel = rayon::current_num_threads() > 1;
+    if use_parallel && output_count >= 16 {
+        batch_tables[..output_count * SHUFFLE2X_BATCH_CAP]
+            .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
+            .zip(row_ops.par_chunks_exact_mut(schedule_stride))
+            .enumerate()
+            .for_each(|(out_idx, (table_row, ops_row))| {
+                build_row_schedule(out_idx, table_row, ops_row);
+            });
+    } else {
+        for (out_idx, (table_row, ops_row)) in batch_tables[..output_count * SHUFFLE2X_BATCH_CAP]
+            .chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
+            .zip(row_ops.chunks_exact_mut(schedule_stride))
+            .enumerate()
+        {
+            build_row_schedule(out_idx, table_row, ops_row);
+        }
+    }
 
     let batch_tables_ref = &*batch_tables;
+    let row_ops_ref = &*row_ops;
     let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
     let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
     let full_out_tile_bytes = output_count * SHUFFLE2X_TILE_BYTES;
@@ -839,72 +940,204 @@ pub unsafe fn flush_shuffle2x_tile_slots(
         output_tiles[..output_count * padded_bytes].split_at_mut(full_out_total);
 
     #[repr(C, align(32))]
-    struct AlignedShuffleTileSlab([u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
+    struct AlignedShuffleTileSlab([std::mem::MaybeUninit<u8>; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
+
+    #[target_feature(enable = "avx2", enable = "ssse3")]
+    #[inline]
+    unsafe fn apply_scheduled_tile(
+        slab_tile: &[u8],
+        tile_bytes: usize,
+        schedule_stride: usize,
+        row_ops: &[RowOp],
+        batch_tables: &[Shuffle2xTable],
+        outputs_tile: &mut [u8],
+    ) {
+        debug_assert_eq!(tile_bytes % 32, 0);
+        for (recovery_idx, out_tile) in outputs_tile.chunks_exact_mut(tile_bytes).enumerate() {
+            let table_row = &batch_tables
+                [recovery_idx * SHUFFLE2X_BATCH_CAP..(recovery_idx + 1) * SHUFFLE2X_BATCH_CAP];
+            let ops_row =
+                &row_ops[recovery_idx * schedule_stride..(recovery_idx + 1) * schedule_stride];
+            for &op in ops_row {
+                match op.kind {
+                    0 => break,
+                    1 => {
+                        let s = op.slot_a as usize;
+                        xor_shuffle2x_avx2(&slab_tile[s * tile_bytes..(s + 1) * tile_bytes], out_tile);
+                    }
+                    2 => {
+                        let s = op.slot_a as usize;
+                        mul_add_shuffle2x_avx2_x1(
+                            &slab_tile[s * tile_bytes..(s + 1) * tile_bytes],
+                            &table_row[s],
+                            out_tile,
+                        );
+                    }
+                    3 => {
+                        let sa = op.slot_a as usize;
+                        let sb = op.slot_b as usize;
+                        mul_add_shuffle2x_avx2_x2(
+                            &slab_tile[sa * tile_bytes..(sa + 1) * tile_bytes],
+                            &table_row[sa],
+                            &slab_tile[sb * tile_bytes..(sb + 1) * tile_bytes],
+                            &table_row[sb],
+                            out_tile,
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2", enable = "ssse3")]
+    unsafe fn prepare_and_mul_add_full_tile(
+        slots: &[&[u8]],
+        tile_idx: usize,
+        chunk_len: usize,
+        schedule_stride: usize,
+        row_ops: &[RowOp],
+        batch_tables: &[Shuffle2xTable],
+        out_tile: &mut [u8],
+    ) {
+        let batch_len = slots.len();
+        let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+        let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
+        let mut local_slab = AlignedShuffleTileSlab(
+            [const { std::mem::MaybeUninit::uninit() }; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
+        );
+        let slab_base = local_slab.0.as_mut_ptr() as *mut u8;
+
+        if byte_end - byte_start == SHUFFLE2X_TILE_BYTES {
+            let shuf = _mm256_setr_epi8(
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, // lane 0
+                0, 2, 4, 6, 8, 10, 12, 14, 1, 3, 5, 7, 9, 11, 13, 15, // lane 1
+            );
+            for (slot_idx, slot_data) in slots.iter().enumerate() {
+                let s = slot_data.as_ptr().add(byte_start);
+                let d = slab_base.add(slot_idx * SHUFFLE2X_TILE_BYTES);
+                let mut off = 0usize;
+                while off < SHUFFLE2X_TILE_BYTES {
+                    let v = _mm256_loadu_si256(s.add(off) as *const __m256i);
+                    let t = _mm256_shuffle_epi8(v, shuf);
+                    let split = _mm256_permute4x64_epi64(t, 0xD8);
+                    _mm256_storeu_si256(d.add(off) as *mut __m256i, split);
+                    off += 32;
+                }
+            }
+        } else {
+            let valid_len = byte_end - byte_start;
+            let written = shuffle2x_padded_bytes(valid_len);
+            for (slot_idx, slot_data) in slots.iter().enumerate() {
+                let dst_slice = std::slice::from_raw_parts_mut(
+                    slab_base.add(slot_idx * SHUFFLE2X_TILE_BYTES),
+                    SHUFFLE2X_TILE_BYTES,
+                );
+                prepare_shuffle2x_avx2(&slot_data[byte_start..byte_end], dst_slice);
+                if written < SHUFFLE2X_TILE_BYTES {
+                    dst_slice[written..].fill(0);
+                }
+            }
+        }
+
+        let initialized_slab =
+            std::slice::from_raw_parts(slab_base, batch_len * SHUFFLE2X_TILE_BYTES);
+        apply_scheduled_tile(
+            initialized_slab,
+            SHUFFLE2X_TILE_BYTES,
+            schedule_stride,
+            row_ops,
+            batch_tables,
+            out_tile,
+        );
+    }
 
     let mut run_full = || {
         if full_tiles == 0 {
             return;
         }
         if let Some(slots) = direct_slots {
-            full_outputs
-                .par_chunks_exact_mut(full_out_tile_bytes)
-                .enumerate()
-                .for_each(|(tile_idx, out_tile)| {
-                    let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
-                    let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
-                    let mut local_slab =
-                        AlignedShuffleTileSlab([0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
-                    for (slot_idx, slot_data) in slots.iter().enumerate() {
-                        let dst_start = slot_idx * SHUFFLE2X_TILE_BYTES;
-                        unsafe {
-                            prepare_shuffle2x_avx2(
-                                &slot_data[byte_start..byte_end],
-                                &mut local_slab.0[dst_start..dst_start + SHUFFLE2X_TILE_BYTES],
-                            );
-                        }
-                    }
+            if use_parallel {
+                full_outputs
+                    .par_chunks_exact_mut(full_out_tile_bytes)
+                    .enumerate()
+                    .for_each(|(tile_idx, out_tile)| unsafe {
+                        prepare_and_mul_add_full_tile(
+                            slots,
+                            tile_idx,
+                            chunk_len,
+                            schedule_stride,
+                            row_ops_ref,
+                            batch_tables_ref,
+                            out_tile,
+                        );
+                    });
+            } else {
+                for (tile_idx, out_tile) in full_outputs
+                    .chunks_exact_mut(full_out_tile_bytes)
+                    .enumerate()
+                {
                     unsafe {
-                        mul_add_shuffle2x_tile_all_outputs_avx2(
-                            &local_slab.0[..batch_len * SHUFFLE2X_TILE_BYTES],
-                            SHUFFLE2X_TILE_BYTES,
-                            batch_len,
-                            SHUFFLE2X_BATCH_CAP,
-                            source_indices,
-                            source_count,
-                            coeffs,
+                        prepare_and_mul_add_full_tile(
+                            slots,
+                            tile_idx,
+                            chunk_len,
+                            schedule_stride,
+                            row_ops_ref,
                             batch_tables_ref,
                             out_tile,
                         );
                     }
-                });
+                }
+            }
         } else {
             let full_slabs = &pre_staged_slab[..full_slab_total];
-            full_outputs
-                .par_chunks_exact_mut(full_out_tile_bytes)
-                .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
-                .for_each(|(out_tile, slab_tile)| unsafe {
-                    mul_add_shuffle2x_tile_all_outputs_avx2(
-                        slab_tile,
-                        SHUFFLE2X_TILE_BYTES,
-                        batch_len,
-                        SHUFFLE2X_BATCH_CAP,
-                        source_indices,
-                        source_count,
-                        coeffs,
-                        batch_tables_ref,
-                        out_tile,
-                    );
-                });
+            if use_parallel {
+                full_outputs
+                    .par_chunks_exact_mut(full_out_tile_bytes)
+                    .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
+                    .for_each(|(out_tile, slab_tile)| unsafe {
+                        apply_scheduled_tile(
+                            slab_tile,
+                            SHUFFLE2X_TILE_BYTES,
+                            schedule_stride,
+                            row_ops_ref,
+                            batch_tables_ref,
+                            out_tile,
+                        );
+                    });
+            } else {
+                for (out_tile, slab_tile) in full_outputs
+                    .chunks_exact_mut(full_out_tile_bytes)
+                    .zip(full_slabs.chunks_exact(full_slab_tile_bytes))
+                {
+                    unsafe {
+                        apply_scheduled_tile(
+                            slab_tile,
+                            SHUFFLE2X_TILE_BYTES,
+                            schedule_stride,
+                            row_ops_ref,
+                            batch_tables_ref,
+                            out_tile,
+                        );
+                    }
+                }
+            }
         }
     };
 
     if tail_bytes > 0 {
         if let Some(slots) = direct_slots {
-            rayon::join(run_full, || unsafe {
+            let mut run_tail = || unsafe {
                 let tail_byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
-                let mut tail_slab =
-                    AlignedShuffleTileSlab([0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
-                let active_tail = &mut tail_slab.0[..batch_len * tail_bytes];
+                let mut tail_slab = AlignedShuffleTileSlab(
+                    [const { std::mem::MaybeUninit::uninit() };
+                        SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
+                );
+                let active_tail = std::slice::from_raw_parts_mut(
+                    tail_slab.0.as_mut_ptr() as *mut u8,
+                    batch_len * tail_bytes,
+                );
                 for (slot_idx, slot_data) in slots.iter().enumerate() {
                     let dst_start = slot_idx * tail_bytes;
                     prepare_shuffle2x_avx2(
@@ -912,33 +1145,39 @@ pub unsafe fn flush_shuffle2x_tile_slots(
                         &mut active_tail[dst_start..dst_start + tail_bytes],
                     );
                 }
-                mul_add_shuffle2x_tile_all_outputs_avx2(
+                apply_scheduled_tile(
                     active_tail,
                     tail_bytes,
-                    batch_len,
-                    SHUFFLE2X_BATCH_CAP,
-                    source_indices,
-                    source_count,
-                    coeffs,
+                    schedule_stride,
+                    row_ops_ref,
                     batch_tables_ref,
                     tail_outputs,
                 );
-            });
+            };
+            if use_parallel {
+                rayon::join(run_full, run_tail);
+            } else {
+                run_full();
+                run_tail();
+            }
         } else {
             let tail_slab = &pre_staged_slab[full_slab_total..SHUFFLE2X_BATCH_CAP * padded_bytes];
-            rayon::join(run_full, || unsafe {
-                mul_add_shuffle2x_tile_all_outputs_avx2(
+            let mut run_tail = || unsafe {
+                apply_scheduled_tile(
                     tail_slab,
                     tail_bytes,
-                    batch_len,
-                    SHUFFLE2X_BATCH_CAP,
-                    source_indices,
-                    source_count,
-                    coeffs,
+                    schedule_stride,
+                    row_ops_ref,
                     batch_tables_ref,
                     tail_outputs,
                 );
-            });
+            };
+            if use_parallel {
+                rayon::join(run_full, run_tail);
+            } else {
+                run_full();
+                run_tail();
+            }
         }
     } else {
         run_full();
@@ -1157,6 +1396,91 @@ mod tests {
                 let mut actual = vec![0u8; len];
                 super::finish_shuffle2x_avx2(&out_prep, &mut actual);
                 assert_eq!(actual, expected, "shuffle2x mismatch for len={len}");
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn shuffle2x_tile_flush_matches_scalar_reference() {
+        if !(is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3")) {
+            return;
+        }
+        let source_count = 7usize;
+        let output_count = 3usize;
+        let coeffs: Vec<u16> = vec![
+            0, 1, 2, 0x0101, 0x8001, 0xDEAD, 0xFFFF, // row 0 (has 0 & 1)
+            1, 1, 1, 1, 1, 1, 1, // row 1 (all ones)
+            0x4321, 0, 0x1234, 7, 0xBEEF, 0, 42, // row 2 (mix with zeros)
+        ];
+        let source_indices: Vec<usize> = vec![0, 1, 3, 5, 6];
+
+        for len in [17usize, 1000, 1024, 2111] {
+            let padded = super::shuffle2x_padded_bytes(len);
+            let inputs: Vec<Vec<u8>> = source_indices
+                .iter()
+                .map(|&s| {
+                    (0..len)
+                        .map(|i| ((i * 31 + s * 17 + 3) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+            let slot_refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+
+            let mut output_tiles = vec![0u8; output_count * padded];
+            let mut batch_tables =
+                vec![super::Shuffle2xTable::zeroed(); output_count * super::SHUFFLE2X_BATCH_CAP];
+
+            unsafe {
+                super::flush_shuffle2x_tile_slots(
+                    &mut batch_tables,
+                    &coeffs,
+                    source_count,
+                    output_count,
+                    &source_indices,
+                    len,
+                    &mut output_tiles,
+                    Some(&slot_refs),
+                    &[],
+                );
+            }
+
+            let full_tiles = padded / super::SHUFFLE2X_TILE_BYTES;
+            let tail_bytes = padded % super::SHUFFLE2X_TILE_BYTES;
+            for out_idx in 0..output_count {
+                let mut expected = vec![0u8; len];
+                for (&src_idx, &slot) in source_indices.iter().zip(slot_refs.iter()) {
+                    let tbl = build_split_mul_table(Galois16::new(
+                        coeffs[out_idx * source_count + src_idx],
+                    ));
+                    process_slice_multiply_add(slot, &mut expected, &tbl);
+                }
+
+                let mut actual = vec![0u8; len];
+                for tile_idx in 0..full_tiles {
+                    let src_start = tile_idx * output_count * super::SHUFFLE2X_TILE_BYTES
+                        + out_idx * super::SHUFFLE2X_TILE_BYTES;
+                    let byte_start = tile_idx * super::SHUFFLE2X_TILE_BYTES;
+                    let byte_end = (byte_start + super::SHUFFLE2X_TILE_BYTES).min(len);
+                    unsafe {
+                        super::finish_shuffle2x_avx2(
+                            &output_tiles[src_start..src_start + super::SHUFFLE2X_TILE_BYTES],
+                            &mut actual[byte_start..byte_end],
+                        );
+                    }
+                }
+                if tail_bytes > 0 {
+                    let src_start =
+                        full_tiles * output_count * super::SHUFFLE2X_TILE_BYTES + out_idx * tail_bytes;
+                    let byte_start = full_tiles * super::SHUFFLE2X_TILE_BYTES;
+                    unsafe {
+                        super::finish_shuffle2x_avx2(
+                            &output_tiles[src_start..src_start + tail_bytes],
+                            &mut actual[byte_start..len],
+                        );
+                    }
+                }
+                assert_eq!(actual, expected, "flush mismatch len={len}, out={out_idx}");
             }
         }
     }
