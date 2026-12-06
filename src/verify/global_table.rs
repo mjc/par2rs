@@ -99,15 +99,6 @@ pub(crate) struct FileBlockRef {
     pub has_duplicates: bool,
 }
 
-/// Global block verification table
-///
-/// This table provides fast lookup of blocks by their checksums, similar to
-/// par2cmdline's VerificationHashTable. It supports:
-/// - O(1) sequential expected-block lookup per file
-/// - O(1) lookup by CRC32 for initial filtering
-/// - Full MD5 verification for confirmed matches
-/// - Handling of duplicate blocks (same content in multiple locations)
-/// - Efficient iteration over all blocks
 /// Size in `u64` words of the L1d-resident CRC32 prefilter bitmap (65,536 bits = 8 KiB).
 const CRC_FILTER_WORDS: usize = 1024;
 
@@ -118,6 +109,15 @@ fn crc_filter_slot(crc32: Crc32Value) -> (usize, u64) {
     (idx >> 6, 1u64 << (idx & 63))
 }
 
+/// Global block verification table
+///
+/// This table provides fast lookup of blocks by their checksums, similar to
+/// par2cmdline's VerificationHashTable. It supports:
+/// - O(1) sequential expected-block lookup per file
+/// - O(1) lookup by CRC32 for initial filtering
+/// - Full MD5 verification for confirmed matches
+/// - Handling of duplicate blocks (same content in multiple locations)
+/// - Efficient iteration over all blocks
 pub struct GlobalBlockTable {
     /// L1d-resident 64 Kbit direct-indexed CRC32 prefilter to reject non-matching
     /// rolling-CRC bytes without probing `crc_table`.

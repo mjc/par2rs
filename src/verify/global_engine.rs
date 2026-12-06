@@ -168,6 +168,7 @@ enum BatchedSegmentExit {
     Mismatch {
         initial_crc: Crc32Value,
         at_eof: bool,
+        io_error: bool,
     },
 }
 
@@ -203,9 +204,9 @@ fn hash_aligned_blocks_mb_into(
     let process_chunk = |out_chunk: &mut [(Md5Hash, Crc32Value)], data_chunk: &[u8]| {
         let count = out_chunk.len();
         let mut slices = [&[][..]; 16];
-        for i in 0..count {
+        for (i, slot) in slices[..count].iter_mut().enumerate() {
             let start = i * block_size;
-            slices[i] = &data_chunk[start..start + block_size];
+            *slot = &data_chunk[start..start + block_size];
         }
         crate::checksum::md5mb::hash_many_equal_len_md5_and_crc(&slices[..count], out_chunk);
     };
@@ -301,6 +302,7 @@ fn should_use_batched_phase1(
 
 #[inline]
 fn parallel_batch_blocks(block_size: usize) -> usize {
+    let block_size = block_size.max(1);
     let lanes = crate::checksum::md5mb::active_md5_lanes();
     if lanes >= 8 {
         let max_by_bytes = SIMD_BATCH_MAX_BYTES / block_size;
@@ -979,6 +981,7 @@ impl GlobalVerificationEngine {
         let mut file_hasher: Option<Phase2FileHasher> = None;
         let mut aligned_complete = true;
         let mut at_eof = false;
+        let mut phase2_io_error = false;
         let mut phase2_initial_crc: Option<Crc32Value> = None;
         let mut buffer = ScanBuffer::with_capacity(0);
         let mut state = ScannerState::new(0);
@@ -1050,9 +1053,11 @@ impl GlobalVerificationEngine {
                 BatchedSegmentExit::Mismatch {
                     initial_crc,
                     at_eof: mismatch_eof,
+                    io_error,
                 } => {
                     phase2_initial_crc = Some(initial_crc);
                     at_eof = mismatch_eof;
+                    phase2_io_error = io_error;
                     aligned_complete = false;
                 }
             }
@@ -1362,6 +1367,9 @@ impl GlobalVerificationEngine {
 
                     // Refill the buffer when buffer position reaches block_size
                     if state.buffer_position.as_usize() >= block_size_usize {
+                        if phase2_io_error {
+                            break;
+                        }
                         let preserved_crc = state.rolling_crc;
                         match Self::slide_buffer_window_with_hasher(
                             &mut file,
@@ -1441,9 +1449,11 @@ impl GlobalVerificationEngine {
                             BatchedSegmentExit::Mismatch {
                                 initial_crc,
                                 at_eof: mismatch_eof,
+                                io_error,
                             } => {
                                 state.set_rolling_crc(Some(initial_crc));
                                 at_eof = mismatch_eof;
+                                phase2_io_error = io_error;
                                 consecutive_matches = 0;
                                 consecutive_non_matches = 0;
                                 continue;
@@ -1803,6 +1813,7 @@ impl GlobalVerificationEngine {
                 return BatchedSegmentExit::Mismatch {
                     initial_crc: block_hashes[mismatch_i].1,
                     at_eof: hit_eof,
+                    io_error: !io_ok,
                 };
             }
 
@@ -5742,10 +5753,7 @@ mod tests {
                     self.pos += n;
                     return Ok(n);
                 }
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "simulated read error",
-                ))
+                Err(std::io::Error::other("simulated read error"))
             }
         }
 

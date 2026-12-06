@@ -28,11 +28,14 @@ pub fn active_md5_lanes() -> usize {
         }
         2
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         8
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little")
+    )))]
     {
         2
     }
@@ -75,7 +78,7 @@ pub fn compress_many_blocks(states: &mut [[u32; 4]], blocks: &[&[[u8; 64]]], cou
         }
     }
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         let has_sha3 = std::arch::is_aarch64_feature_detected!("sha3");
         while offset + 8 <= total {
@@ -128,12 +131,13 @@ pub fn update_many_equal_len(states: &mut [Md5State], slices: &[&[u8]]) {
     }
 
     let len = slices[0].len();
-    if len == 0 {
+    let all_same_len = slices.iter().all(|s| s.len() == len);
+    if all_same_len && len == 0 {
         return;
     }
 
     let buf_len = states[0].buf_len;
-    let uniform = slices.iter().all(|s| s.len() == len)
+    let uniform = all_same_len
         && states.iter().all(|st| st.buf_len == buf_len)
         && n >= 4
         && (buf_len + len) >= 64;
@@ -216,7 +220,10 @@ pub fn hash_many_equal_len(slices: &[&[u8]], out: &mut [[u8; 16]]) {
     }
 
     let len = slices[0].len();
-    debug_assert!(slices.iter().all(|s| s.len() == len));
+    assert!(
+        slices.iter().all(|s| s.len() == len),
+        "hash_many_equal_len requires all input slices to have equal length"
+    );
 
     let full_blocks = len / 64;
     let tail_off = full_blocks * 64;
@@ -269,7 +276,10 @@ pub fn hash_many_equal_len_md5_and_crc(slices: &[&[u8]], out: &mut [(Md5Hash, Cr
     }
 
     let len = slices[0].len();
-    debug_assert!(slices.iter().all(|s| s.len() == len));
+    assert!(
+        slices.iter().all(|s| s.len() == len),
+        "hash_many_equal_len_md5_and_crc requires all input slices to have equal length"
+    );
 
     let full_blocks = len / 64;
     let tail_off = full_blocks * 64;
@@ -342,6 +352,10 @@ fn state_to_bytes(state: &[u32; 4]) -> [u8; 16] {
 // x86_64 AVX-512F 16-way MD5
 // ============================================================================
 
+/// Compress `count` 64-byte MD5 blocks across 16 streams using AVX-512F.
+///
+/// # Safety
+/// Requires AVX-512F CPU support. Every slice in `blocks` must contain at least `count` blocks.
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 #[target_feature(enable = "avx512f")]
@@ -352,7 +366,8 @@ pub unsafe fn compress_16x_blocks_avx512(
 ) {
     use std::arch::x86_64::*;
 
-    #[inline(always)]
+    #[target_feature(enable = "avx512f")]
+    #[inline]
     unsafe fn load_state_lanes(states: &[[u32; 4]; 16]) -> (__m512i, __m512i, __m512i, __m512i) {
         let mut a = [0i32; 16];
         let mut b = [0i32; 16];
@@ -372,7 +387,8 @@ pub unsafe fn compress_16x_blocks_avx512(
         )
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx512f")]
+    #[inline]
     unsafe fn store_state_lanes(
         states: &mut [[u32; 4]; 16],
         va: __m512i,
@@ -393,7 +409,8 @@ pub unsafe fn compress_16x_blocks_avx512(
         }
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx512f")]
+    #[inline]
     unsafe fn transpose_16x16_u32(r: [__m512i; 16]) -> [__m512i; 16] {
         // Stage 1: interleave 32-bit pairs within 128-bit lanes
         let t0 = _mm512_unpacklo_epi32(r[0], r[1]);
@@ -470,9 +487,24 @@ pub unsafe fn compress_16x_blocks_avx512(
     let (mut ha, mut hb, mut hc, mut hd) = load_state_lanes(states);
 
     for blk_idx in 0..count {
-        let rows: [__m512i; 16] = std::array::from_fn(|i| {
-            _mm512_loadu_si512(blocks[i].get_unchecked(blk_idx).as_ptr() as *const __m512i)
-        });
+        let rows: [__m512i; 16] = [
+            _mm512_loadu_si512(blocks[0].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[1].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[2].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[3].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[4].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[5].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[6].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[7].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[8].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[9].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[10].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[11].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[12].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[13].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[14].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+            _mm512_loadu_si512(blocks[15].get_unchecked(blk_idx).as_ptr() as *const __m512i),
+        ];
         let w = transpose_16x16_u32(rows);
 
         let mut a = ha;
@@ -565,6 +597,10 @@ pub unsafe fn compress_16x_blocks_avx512(
 // x86_64 AVX2 8-way MD5
 // ============================================================================
 
+/// Compress `count` 64-byte MD5 blocks across 8 streams using AVX2.
+///
+/// # Safety
+/// Requires AVX2 CPU support. Every slice in `blocks` must contain at least `count` blocks.
 #[cfg(target_arch = "x86_64")]
 #[doc(hidden)]
 #[target_feature(enable = "avx2")]
@@ -575,7 +611,8 @@ pub unsafe fn compress_8x_blocks_avx2(
 ) {
     use std::arch::x86_64::*;
 
-    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn load_state_lanes(states: &[[u32; 4]; 8]) -> (__m256i, __m256i, __m256i, __m256i) {
         let mut a = [0i32; 8];
         let mut b = [0i32; 8];
@@ -595,7 +632,8 @@ pub unsafe fn compress_8x_blocks_avx2(
         )
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn store_state_lanes(
         states: &mut [[u32; 4]; 8],
         va: __m256i,
@@ -616,7 +654,8 @@ pub unsafe fn compress_8x_blocks_avx2(
         }
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn transpose_8x8_u32(r: [__m256i; 8]) -> [__m256i; 8] {
         let t0 = _mm256_unpacklo_epi32(r[0], r[1]);
         let t1 = _mm256_unpackhi_epi32(r[0], r[1]);
@@ -648,7 +687,8 @@ pub unsafe fn compress_8x_blocks_avx2(
         ]
     }
 
-    #[inline(always)]
+    #[target_feature(enable = "avx2")]
+    #[inline]
     unsafe fn rotl256<const S: i32, const RS: i32>(x: __m256i) -> __m256i {
         _mm256_or_si256(_mm256_slli_epi32::<S>(x), _mm256_srli_epi32::<RS>(x))
     }
@@ -705,12 +745,26 @@ pub unsafe fn compress_8x_blocks_avx2(
     let (mut ha, mut hb, mut hc, mut hd) = load_state_lanes(states);
 
     for blk_idx in 0..count {
-        let lo_rows: [__m256i; 8] = std::array::from_fn(|i| {
-            _mm256_loadu_si256(blocks[i].get_unchecked(blk_idx).as_ptr() as *const __m256i)
-        });
-        let hi_rows: [__m256i; 8] = std::array::from_fn(|i| {
-            _mm256_loadu_si256(blocks[i].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i)
-        });
+        let lo_rows: [__m256i; 8] = [
+            _mm256_loadu_si256(blocks[0].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[1].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[2].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[3].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[4].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[5].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[6].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+            _mm256_loadu_si256(blocks[7].get_unchecked(blk_idx).as_ptr() as *const __m256i),
+        ];
+        let hi_rows: [__m256i; 8] = [
+            _mm256_loadu_si256(blocks[0].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[1].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[2].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[3].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[4].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[5].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[6].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+            _mm256_loadu_si256(blocks[7].get_unchecked(blk_idx).as_ptr().add(32) as *const __m256i),
+        ];
         let w_lo = transpose_8x8_u32(lo_rows);
         let w_hi = transpose_8x8_u32(hi_rows);
         let w = [
@@ -804,7 +858,7 @@ pub unsafe fn compress_8x_blocks_avx2(
 // aarch64 NEON 4-way and 2x4 (8-way interleaved) MD5
 // ============================================================================
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 mod neon {
     use std::arch::aarch64::*;
 
@@ -1183,7 +1237,7 @@ mod neon {
     define_neon_8x!(compress_8x_blocks_neon_sha3, h_neon_sha3, #[target_feature(enable = "sha3")]);
 }
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
 use neon::{
     compress_4x_blocks_neon, compress_4x_blocks_neon_sha3, compress_8x_blocks_neon,
     compress_8x_blocks_neon_sha3,
@@ -1306,6 +1360,16 @@ mod tests {
             let refs16: [&[[u8; 64]]; 16] = std::array::from_fn(|i| blocks_owned[i].as_slice());
             unsafe { compress_16x_blocks_avx512(&mut got16, refs16, 5) };
             assert_eq!(got16, expected);
+        }
+    }
+
+    #[test]
+    fn update_many_equal_len_handles_leading_empty_slice_with_non_empty_peers() {
+        let mut states = [Md5State::new(), Md5State::new(), Md5State::new()];
+        let slices: [&[u8]; 3] = [&[], b"hello world", b"par2rs multi-buffer"];
+        update_many_equal_len(&mut states, &slices);
+        for (st, &sl) in states.into_iter().zip(slices.iter()) {
+            assert_eq!(st.finalize_bytes(), compute_md5_bytes(sl));
         }
     }
 }

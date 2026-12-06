@@ -1394,13 +1394,17 @@ fn chunked_reconstruction_chunk_size(
     requested_chunk_size: usize,
 ) -> usize {
     const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
-    let seq_slots = num_missing.saturating_mul(2).saturating_add(25);
+    let active_batch = active_recon_batch_capacity();
+    let seq_slots = num_missing
+        .saturating_mul(2)
+        .saturating_add(active_batch.max(16))
+        .saturating_add(9);
     let seq_budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / seq_slots) & !63).max(4096);
     let seq_chunk_size = requested_chunk_size.min(seq_budget_chunk_size);
     if slice_size.min(seq_chunk_size) <= BATCHED_RECON_MAX_CHUNK_BYTES {
         let batch_slots = num_missing
             .saturating_mul(2)
-            .saturating_add(active_recon_batch_capacity().saturating_mul(2));
+            .saturating_add(active_batch.saturating_mul(2));
         let batch_budget_chunk_size =
             ((MAX_RECONSTRUCT_WORKING_BYTES / batch_slots) & !63).max(4096);
         requested_chunk_size.min(batch_budget_chunk_size)
@@ -3732,10 +3736,19 @@ mod tests {
     #[test]
     fn chunked_reconstruction_budget_preserves_sequential_one_pass() {
         let six_mib = 6 * 1024 * 1024;
-        assert_eq!(
-            chunked_reconstruction_chunk_size(six_mib, 1, six_mib),
-            six_mib
-        );
+        let active_batch = active_recon_batch_capacity();
+        let chosen_6m = chunked_reconstruction_chunk_size(six_mib, 1, six_mib);
+        if active_batch <= 16 {
+            assert_eq!(chosen_6m, six_mib);
+        } else {
+            // Wide batches (e.g. 64-slot GFNI) stay within the 256 MiB working budget.
+            assert!(chosen_6m * (2 + active_batch) <= 256 * 1024 * 1024);
+        }
+
+        // Large single-missing slices must stay within the 256 MiB working budget on all backends.
+        let nine_mib = 9 * 1024 * 1024;
+        let chosen_9m = chunked_reconstruction_chunk_size(nine_mib, 1, nine_mib);
+        assert!(chosen_9m * (2 + active_batch) <= 256 * 1024 * 1024);
 
         // When slice/chunk size stays within the batched threshold, double-buffer slots apply.
         let thirty_two_mib = 32 * 1024 * 1024;

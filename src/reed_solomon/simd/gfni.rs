@@ -3,7 +3,7 @@
 //! Uses `VGF2P8AFFINEQB` (`_mm512_gf2p8affine_epi64_epi8`) to evaluate each
 //! 16-bit finite-field multiply as four 8x8 GF(2) affine maps over 64-byte
 //! `(lo, hi)` planes packed via `VPACKUSWB`, with zero nibble extraction and
-//! 3-input `VPTERNLOGD` (`0x96`) accumulation across 1 KiB L1d-resident tiles.
+//! 3-input `VPTERNLOGD` (`0x96`) accumulation across 256-byte L1d-resident tiles.
 
 #[cfg(target_arch = "x86_64")]
 use std::arch::x86_64::*;
@@ -514,7 +514,7 @@ pub unsafe fn finish_gfni_output_tiles_avx512(
 
 /// Build `GfniTable` rows and accumulate one batch into tiled outputs.
 ///
-/// When `direct_slots` is `Some(slots)`, transforms each 1 KiB tile lazily into a
+/// When `direct_slots` is `Some(slots)`, transforms each 256-byte tile lazily into a
 /// 16 KiB L1d-resident slab inside the parallel tile loop.
 ///
 /// # Safety
@@ -768,7 +768,7 @@ mod tests {
                 }
             }
 
-            // Direct-slots path (batch 0: 16 slots, batch 1: 4 slots).
+            // Direct-slots path (batch 0: 64 slots, batch 1: 64 slots, batch 2: 4 slots).
             let mut output_tiles = vec![0u8; output_count * padded_bytes];
             let mut batch_tables = vec![GfniTable::zeroed(); output_count * GFNI_BATCH_CAP];
             for start in (0..source_count).step_by(GFNI_BATCH_CAP) {

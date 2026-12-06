@@ -1,7 +1,7 @@
 //! Gungraun (Valgrind/Callgrind) deterministic instruction & cache microbenchmarks.
 //!
-//! Linux-only runner (`gungraun-runner 0.19.4` + `valgrind`). Run on Linux (e.g. `tali`):
-//!   PATH="$HOME/.cargo/bin:$PATH" cargo bench --bench gungraun_hotspots
+//! Linux-only runner (`gungraun-runner 0.19.4` + `valgrind`). Run on Linux:
+//!   cargo bench --bench gungraun_hotspots
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
@@ -67,11 +67,15 @@ fn bench_md5_current_2x(blocks: Vec<Vec<u8>>) -> [u8; 16] {
 #[bench::batch_16x16k(args = [16, 16 * 1024], setup = setup_md5_blocks)]
 fn bench_md5_md5mb(blocks: Vec<Vec<u8>>) -> [u8; 16] {
     use par2rs::checksum::md5mb::hash_many_equal_len;
-    let refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
-    let mut out = vec![[0u8; 16]; blocks.len()];
-    hash_many_equal_len(black_box(&refs), &mut out);
+    let count = blocks.len().min(16);
+    let mut refs = [&[][..]; 16];
+    for (dst, src) in refs[..count].iter_mut().zip(blocks.iter()) {
+        *dst = src.as_slice();
+    }
+    let mut out = [[0u8; 16]; 16];
+    hash_many_equal_len(black_box(&refs[..count]), &mut out[..count]);
     let mut acc = [0u8; 16];
-    for d in &out {
+    for d in &out[..count] {
         for i in 0..16 {
             acc[i] ^= d[i];
         }
