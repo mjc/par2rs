@@ -660,9 +660,15 @@ pub unsafe fn flush_gfni_tile_slots(
                 let hi3 = _mm512_srli_epi16::<8>(v3);
 
                 _mm512_storeu_si512(lo_ptr as *mut __m512i, _mm512_packus_epi16(lo0, lo1));
-                _mm512_storeu_si512(lo_ptr.add(64) as *mut __m512i, _mm512_packus_epi16(lo2, lo3));
+                _mm512_storeu_si512(
+                    lo_ptr.add(64) as *mut __m512i,
+                    _mm512_packus_epi16(lo2, lo3),
+                );
                 _mm512_storeu_si512(hi_ptr as *mut __m512i, _mm512_packus_epi16(hi0, hi1));
-                _mm512_storeu_si512(hi_ptr.add(64) as *mut __m512i, _mm512_packus_epi16(hi2, hi3));
+                _mm512_storeu_si512(
+                    hi_ptr.add(64) as *mut __m512i,
+                    _mm512_packus_epi16(hi2, hi3),
+                );
             }
         } else {
             for (slot_idx, slot_data) in slots.iter().enumerate() {
@@ -674,8 +680,7 @@ pub unsafe fn flush_gfni_tile_slots(
             }
         }
 
-        let initialized_slab =
-            std::slice::from_raw_parts(slab_base, batch_len * GFNI_TILE_BYTES);
+        let initialized_slab = std::slice::from_raw_parts(slab_base, batch_len * GFNI_TILE_BYTES);
         mul_add_gfni_full_tile_all_outputs_avx512(
             initialized_slab,
             batch_len,

@@ -12,8 +12,7 @@ use std::sync::OnceLock;
 
 use rayon::prelude::*;
 
-#[cfg(target_arch = "aarch64")]
-use super::simd::neon::process_slice_multiply_add_coeff_neon;
+use super::galois::{Galois16, GaloisTable};
 #[cfg(not(target_arch = "aarch64"))]
 use super::simd::common::process_slice_multiply_add_coeff_scalar;
 use super::simd::common::process_slice_xor;
@@ -21,11 +20,12 @@ use super::simd::common::process_slice_xor;
 use super::simd::gfni::{
     finish_gfni_avx512, is_gfni_avx512_supported, prepare_gfni_avx512, GfniTable, GFNI_PAIR_BYTES,
 };
+#[cfg(target_arch = "aarch64")]
+use super::simd::neon::process_slice_multiply_add_coeff_neon;
 #[cfg(target_arch = "x86_64")]
 use super::simd::pshufb::{
     finish_shuffle2x_avx2, mul_add_shuffle2x_avx2_x1, prepare_shuffle2x_avx2, Shuffle2xTable,
 };
-use super::galois::{Galois16, GaloisTable};
 
 const GF_LIMIT: usize = 65535;
 const STRIP_BYTES: usize = 8192;
@@ -301,8 +301,14 @@ unsafe fn lch_butterfly_fwd_gfni(left: &mut [u8], right: &mut [u8], twiddle: u16
         );
         _mm512_storeu_si512(l_lo.add(off) as *mut __m512i, nl_lo);
         _mm512_storeu_si512(l_hi.add(off) as *mut __m512i, nl_hi);
-        _mm512_storeu_si512(r_lo.add(off) as *mut __m512i, _mm512_xor_si512(rv_lo, nl_lo));
-        _mm512_storeu_si512(r_hi.add(off) as *mut __m512i, _mm512_xor_si512(rv_hi, nl_hi));
+        _mm512_storeu_si512(
+            r_lo.add(off) as *mut __m512i,
+            _mm512_xor_si512(rv_lo, nl_lo),
+        );
+        _mm512_storeu_si512(
+            r_hi.add(off) as *mut __m512i,
+            _mm512_xor_si512(rv_hi, nl_hi),
+        );
         off += 64;
     }
 }
@@ -439,6 +445,7 @@ fn gf_pow_log(table: &GaloisTable, base: u16, exp: u32) -> u16 {
 /// Cantor basis and CRT tables for GF(2^16) (`0x1100B`), built once per process.
 struct TransformTables {
     /// Cantor basis elements `v_0..v_15` where `v_0 = 1` and `v_i^2 + v_i = v_{i-1}`.
+    #[cfg_attr(not(test), allow(dead_code))]
     cantor_basis: [u16; 16],
     /// Evaluation points `omega[i] = sum_{b} bit_b(i) * v_b` for `i < 512`.
     omega: [u16; 512],
@@ -641,6 +648,7 @@ fn scalar_lch_forward(data: &mut [u16], omega: &[u16], table: &GaloisTable) {
     }
 }
 
+#[cfg(test)]
 fn scalar_lch_inverse(data: &mut [u16], omega: &[u16], table: &GaloisTable) {
     let n = data.len();
     debug_assert!(n.is_power_of_two());
@@ -850,20 +858,14 @@ fn band_poly_mul_scalar_acc(
     let a0_len = a_len.min(half);
     let a1_len = a_len.saturating_sub(half);
     let b0 = &b_scalar[..b_len.min(half)];
-    let b1 = if b_len > half { &b_scalar[half..b_len] } else { &[] };
+    let b1 = if b_len > half {
+        &b_scalar[half..b_len]
+    } else {
+        &[]
+    };
 
     band_poly_mul_scalar_acc(
-        a,
-        a_start,
-        a0_len,
-        b0,
-        dst,
-        dst_start,
-        dst_limit,
-        scratch,
-        tables,
-        ops,
-        gf_table,
+        a, a_start, a0_len, b0, dst, dst_start, dst_limit, scratch, tables, ops, gf_table,
     );
     if a1_len > 0 && dst_limit > half {
         band_poly_mul_scalar_acc(
@@ -989,7 +991,8 @@ fn precompute_power_sum(active_bases: &[u16], first_exp: u16, m: usize) -> Power
                 break;
             }
             let (_, left_den) = stack.pop().expect("non-empty stack");
-            let merged_den = scalar_poly_mul_trunc(&dens[left_den], &dens[cur_den], m + 1, gf_table);
+            let merged_den =
+                scalar_poly_mul_trunc(&dens[left_den], &dens[cur_den], m + 1, gf_table);
             let out_den = dens.len();
             let step = ScalarTreeStep {
                 left_len: left_den,
@@ -1028,28 +1031,33 @@ fn precompute_power_sum(active_bases: &[u16], first_exp: u16, m: usize) -> Power
 }
 
 #[inline]
-fn est_poly_mul_cost(deg: usize) -> usize {
-    if deg <= 1 {
+fn est_poly_mul_cost(term_len: usize) -> usize {
+    if term_len <= 1 {
         1
-    } else if deg < 16 {
-        deg * deg
+    } else if term_len < 16 {
+        term_len * term_len
     } else {
-        let n = (2 * deg).next_power_of_two().min(512);
-        let log_n = n.trailing_zeros() as usize;
-        n * (log_n + 1)
+        let prod = (2 * term_len - 1).next_power_of_two();
+        if prod <= 512 {
+            let log_n = prod.trailing_zeros() as usize;
+            prod * (log_n + 1)
+        } else {
+            // Karatsuba split over 512-point tiles scales ~ 3^k * 5120
+            let chunks = term_len.div_ceil(256);
+            chunks * chunks * 5120
+        }
     }
 }
 
 fn est_power_sum_tree_folds(source_count: usize, out_count: usize) -> usize {
     let mut total = source_count;
     let mut nodes = source_count;
-    let mut deg = 1usize;
+    let mut term_len = 1usize;
     while nodes > 1 {
         let pairs = nodes / 2;
-        let out_deg = (deg * 2).min(out_count);
-        total += pairs * 2 * est_poly_mul_cost(out_deg.min(deg * 2));
+        total += pairs * 2 * est_poly_mul_cost(term_len);
         nodes = nodes.div_ceil(2);
-        deg = out_deg;
+        term_len = (term_len * 2).min(out_count);
     }
     total + est_poly_mul_cost(out_count)
 }
@@ -1099,9 +1107,7 @@ pub(crate) fn choose_eval_plan(source_count: usize, exponents: &[u16]) -> EvalPl
     }
 
     let dense_cost = source_count.saturating_mul(m);
-    let is_contiguous = exponents
-        .windows(2)
-        .all(|w| w[1] == w[0].wrapping_add(1))
+    let is_contiguous = exponents.windows(2).all(|w| w[1] == w[0].wrapping_add(1))
         && (exponents[0] as usize + m) <= 65535;
 
     let tree_cost = if is_contiguous {
@@ -1313,7 +1319,10 @@ fn eval_strip_power_sum_tree(
     for (idx, src_slice) in input_slices.iter().enumerate() {
         let mut leaf_band = BandMatrix::new(1, band_padded);
         if pre.leaf_scales.is_empty() {
-            ops.prepare_band(&src_slice[strip_off..strip_off + strip_len], leaf_band.row_mut(0));
+            ops.prepare_band(
+                &src_slice[strip_off..strip_off + strip_len],
+                leaf_band.row_mut(0),
+            );
         } else {
             ops.prepare_band(&src_slice[strip_off..strip_off + strip_len], &mut tmp_in);
             ops.mul_add(&tmp_in, pre.leaf_scales[idx], leaf_band.row_mut(0));
@@ -1321,13 +1330,14 @@ fn eval_strip_power_sum_tree(
         let _ = pre.active_bases[idx];
         let mut cur_num = leaf_band;
         let mut cur_level = 0usize;
-        let mut cur_den_idx = if step_cursor < pre.merge_steps.len() && pre.merge_steps[step_cursor].0 == idx {
-            pre.merge_steps[step_cursor].2.right_len
-        } else if let Some((_, _r, _)) = pre.final_pairs.first() {
-            idx
-        } else {
-            0
-        };
+        let mut cur_den_idx =
+            if step_cursor < pre.merge_steps.len() && pre.merge_steps[step_cursor].0 == idx {
+                pre.merge_steps[step_cursor].2.right_len
+            } else if let Some((_, _r, _)) = pre.final_pairs.first() {
+                idx
+            } else {
+                0
+            };
         let _ = cur_den_idx;
 
         while step_cursor < pre.merge_steps.len() && pre.merge_steps[step_cursor].0 == idx {
@@ -1882,7 +1892,10 @@ impl TransformSyndromeAcc {
         let ops = BandSimd::detect();
         let gf_table = Galois16::table();
         let m = exponents.len();
-        let active_bases: Vec<u16> = valid_available.iter().map(|&idx| base_values[idx]).collect();
+        let active_bases: Vec<u16> = valid_available
+            .iter()
+            .map(|&idx| base_values[idx])
+            .collect();
 
         // When M is large or memory budget for tree stack exceeds ~96 MiB at >= 32 KiB chunks,
         // prefer streaming CRT buckets whose working buffer is independent of N and M.
@@ -1925,9 +1938,14 @@ impl TransformSyndromeAcc {
         }
 
         let pre = CrtPrecompute::new(&active_bases, exponents, gf_table);
-        let slots_needed = if pre.prefer_u_outer { 257usize } else { 255usize };
+        let slots_needed = if pre.prefer_u_outer {
+            257usize
+        } else {
+            255usize
+        };
         let budget = 64 * 1024 * 1024usize;
-        let max_crt_chunk = ((budget / (slots_needed + m).max(1)) / STRIP_BYTES).max(4) * STRIP_BYTES;
+        let max_crt_chunk =
+            ((budget / (slots_needed + m).max(1)) / STRIP_BYTES).max(4) * STRIP_BYTES;
         let chosen = requested_chunk_size
             .min(max_crt_chunk)
             .min(slice_size.max(1))
@@ -2008,7 +2026,8 @@ impl TransformSyndromeAcc {
                 *pushed_leaves = 0;
 
                 let batch_cap = 64usize.min(valid_available.len().max(1));
-                let mut read_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; chunk_len]).collect();
+                let mut read_bufs: Vec<Vec<u8>> =
+                    (0..batch_cap).map(|_| vec![0u8; chunk_len]).collect();
                 let mut reqs: Vec<(usize, usize)> = Vec::with_capacity(batch_cap);
                 let mut cursor = 0usize;
 
@@ -2018,8 +2037,10 @@ impl TransformSyndromeAcc {
                     for &global_idx in &valid_available[cursor..cursor + take] {
                         reqs.push((global_idx, chunk_offset));
                     }
-                    let mut dst_refs: Vec<&mut [u8]> =
-                        read_bufs[..take].iter_mut().map(|v| v.as_mut_slice()).collect();
+                    let mut dst_refs: Vec<&mut [u8]> = read_bufs[..take]
+                        .iter_mut()
+                        .map(|v| v.as_mut_slice())
+                        .collect();
                     let valid_counts = input_provider
                         .read_chunks_into(&reqs, &mut dst_refs)
                         .map_err(|e| format!("Failed to read input chunk batch: {e}"))?;
@@ -2039,68 +2060,74 @@ impl TransformSyndromeAcc {
                         {
                             merge_count += 1;
                         }
-                        let step_slice = &pre.merge_steps[*steps_cursor..*steps_cursor + merge_count];
+                        let step_slice =
+                            &pre.merge_steps[*steps_cursor..*steps_cursor + merge_count];
                         *steps_cursor += merge_count;
 
-                        let process_strip = |(strip_idx, stack): (usize, &mut Vec<(usize, BandMatrix)>)| {
-                            let strip_off = strip_idx * STRIP_BYTES;
-                            let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
-                            let band_padded = ops.padded_bytes(strip_len);
-                            let mut scratch = BandMatrix::new(0, band_padded);
-                            let mut tmp_in = vec![0u8; band_padded];
-                            let mut cur_num = BandMatrix::new(1, band_padded);
-                            if pre.leaf_scales.is_empty() {
-                                ops.prepare_band(
-                                    &slot_data[strip_off..strip_off + strip_len],
-                                    cur_num.row_mut(0),
-                                );
-                            } else {
-                                ops.prepare_band(
-                                    &slot_data[strip_off..strip_off + strip_len],
-                                    &mut tmp_in,
-                                );
-                                ops.mul_add(&tmp_in, pre.leaf_scales[global_leaf_idx], cur_num.row_mut(0));
-                            }
-                            let mut cur_level = 0usize;
-                            for (_, _, step) in step_slice {
-                                let (_, left_num) = stack.pop().expect("left node");
-                                let l_den = &pre.dens[step.left_len];
-                                let r_den = &pre.dens[step.right_len];
-                                let num_len = (left_num.rows() + r_den.len() - 1)
-                                    .max(cur_num.rows() + l_den.len() - 1)
-                                    .min(m);
-                                let mut merged = BandMatrix::new(num_len, band_padded);
-                                band_poly_mul_scalar_acc(
-                                    &left_num,
-                                    0,
-                                    left_num.rows(),
-                                    r_den,
-                                    &mut merged,
-                                    0,
-                                    num_len,
-                                    &mut scratch,
-                                    tables,
-                                    ops,
-                                    gf_table,
-                                );
-                                band_poly_mul_scalar_acc(
-                                    &cur_num,
-                                    0,
-                                    cur_num.rows(),
-                                    l_den,
-                                    &mut merged,
-                                    0,
-                                    num_len,
-                                    &mut scratch,
-                                    tables,
-                                    ops,
-                                    gf_table,
-                                );
-                                cur_num = merged;
-                                cur_level += 1;
-                            }
-                            stack.push((cur_level, cur_num));
-                        };
+                        let process_strip =
+                            |(strip_idx, stack): (usize, &mut Vec<(usize, BandMatrix)>)| {
+                                let strip_off = strip_idx * STRIP_BYTES;
+                                let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
+                                let band_padded = ops.padded_bytes(strip_len);
+                                let mut scratch = BandMatrix::new(0, band_padded);
+                                let mut tmp_in = vec![0u8; band_padded];
+                                let mut cur_num = BandMatrix::new(1, band_padded);
+                                if pre.leaf_scales.is_empty() {
+                                    ops.prepare_band(
+                                        &slot_data[strip_off..strip_off + strip_len],
+                                        cur_num.row_mut(0),
+                                    );
+                                } else {
+                                    ops.prepare_band(
+                                        &slot_data[strip_off..strip_off + strip_len],
+                                        &mut tmp_in,
+                                    );
+                                    ops.mul_add(
+                                        &tmp_in,
+                                        pre.leaf_scales[global_leaf_idx],
+                                        cur_num.row_mut(0),
+                                    );
+                                }
+                                let mut cur_level = 0usize;
+                                for (_, _, step) in step_slice {
+                                    let (_, left_num) = stack.pop().expect("left node");
+                                    let l_den = &pre.dens[step.left_len];
+                                    let r_den = &pre.dens[step.right_len];
+                                    let num_len = (left_num.rows() + r_den.len() - 1)
+                                        .max(cur_num.rows() + l_den.len() - 1)
+                                        .min(m);
+                                    let mut merged = BandMatrix::new(num_len, band_padded);
+                                    band_poly_mul_scalar_acc(
+                                        &left_num,
+                                        0,
+                                        left_num.rows(),
+                                        r_den,
+                                        &mut merged,
+                                        0,
+                                        num_len,
+                                        &mut scratch,
+                                        tables,
+                                        ops,
+                                        gf_table,
+                                    );
+                                    band_poly_mul_scalar_acc(
+                                        &cur_num,
+                                        0,
+                                        cur_num.rows(),
+                                        l_den,
+                                        &mut merged,
+                                        0,
+                                        num_len,
+                                        &mut scratch,
+                                        tables,
+                                        ops,
+                                        gf_table,
+                                    );
+                                    cur_num = merged;
+                                    cur_level += 1;
+                                }
+                                stack.push((cur_level, cur_num));
+                            };
 
                         if num_strips > 1 && rayon::current_num_threads() > 1 {
                             stacks.par_iter_mut().enumerate().for_each(process_strip);
@@ -2174,7 +2201,11 @@ impl TransformSyndromeAcc {
 
                 let strip_results: Vec<Vec<Vec<u8>>> =
                     if num_strips > 1 && rayon::current_num_threads() > 1 {
-                        stacks.par_iter_mut().enumerate().map(finish_strip).collect()
+                        stacks
+                            .par_iter_mut()
+                            .enumerate()
+                            .map(finish_strip)
+                            .collect()
                     } else {
                         stacks.iter_mut().enumerate().map(finish_strip).collect()
                     };
@@ -2187,9 +2218,14 @@ impl TransformSyndromeAcc {
                 }
             }
             SyndromeAccMode::Crt { pre, buckets } => {
-                let inner_cap = if pre.prefer_u_outer { 257usize } else { 255usize };
+                let inner_cap = if pre.prefer_u_outer {
+                    257usize
+                } else {
+                    255usize
+                };
                 let batch_cap = 64usize.min(valid_available.len().max(1));
-                let mut read_bufs: Vec<Vec<u8>> = (0..batch_cap).map(|_| vec![0u8; chunk_len]).collect();
+                let mut read_bufs: Vec<Vec<u8>> =
+                    (0..batch_cap).map(|_| vec![0u8; chunk_len]).collect();
                 let mut reqs: Vec<(usize, usize)> = Vec::with_capacity(batch_cap);
 
                 let mut strip_accs: Vec<BandMatrix> = (0..num_strips)
@@ -2220,8 +2256,10 @@ impl TransformSyndromeAcc {
                         for &(_, src_pos) in &bucket.items[cursor..cursor + take] {
                             reqs.push((valid_available[src_pos], chunk_offset));
                         }
-                        let mut dst_refs: Vec<&mut [u8]> =
-                            read_bufs[..take].iter_mut().map(|v| v.as_mut_slice()).collect();
+                        let mut dst_refs: Vec<&mut [u8]> = read_bufs[..take]
+                            .iter_mut()
+                            .map(|v| v.as_mut_slice())
+                            .collect();
                         let valid_counts = input_provider
                             .read_chunks_into(&reqs, &mut dst_refs)
                             .map_err(|e| format!("Failed to read input chunk batch: {e}"))?;
@@ -2257,7 +2295,10 @@ impl TransformSyndromeAcc {
                     present_inner.sort_unstable();
                     present_inner.dedup();
 
-                    let run_bucket_strip = |(strip_idx, (x_strip, syn_strip)): (usize, (&BandMatrix, &mut BandMatrix))| {
+                    let run_bucket_strip = |(strip_idx, (x_strip, syn_strip)): (
+                        usize,
+                        (&BandMatrix, &mut BandMatrix),
+                    )| {
                         let strip_len = (chunk_len - strip_idx * STRIP_BYTES).min(STRIP_BYTES);
                         let band_padded = ops.padded_bytes(strip_len);
                         let mut scratch = BandMatrix::new(0, band_padded);
@@ -2275,7 +2316,14 @@ impl TransformSyndromeAcc {
                                     }
                                 }
                             } else {
-                                dft_255_crt(x_strip, &present_inner, &mut f_255, &mut dft_tmp, tables, ops);
+                                dft_255_crt(
+                                    x_strip,
+                                    &present_inner,
+                                    &mut f_255,
+                                    &mut dft_tmp,
+                                    tables,
+                                    ops,
+                                );
                             }
                             for (r, &(p, q)) in pre.exp_pq.iter().enumerate() {
                                 let c = tables.omega_257[(v * q) % 257];
@@ -2330,7 +2378,10 @@ impl TransformSyndromeAcc {
                     let strip_off = strip_idx * STRIP_BYTES;
                     let strip_len = (chunk_len - strip_off).min(STRIP_BYTES);
                     for (r, syn) in syndromes.iter_mut().enumerate() {
-                        ops.finish_band(syn_strip.row(r), &mut syn[strip_off..strip_off + strip_len]);
+                        ops.finish_band(
+                            syn_strip.row(r),
+                            &mut syn[strip_off..strip_off + strip_len],
+                        );
                     }
                 }
             }
@@ -2395,11 +2446,15 @@ mod tests {
         let band_padded = ops.padded_bytes(band_len);
 
         let x_raw: Vec<Vec<u8>> = (0..257)
-            .map(|i| (0..band_len).map(|j| ((i * 41 + j * 13 + 7) & 0xFF) as u8).collect())
+            .map(|i| {
+                (0..band_len)
+                    .map(|j| ((i * 41 + j * 13 + 7) & 0xFF) as u8)
+                    .collect()
+            })
             .collect();
         let mut x_prep = BandMatrix::new(257, band_padded);
-        for i in 0..257 {
-            ops.prepare_band(&x_raw[i], x_prep.row_mut(i));
+        for (i, row) in x_raw.iter().enumerate() {
+            ops.prepare_band(row, x_prep.row_mut(i));
         }
         let present_v: Vec<usize> = (0..257).collect();
         let mut y_out = BandMatrix::new(257, band_padded);
@@ -2467,7 +2522,8 @@ mod tests {
         let input_refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
         let source_indices: Vec<usize> = (0..source_count).collect();
 
-        let mut expected: Vec<Vec<u8>> = (0..exponents.len()).map(|_| vec![0u8; slice_len]).collect();
+        let mut expected: Vec<Vec<u8>> =
+            (0..exponents.len()).map(|_| vec![0u8; slice_len]).collect();
         for (out, &exp) in expected.iter_mut().zip(exponents.iter()) {
             for (&base, &src) in base_values.iter().zip(input_refs.iter()) {
                 let coeff = Galois16::new(base).pow(exp);
@@ -2526,5 +2582,190 @@ mod tests {
 
         let exps_large: Vec<u16> = (0..260).map(|i| (i * 7 + 3) as u16).collect();
         verify_transform_against_dense(260, 10_002, &exps_large, EvalPlan::Crt255x257);
+    }
+
+    #[test]
+    fn encoder_and_decoder_differential_across_crossover_and_odd_sizes() {
+        use crate::domain::{Md5Hash, RecoverySetId};
+        use crate::packets::RecoverySlicePacket;
+        use crate::reed_solomon::codec::ReconstructionEngine;
+        use crate::repair::slice_provider::{
+            ChunkData, RecoverySliceProvider, Result as SliceProviderResult, SliceProvider,
+        };
+        use rustc_hash::FxHashMap as HashMap;
+
+        struct MemSlices {
+            slices: Vec<Vec<u8>>,
+            available: Vec<usize>,
+            slice_size: usize,
+        }
+
+        impl SliceProvider for MemSlices {
+            fn read_chunk(
+                &mut self,
+                slice_index: usize,
+                offset: usize,
+                size: usize,
+            ) -> SliceProviderResult<ChunkData> {
+                let end = (offset + size).min(self.slice_size);
+                Ok(ChunkData::new(
+                    self.slices[slice_index][offset..end].to_vec(),
+                ))
+            }
+
+            fn is_slice_available(&self, slice_index: usize) -> bool {
+                self.available.contains(&slice_index)
+            }
+
+            fn available_slices(&self) -> Vec<usize> {
+                self.available.clone()
+            }
+
+            fn get_slice_size(&self, _slice_index: usize) -> Option<usize> {
+                Some(self.slice_size)
+            }
+
+            fn verify_slice(&mut self, _slice_index: usize) -> SliceProviderResult<Option<bool>> {
+                Ok(None)
+            }
+        }
+
+        // Verify choose_eval_plan stays Dense for small inputs and enables both transforms at scale.
+        assert_eq!(
+            choose_eval_plan(512, &(0..52u16).collect::<Vec<_>>()),
+            EvalPlan::Dense
+        );
+        assert!(matches!(
+            choose_eval_plan(2048, &(0..256u16).collect::<Vec<_>>()),
+            EvalPlan::PowerSumTree { .. }
+        ));
+        assert_eq!(
+            choose_eval_plan(4096, &(0..300u16).map(|k| k * 3 + 1).collect::<Vec<_>>()),
+            EvalPlan::Crt255x257
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cases: &[(usize, usize, Vec<u16>, usize)] = &[
+            (1, 130, vec![0], 1),
+            (4, 132, vec![0, 1, 2], 2),
+            (37, 260, vec![3, 4, 5, 6, 7], 4),
+            (255, 198, (0..20u16).collect(), 12),
+            (513, 134, (10..80u16).collect(), 65),
+            (1500, 136, (0..160u16).map(|k| k * 3 + 1).collect(), 140),
+            (2304, 130, (0..256u16).collect(), 256),
+            (4096, 66, (0..320u16).map(|k| k * 3 + 1).collect(), 300),
+        ];
+
+        for &(n, slice_len, ref exponents, missing_count) in cases {
+            let slices: Vec<Vec<u8>> = (0..n)
+                .map(|s| {
+                    (0..slice_len)
+                        .map(|b| ((s * 43 + b * 17 + 9) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+            let refs: Vec<&[u8]> = slices.iter().map(|v| v.as_slice()).collect();
+
+            let encoder = RecoveryBlockEncoder::new(slice_len, n);
+            let encoded = encoder
+                .encode_recovery_blocks_parallel(exponents, &refs)
+                .expect("parallel encode");
+
+            // Spot-check selected recovery blocks against reference single-block scalar encoder.
+            for &sample_idx in &[0usize, encoded.len() / 2, encoded.len() - 1] {
+                let (exp, ref actual) = encoded[sample_idx];
+                let expected = encoder
+                    .encode_recovery_block(exp, &refs)
+                    .expect("single encode");
+                assert_eq!(actual, &expected, "encode mismatch n={n}, exp={exp}");
+            }
+
+            let missing_indices: Vec<usize> = (0..missing_count)
+                .map(|k| (k * (n / missing_count.max(1)).max(1)).min(n - 1))
+                .collect();
+            // Deduplicate only happens if n == missing_count, which holds for n == 1.
+            let mut uniq_missing = missing_indices;
+            uniq_missing.sort_unstable();
+            uniq_missing.dedup();
+            let m_used = uniq_missing.len();
+
+            let mut packets = Vec::with_capacity(m_used);
+            let mut rec_provider = RecoverySliceProvider::new(slice_len);
+            let case_dir = dir.path().join(format!("case_{n}"));
+            std::fs::create_dir_all(&case_dir).expect("mkdir");
+            for (r_idx, (exp, data)) in encoded.iter().take(m_used).enumerate() {
+                let rec_path = case_dir.join(format!("rec_{r_idx}.bin"));
+                std::fs::write(&rec_path, data).expect("write recovery");
+                rec_provider.add_recovery_metadata(
+                    *exp as usize,
+                    crate::RecoverySliceMetadata::from_file(
+                        *exp as u32,
+                        RecoverySetId::new([0u8; 16]),
+                        rec_path,
+                        0,
+                        data.len(),
+                    ),
+                );
+                packets.push(RecoverySlicePacket {
+                    length: (68 + data.len()) as u64,
+                    md5: Md5Hash::new([0u8; 16]),
+                    set_id: RecoverySetId::new([0u8; 16]),
+                    type_of_packet: *b"PAR 2.0\0RecvSlic",
+                    exponent: *exp as u32,
+                    recovery_data: data.clone(),
+                });
+            }
+
+            let engine = ReconstructionEngine::new(slice_len, n, packets);
+            let available: Vec<usize> = (0..n).filter(|i| !uniq_missing.contains(i)).collect();
+
+            // Verify reconstruct_missing_slices_global.
+            let mut global_map: HashMap<usize, Vec<u8>> = HashMap::default();
+            for &idx in &available {
+                global_map.insert(idx, slices[idx].clone());
+            }
+            let global_res =
+                engine.reconstruct_missing_slices_global(&global_map, &uniq_missing, n);
+            assert!(
+                global_res.success,
+                "global repair failed for n={n}: {:?}",
+                global_res.error_message
+            );
+            for &m in &uniq_missing {
+                assert_eq!(
+                    global_res.reconstructed_slices[&m], slices[m],
+                    "global repair byte mismatch n={n}, missing={m}"
+                );
+            }
+
+            // Verify reconstruct_missing_slices_chunked.
+            let mut provider = MemSlices {
+                slices: slices.clone(),
+                available,
+                slice_size: slice_len,
+            };
+            let mut writers: HashMap<usize, Vec<u8>> = HashMap::default();
+            for &m in &uniq_missing {
+                writers.insert(m, Vec::with_capacity(slice_len));
+            }
+            let chunked_res = engine.reconstruct_missing_slices_chunked(
+                &mut provider,
+                &rec_provider,
+                &uniq_missing,
+                &mut writers,
+                64,
+            );
+            assert!(
+                chunked_res.success,
+                "chunked repair failed for n={n}: {:?}",
+                chunked_res.error_message
+            );
+            for &m in &uniq_missing {
+                assert_eq!(
+                    writers[&m], slices[m],
+                    "chunked repair byte mismatch n={n}, missing={m}"
+                );
+            }
+        }
     }
 }

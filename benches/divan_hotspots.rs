@@ -529,3 +529,33 @@ mod rolling_crc_benches {
             });
     }
 }
+
+#[divan::bench_group(name = "rs_encode_scale")]
+mod rs_encode_scale_benches {
+    use super::*;
+    use par2rs::reed_solomon::RecoveryBlockEncoder;
+
+    #[divan::bench(args = [(512, 52), (2048, 256), (4096, 512)])]
+    fn encode_blocks_single_thread(bencher: Bencher, (src_blocks, rec_blocks): (usize, usize)) {
+        let block_size = 8192usize;
+        let inputs_owned: Vec<Vec<u8>> = (0..src_blocks)
+            .map(|i| make_bytes(block_size, i & 0xFF))
+            .collect();
+        let input_refs: Vec<&[u8]> = inputs_owned.iter().map(|v| v.as_slice()).collect();
+        let exponents: Vec<u16> = (0..rec_blocks as u16).collect();
+        let encoder = RecoveryBlockEncoder::new(block_size, src_blocks);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("single-thread pool");
+
+        bencher
+            .counter(BytesCount::new((src_blocks * block_size) as u64))
+            .bench_local(|| {
+                let res = pool
+                    .install(|| encoder.encode_recovery_blocks_parallel(&exponents, &input_refs))
+                    .expect("encode");
+                black_box(res)
+            });
+    }
+}

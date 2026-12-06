@@ -940,7 +940,9 @@ pub unsafe fn flush_shuffle2x_tile_slots(
         output_tiles[..output_count * padded_bytes].split_at_mut(full_out_total);
 
     #[repr(C, align(32))]
-    struct AlignedShuffleTileSlab([std::mem::MaybeUninit<u8>; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
+    struct AlignedShuffleTileSlab(
+        [std::mem::MaybeUninit<u8>; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
+    );
 
     #[target_feature(enable = "avx2", enable = "ssse3")]
     #[inline]
@@ -963,7 +965,10 @@ pub unsafe fn flush_shuffle2x_tile_slots(
                     0 => break,
                     1 => {
                         let s = op.slot_a as usize;
-                        xor_shuffle2x_avx2(&slab_tile[s * tile_bytes..(s + 1) * tile_bytes], out_tile);
+                        xor_shuffle2x_avx2(
+                            &slab_tile[s * tile_bytes..(s + 1) * tile_bytes],
+                            out_tile,
+                        );
                     }
                     2 => {
                         let s = op.slot_a as usize;
@@ -1470,8 +1475,8 @@ mod tests {
                     }
                 }
                 if tail_bytes > 0 {
-                    let src_start =
-                        full_tiles * output_count * super::SHUFFLE2X_TILE_BYTES + out_idx * tail_bytes;
+                    let src_start = full_tiles * output_count * super::SHUFFLE2X_TILE_BYTES
+                        + out_idx * tail_bytes;
                     let byte_start = full_tiles * super::SHUFFLE2X_TILE_BYTES;
                     unsafe {
                         super::finish_shuffle2x_avx2(

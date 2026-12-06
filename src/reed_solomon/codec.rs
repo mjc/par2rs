@@ -1471,10 +1471,16 @@ fn invert_gf_matrix_flat(matrix_flat: &[u16], n: usize) -> Result<Vec<u16>, Stri
             }
             let (lo, hi) = if row < col {
                 let (a, b) = aug.split_at_mut(col * width);
-                (&mut a[row * width + col..row * width + width], &b[col..width])
+                (
+                    &mut a[row * width + col..row * width + width],
+                    &b[col..width],
+                )
             } else {
                 let (a, b) = aug.split_at_mut(row * width);
-                (&mut b[col..width], &a[col * width + col..col * width + width])
+                (
+                    &mut b[col..width],
+                    &a[col * width + col..col * width + width],
+                )
             };
 
             if factor == 1 {
@@ -1793,8 +1799,9 @@ impl ReconstructionEngine {
                 }
             }
 
-            let mut syndromes: Vec<Vec<u8>> =
-                (0..num_missing).map(|_| vec![0u8; self.slice_size]).collect();
+            let mut syndromes: Vec<Vec<u8>> = (0..num_missing)
+                .map(|_| vec![0u8; self.slice_size])
+                .collect();
             let mut syn_refs: Vec<&mut [u8]> =
                 syndromes.iter_mut().map(|v| v.as_mut_slice()).collect();
             eval_vandermonde_transform(
@@ -2328,7 +2335,8 @@ impl ReconstructionEngine {
 
                 if use_parallel {
                     solve_backend.finish_chunk_into(&mut output_buffers);
-                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate()
+                    {
                         if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
                             let out_chunk = &output_buffers[out_idx][..current_chunk_size];
                             if let Err(e) = writer.write_all(out_chunk) {
@@ -2346,7 +2354,8 @@ impl ReconstructionEngine {
                 } else {
                     solve_backend.flush_and_begin_finish();
                     let out_scratch = &mut single_output_scratch[..current_chunk_size];
-                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate()
+                    {
                         if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
                             solve_backend.finish_output_into(out_idx, out_scratch);
                             if let Err(e) = writer.write_all(out_scratch) {
@@ -2745,7 +2754,8 @@ impl ReconstructionEngine {
                 // through a single reusable chunk buffer instead of allocating num_missing buffers.
                 if use_parallel {
                     backend.finish_chunk_into(&mut output_buffers);
-                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate()
+                    {
                         if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
                             let out_chunk = &output_buffers[out_idx][..current_chunk_size];
                             if let Err(e) = writer.write_all(out_chunk) {
@@ -2763,7 +2773,8 @@ impl ReconstructionEngine {
                 } else {
                     backend.flush_and_begin_finish();
                     let out_scratch = &mut single_output_scratch[..current_chunk_size];
-                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate() {
+                    for (out_idx, &missing_global_idx) in global_missing_indices.iter().enumerate()
+                    {
                         if let Some(writer) = output_writers.get_mut(&missing_global_idx) {
                             backend.finish_output_into(out_idx, out_scratch);
                             if let Err(e) = writer.write_all(out_scratch) {
@@ -2823,8 +2834,7 @@ impl ReconstructionEngine {
                 };
             }
         }
-        invert_gf_matrix_flat(&matrix, n)
-            .map_err(|e| format!("Failed to invert matrix: {}", e))
+        invert_gf_matrix_flat(&matrix, n).map_err(|e| format!("Failed to invert matrix: {}", e))
     }
 
     pub(crate) fn invert_gf_matrix(
@@ -4445,7 +4455,9 @@ mod tests {
                 size: usize,
             ) -> SliceProviderResult<ChunkData> {
                 let end = (offset + size).min(self.slice_size);
-                Ok(ChunkData::new(self.slices[slice_index][offset..end].to_vec()))
+                Ok(ChunkData::new(
+                    self.slices[slice_index][offset..end].to_vec(),
+                ))
             }
 
             fn is_slice_available(&self, slice_index: usize) -> bool {
@@ -4536,7 +4548,11 @@ mod tests {
                 slice_size,
             )
         });
-        assert!(res.success, "reconstruction failed: {:?}", res.error_message);
+        assert!(
+            res.success,
+            "reconstruction failed: {:?}",
+            res.error_message
+        );
         for &m in &missing_indices {
             assert_eq!(writers[&m], all_slices[m], "mismatch at missing slice {m}");
         }
