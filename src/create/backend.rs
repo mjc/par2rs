@@ -922,8 +922,8 @@ mod tests {
     #[test]
     fn backend_multi_tile_transfer_input_matches_encoder() {
         let block_size = 1544; // Multi-tile (> 1024 bytes) with full + tail tile, 4-byte aligned
-        let source_count = 36; // Spans multiple GFNI (16) / Shuffle2x (16) / BitSliced (64) batches
-        let recovery_count = 5;
+        let source_count = 68; // Spans multiple GFNI (64) / Shuffle2x (12) / BitSliced (16) batches
+        let recovery_count = 9;
         let inputs: Vec<Vec<u8>> = (0..source_count)
             .map(|s| {
                 (0..block_size)

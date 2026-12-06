@@ -20,6 +20,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub mod rolling_crc;
 pub use rolling_crc::crc_zero_pad;
 
+// Export multi-buffer SIMD MD5 module (AVX-512F 16-way, AVX2 8-way, NEON 8-way/4-way)
+pub mod md5mb;
 // Export 2-way interleaved pure-Rust MD5 module
 pub mod md5x2;
 pub use md5x2::{DualMd5, Md5State};
@@ -490,6 +492,7 @@ pub struct ChecksumResults {
 }
 
 /// State for accumulating 16 KiB and full-file MD5 hashes while reading sequentially.
+#[derive(Clone)]
 pub(crate) struct HashAccumulator {
     file_md5: Md5State,
     hash_16k: Option<Md5Hash>,

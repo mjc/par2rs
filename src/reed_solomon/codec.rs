@@ -1370,17 +1370,41 @@ pub struct ReconstructionEngine {
 const BATCHED_RECON_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 
 #[inline]
+fn active_recon_batch_capacity() -> usize {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if is_gfni_avx512_supported() {
+            GFNI_BATCH_CAP
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+            SHUFFLE2X_BATCH_CAP
+        } else {
+            BATCH_CAP
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        BATCH_CAP
+    }
+}
+
+#[inline]
 fn chunked_reconstruction_chunk_size(
     slice_size: usize,
     num_missing: usize,
     requested_chunk_size: usize,
 ) -> usize {
     const MAX_RECONSTRUCT_WORKING_BYTES: usize = 256 * 1024 * 1024;
-    let seq_slots = num_missing.saturating_mul(2).saturating_add(25);
+    let active_batch = active_recon_batch_capacity();
+    let seq_slots = num_missing
+        .saturating_mul(2)
+        .saturating_add(active_batch.max(16))
+        .saturating_add(9);
     let seq_budget_chunk_size = ((MAX_RECONSTRUCT_WORKING_BYTES / seq_slots) & !63).max(4096);
     let seq_chunk_size = requested_chunk_size.min(seq_budget_chunk_size);
     if slice_size.min(seq_chunk_size) <= BATCHED_RECON_MAX_CHUNK_BYTES {
-        let batch_slots = num_missing.saturating_mul(2).saturating_add(48);
+        let batch_slots = num_missing
+            .saturating_mul(2)
+            .saturating_add(active_batch.saturating_mul(2));
         let batch_budget_chunk_size =
             ((MAX_RECONSTRUCT_WORKING_BYTES / batch_slots) & !63).max(4096);
         requested_chunk_size.min(batch_budget_chunk_size)
@@ -1638,51 +1662,85 @@ impl ReconstructionEngine {
             };
         }
 
+        let chunk_size =
+            chunked_reconstruction_chunk_size(self.slice_size, num_missing, self.slice_size);
         let mut backend = TiledReconstructionBackend::new(
             num_missing,
             prepared.total_sources,
             prepared.coeffs,
-            self.slice_size,
+            chunk_size,
         );
-        backend.begin_chunk(self.slice_size);
-
-        let mut scratch: Option<AlignedVec> = None;
-
-        for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(num_missing).enumerate() {
-            if !prepared.source_nonzero[eq_idx] {
-                continue;
-            }
-            let data = &recovery_slice.recovery_data;
-            if data.len() >= self.slice_size {
-                backend.add_input(eq_idx, &data[..self.slice_size]);
-            } else {
-                let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(self.slice_size));
-                buf[..data.len()].copy_from_slice(data);
-                buf[data.len()..self.slice_size].fill(0);
-                backend.add_input(eq_idx, buf);
-            }
-        }
-
-        for (avail_idx, &global_idx) in valid_available.iter().enumerate() {
-            let source_idx = num_missing + avail_idx;
-            if !prepared.source_nonzero[source_idx] {
-                continue;
-            }
-            let slice_data = &all_slices[&global_idx];
-            if slice_data.len() >= self.slice_size {
-                backend.add_input(source_idx, &slice_data[..self.slice_size]);
-            } else {
-                let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(self.slice_size));
-                buf[..slice_data.len()].copy_from_slice(slice_data);
-                buf[slice_data.len()..self.slice_size].fill(0);
-                backend.add_input(source_idx, buf);
-            }
-        }
 
         let mut output_buffers: Vec<Vec<u8>> = (0..num_missing)
             .map(|_| vec![0u8; self.slice_size])
             .collect();
-        backend.finish_chunk_into(&mut output_buffers);
+        let mut chunk_outputs: Vec<Vec<u8>> = if chunk_size < self.slice_size {
+            (0..num_missing).map(|_| vec![0u8; chunk_size]).collect()
+        } else {
+            Vec::new()
+        };
+        let mut scratch: Option<AlignedVec> = None;
+
+        let mut offset = 0usize;
+        while offset < self.slice_size {
+            let chunk_len = (self.slice_size - offset).min(chunk_size);
+            backend.begin_chunk(chunk_len);
+
+            for (eq_idx, recovery_slice) in
+                self.recovery_slices.iter().take(num_missing).enumerate()
+            {
+                if !prepared.source_nonzero[eq_idx] {
+                    continue;
+                }
+                let data = &recovery_slice.recovery_data;
+                let end = offset + chunk_len;
+                if data.len() >= end {
+                    backend.add_input(eq_idx, &data[offset..end]);
+                } else {
+                    let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(chunk_size));
+                    let avail = data.len().saturating_sub(offset).min(chunk_len);
+                    if avail > 0 {
+                        buf[..avail].copy_from_slice(&data[offset..offset + avail]);
+                    }
+                    buf[avail..chunk_len].fill(0);
+                    backend.add_input(eq_idx, &buf[..chunk_len]);
+                }
+            }
+
+            for (avail_idx, &global_idx) in valid_available.iter().enumerate() {
+                let source_idx = num_missing + avail_idx;
+                if !prepared.source_nonzero[source_idx] {
+                    continue;
+                }
+                let slice_data = &all_slices[&global_idx];
+                let end = offset + chunk_len;
+                if slice_data.len() >= end {
+                    backend.add_input(source_idx, &slice_data[offset..end]);
+                } else {
+                    let buf = scratch.get_or_insert_with(|| AlignedVec::new_zeroed(chunk_size));
+                    let avail = slice_data.len().saturating_sub(offset).min(chunk_len);
+                    if avail > 0 {
+                        buf[..avail].copy_from_slice(&slice_data[offset..offset + avail]);
+                    }
+                    buf[avail..chunk_len].fill(0);
+                    backend.add_input(source_idx, &buf[..chunk_len]);
+                }
+            }
+
+            if chunk_size >= self.slice_size {
+                backend.finish_chunk_into(&mut output_buffers);
+            } else {
+                for buf in &mut chunk_outputs {
+                    buf.resize(chunk_len, 0);
+                }
+                backend.finish_chunk_into(&mut chunk_outputs);
+                for (dst, src) in output_buffers.iter_mut().zip(chunk_outputs.iter()) {
+                    dst[offset..offset + chunk_len].copy_from_slice(&src[..chunk_len]);
+                }
+            }
+
+            offset += chunk_len;
+        }
 
         for (&missing_global_idx, buffer) in global_missing_indices.iter().zip(output_buffers) {
             reconstructed_slices.insert(missing_global_idx, buffer);
@@ -3712,10 +3770,26 @@ mod tests {
     #[test]
     fn chunked_reconstruction_budget_preserves_sequential_one_pass() {
         let six_mib = 6 * 1024 * 1024;
-        assert_eq!(
-            chunked_reconstruction_chunk_size(six_mib, 1, six_mib),
-            six_mib
-        );
+        let active_batch = active_recon_batch_capacity();
+        let chosen_6m = chunked_reconstruction_chunk_size(six_mib, 1, six_mib);
+        if active_batch <= 16 {
+            assert_eq!(chosen_6m, six_mib);
+        } else {
+            // Wide batches (e.g. 64-slot GFNI) switch to double-buffered batched mode
+            // and stay within the 256 MiB budget across both input batches.
+            assert!(chosen_6m <= BATCHED_RECON_MAX_CHUNK_BYTES);
+            assert!(chosen_6m * (2 + 2 * active_batch) <= 256 * 1024 * 1024);
+        }
+
+        // Large single-missing slices must stay within the 256 MiB working budget on all backends.
+        let nine_mib = 9 * 1024 * 1024;
+        let chosen_9m = chunked_reconstruction_chunk_size(nine_mib, 1, nine_mib);
+        let expected_9m_slots = if chosen_9m <= BATCHED_RECON_MAX_CHUNK_BYTES {
+            2 + 2 * active_batch
+        } else {
+            2 + active_batch.max(16) + 9
+        };
+        assert!(chosen_9m * expected_9m_slots <= 256 * 1024 * 1024);
 
         // When slice/chunk size stays within the batched threshold, double-buffer slots apply.
         let thirty_two_mib = 32 * 1024 * 1024;

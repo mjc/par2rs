@@ -92,7 +92,7 @@ pub fn compress_1x(state: &mut [u32; 4], block: &[u8; 64]) {
 
 /// Compress a slice of 64-byte MD5 blocks into `state`.
 #[inline(never)]
-fn compress_1x_blocks(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
+pub(super) fn compress_1x_blocks(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
     let [mut sa, mut sb, mut sc, mut sd] = *state;
 
     for block in blocks {
@@ -366,10 +366,10 @@ fn compress_2x_pairs(
 /// Standalone single-stream MD5 state compatible with 2-way interleaved updates.
 #[derive(Clone, Debug)]
 pub struct Md5State {
-    state: [u32; 4],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_len: u64,
+    pub(super) state: [u32; 4],
+    pub(super) buf: [u8; 64],
+    pub(super) buf_len: usize,
+    pub(super) total_len: u64,
 }
 
 impl Default for Md5State {
