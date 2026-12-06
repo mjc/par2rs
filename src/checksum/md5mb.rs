@@ -3014,7 +3014,7 @@ mod tests {
 
     #[test]
     fn update_many_equal_len_streaming_matches_reference() {
-        for &count in &[1usize, 4, 8, 16, 21] {
+        for &count in &[1usize, 4, 8, 16, 21, 32, 35] {
             let total_len = 5000usize;
             let bufs: Vec<Vec<u8>> = (0..count)
                 .map(|s| sample_payload(total_len, s + 3))

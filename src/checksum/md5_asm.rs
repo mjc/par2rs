@@ -1,19 +1,36 @@
 //! Architecture-specific inline-assembly kernels for single-stream and paired MD5.
 //!
-//! Attribution:
+//! Attribution & Licensing:
 //! - `md5_pair_x86.inc`, `md5_pair_x86_sse2.inc`, `md5_pair_x86_avx512.inc`,
-//!   `md5_pair_aarch64.inc`, and `md5_x86_avx512.inc`: ParPar MD5 assembly
-//!   (Public Domain / CC0).
-//! - Single-stream x86-64 loop: Marc Bevand's `md5-x86_64.pl` (Public Domain).
-//! - Single-stream AArch64 loop: OpenSSL `md5-armv8.pl` (Apache-2.0).
+//!   `md5_pair_aarch64.inc`, and `md5_x86_avx512.inc`: derived from
+//!   `animetosho/ParPar` (CC0-1.0 / Public Domain).
+//! - Single-stream x86-64 (`compress_1x_blocks_x86`) and AArch64
+//!   (`compress_1x_blocks_aarch64`) loops: modified inline-assembly ports derived
+//!   from OpenSSL `crypto/md5/asm/md5-x86_64.pl` (originally authored by Marc
+//!   Bevand and modified in OpenSSL) and `crypto/md5/asm/md5-aarch64.pl`.
+//!   Copyright 2005-2025 The OpenSSL Project Authors. All Rights Reserved.
+//!   Licensed under the Apache License, Version 2.0 (see `LICENSES/Apache-2.0.txt`
+//!   and `THIRD_PARTY_LICENSES.md`).
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 use core::arch::asm;
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 use core::arch::asm;
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 const K: [u32; 64] = [
     0xd76a_a478,
     0xe8c7_b756,
@@ -81,7 +98,11 @@ const K: [u32; 64] = [
     0xeb86_d391,
 ];
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 const VECTOR_CONSTANTS: [u32; 128] = {
     const ORDER: [[usize; 4]; 4] = [[0, 1, 2, 3], [3, 0, 1, 2], [1, 0, 3, 2], [0, 1, 2, 3]];
     let mut table = [0u32; 128];
@@ -104,17 +125,33 @@ const VECTOR_CONSTANTS: [u32; 128] = {
     table
 };
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 static AVX512VL_PAIR_CONSTANTS: [u32; 128] = VECTOR_CONSTANTS;
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[repr(C, align(16))]
 struct Aligned16([u32; 128]);
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 static SSE2_PAIR_CONSTANTS: Aligned16 = Aligned16(VECTOR_CONSTANTS);
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 static AVX512VL_SINGLE_CONSTANTS: [u32; 64] = {
     const fn word(round: usize, step: usize) -> usize {
         match round {
@@ -158,7 +195,11 @@ pub(crate) fn avx512vl_supported() -> bool {
 
 /// AMD families 19h and 1Ah execute `vprord` with 2-cycle latency, making the
 /// 128-bit AVX-512VL scalar/pair rotate chains slower than integer GPR chains.
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 fn vector_rotate_is_slow() -> bool {
     let vendor = core::arch::x86_64::__cpuid(0);
     if (vendor.ebx, vendor.edx, vendor.ecx) != (0x6874_7541, 0x6974_6e65, 0x444d_4163) {
@@ -169,7 +210,11 @@ fn vector_rotate_is_slow() -> bool {
     matches!(family, 0x19 | 0x1a)
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[derive(Clone, Copy)]
 enum PairKernelX86 {
     Avx512Vl,
@@ -178,7 +223,11 @@ enum PairKernelX86 {
     Baseline,
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[inline]
 fn select_pair_kernel_x86() -> PairKernelX86 {
     static SELECTED: std::sync::OnceLock<PairKernelX86> = std::sync::OnceLock::new();
@@ -195,13 +244,21 @@ fn select_pair_kernel_x86() -> PairKernelX86 {
     })
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[inline]
 pub(crate) fn avx512vl_rot1_selected() -> bool {
     matches!(select_pair_kernel_x86(), PairKernelX86::Avx512Vl)
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[target_feature(enable = "avx2,avx512f,avx512vl")]
 #[inline(never)]
 pub(super) unsafe fn compress_1x_blocks_avx512vl(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
@@ -241,7 +298,11 @@ pub(super) unsafe fn compress_1x_blocks_avx512vl(state: &mut [u32; 4], blocks: &
 
 /// # Safety
 /// `blocks` must be non-empty and its block count must fit comfortably within 32 bits.
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[inline]
 pub(super) unsafe fn compress_1x_blocks_x86(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
     for chunk in blocks.chunks(1 << 20) {
@@ -885,7 +946,11 @@ pub(super) unsafe fn compress_1x_blocks_x86(state: &mut [u32; 4], blocks: &[[u8;
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[inline]
 pub(super) unsafe fn compress_1x_blocks_aarch64(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
     for chunk in blocks.chunks(1 << 20) {
@@ -1525,7 +1590,11 @@ pub(super) unsafe fn compress_1x_blocks_aarch64(state: &mut [u32; 4], blocks: &[
     }
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[inline(never)]
 pub(super) unsafe fn blocks_pair_x86<const BMI: bool>(
     state0: &mut [u32; 4],
@@ -1567,7 +1636,11 @@ pub(super) unsafe fn blocks_pair_x86<const BMI: bool>(
     *state1 = [a2, b2, c2, d2];
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[target_feature(enable = "bmi1")]
 #[inline(never)]
 pub(super) unsafe fn blocks_pair_bmi1(
@@ -1579,7 +1652,11 @@ pub(super) unsafe fn blocks_pair_bmi1(
     blocks_pair_x86::<true>(state0, blocks0, state1, blocks1);
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[target_feature(enable = "sse2")]
 #[inline(never)]
 pub(super) unsafe fn blocks_pair_sse2(
@@ -1632,7 +1709,11 @@ pub(super) unsafe fn blocks_pair_sse2(
     *state1 = [two(a), two(b), two(c), two(d)];
 }
 
-#[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "x86_64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[target_feature(enable = "avx2,avx512f,avx512vl")]
 #[inline(never)]
 pub(super) unsafe fn blocks_pair_avx512vl(
@@ -1683,7 +1764,11 @@ pub(super) unsafe fn blocks_pair_avx512vl(
     *state1 = [two(a), two(b), two(c), two(d)];
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_pointer_width = "64",
+    target_endian = "little"
+))]
 #[inline(never)]
 pub(super) unsafe fn blocks_pair_aarch64(
     state0: &mut [u32; 4],
@@ -1729,7 +1814,11 @@ pub(super) fn dispatch_compress_1x_blocks(state: &mut [u32; 4], blocks: &[[u8; 6
     if blocks.is_empty() {
         return true;
     }
-    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
     {
         if avx512vl_rot1_selected() {
             unsafe { compress_1x_blocks_avx512vl(state, blocks) };
@@ -1738,14 +1827,26 @@ pub(super) fn dispatch_compress_1x_blocks(state: &mut [u32; 4], blocks: &[[u8; 6
         }
         return true;
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
     {
         unsafe { compress_1x_blocks_aarch64(state, blocks) };
         return true;
     }
     #[cfg(not(any(
-        all(target_arch = "x86_64", target_endian = "little"),
-        all(target_arch = "aarch64", target_endian = "little")
+        all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        )
     )))]
     {
         false
@@ -1765,7 +1866,11 @@ pub(super) fn dispatch_compress_2x_pairs(
     }
     let b0 = &blocks0[..common];
     let b1 = &blocks1[..common];
-    #[cfg(all(target_arch = "x86_64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
     {
         match select_pair_kernel_x86() {
             PairKernelX86::Avx512Vl => unsafe { blocks_pair_avx512vl(state0, b0, state1, b1) },
@@ -1775,17 +1880,142 @@ pub(super) fn dispatch_compress_2x_pairs(
         }
         return true;
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
     {
         unsafe { blocks_pair_aarch64(state0, b0, state1, b1) };
         return true;
     }
     #[cfg(not(any(
-        all(target_arch = "x86_64", target_endian = "little"),
-        all(target_arch = "aarch64", target_endian = "little")
+        all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        )
     )))]
     {
         let _ = (b0, b1);
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::md5x2::{compress_1x_blocks_scalar, compress_2x_pairs_scalar};
+    use super::*;
+
+    fn test_inputs(count: usize) -> (Vec<[u8; 64]>, Vec<[u8; 64]>, [u32; 4], [u32; 4]) {
+        let blocks0 = (0..count)
+            .map(|b| std::array::from_fn(|j| ((b * 31 + j * 17 + 9) & 0xFF) as u8))
+            .collect();
+        let blocks1 = (0..count)
+            .map(|b| std::array::from_fn(|j| ((b * 43 + j * 13 + 71) & 0xFF) as u8))
+            .collect();
+        let init0 = [0x1234_5678u32, 0x9abc_def0, 0x0fed_cba9, 0x7654_3210];
+        let init1 = [0x5555_aaaau32, 0x0403_0201, 0x98ba_dcfe, 0x2468_1357];
+        (blocks0, blocks1, init0, init1)
+    }
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn x86_all_asm_kernels_match_scalar() {
+        for &count in &[1usize, 2, 7, 65] {
+            let (blocks0, blocks1, init0, init1) = test_inputs(count);
+            let mut exp1 = init0;
+            compress_1x_blocks_scalar(&mut exp1, &blocks0);
+
+            let mut got_x86 = init0;
+            unsafe { compress_1x_blocks_x86(&mut got_x86, &blocks0) };
+            assert_eq!(got_x86, exp1, "x86 1x mismatch count={count}");
+
+            let mut exp2_0 = init0;
+            let mut exp2_1 = init1;
+            compress_2x_pairs_scalar(&mut exp2_0, &blocks0, &mut exp2_1, &blocks1);
+
+            let mut p0_base = init0;
+            let mut p1_base = init1;
+            unsafe { blocks_pair_x86::<false>(&mut p0_base, &blocks0, &mut p1_base, &blocks1) };
+            assert_eq!(
+                (p0_base, p1_base),
+                (exp2_0, exp2_1),
+                "pair baseline count={count}"
+            );
+
+            if std::arch::is_x86_feature_detected!("sse2") {
+                let mut p0_sse2 = init0;
+                let mut p1_sse2 = init1;
+                unsafe { blocks_pair_sse2(&mut p0_sse2, &blocks0, &mut p1_sse2, &blocks1) };
+                assert_eq!(
+                    (p0_sse2, p1_sse2),
+                    (exp2_0, exp2_1),
+                    "pair sse2 count={count}"
+                );
+            }
+
+            if std::arch::is_x86_feature_detected!("bmi1") {
+                let mut p0_bmi1 = init0;
+                let mut p1_bmi1 = init1;
+                unsafe { blocks_pair_bmi1(&mut p0_bmi1, &blocks0, &mut p1_bmi1, &blocks1) };
+                assert_eq!(
+                    (p0_bmi1, p1_bmi1),
+                    (exp2_0, exp2_1),
+                    "pair bmi1 count={count}"
+                );
+            }
+
+            if avx512vl_supported() {
+                let mut got_avx512 = init0;
+                unsafe { compress_1x_blocks_avx512vl(&mut got_avx512, &blocks0) };
+                assert_eq!(got_avx512, exp1, "avx512vl 1x mismatch count={count}");
+
+                let mut p0_vl = init0;
+                let mut p1_vl = init1;
+                unsafe { blocks_pair_avx512vl(&mut p0_vl, &blocks0, &mut p1_vl, &blocks1) };
+                assert_eq!(
+                    (p0_vl, p1_vl),
+                    (exp2_0, exp2_1),
+                    "pair avx512vl count={count}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_pointer_width = "64",
+        target_endian = "little"
+    ))]
+    #[test]
+    fn aarch64_asm_kernels_match_scalar() {
+        for &count in &[1usize, 2, 7, 65] {
+            let (blocks0, blocks1, init0, init1) = test_inputs(count);
+            let mut exp1 = init0;
+            compress_1x_blocks_scalar(&mut exp1, &blocks0);
+
+            let mut got1 = init0;
+            unsafe { compress_1x_blocks_aarch64(&mut got1, &blocks0) };
+            assert_eq!(got1, exp1, "aarch64 1x mismatch count={count}");
+
+            let mut exp2_0 = init0;
+            let mut exp2_1 = init1;
+            compress_2x_pairs_scalar(&mut exp2_0, &blocks0, &mut exp2_1, &blocks1);
+
+            let mut p0 = init0;
+            let mut p1 = init1;
+            unsafe { blocks_pair_aarch64(&mut p0, &blocks0, &mut p1, &blocks1) };
+            assert_eq!((p0, p1), (exp2_0, exp2_1), "aarch64 pair count={count}");
+        }
     }
 }

@@ -101,13 +101,21 @@ pub(super) fn compress_1x_blocks(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
 
 #[cfg_attr(
     any(
-        all(target_arch = "x86_64", target_endian = "little"),
-        all(target_arch = "aarch64", target_endian = "little")
+        all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        )
     ),
     allow(dead_code)
 )]
 #[inline(never)]
-fn compress_1x_blocks_scalar(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
+pub(super) fn compress_1x_blocks_scalar(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
     let [mut sa, mut sb, mut sc, mut sd] = *state;
 
     for block in blocks {
@@ -225,13 +233,21 @@ fn compress_2x_pairs(
 
 #[cfg_attr(
     any(
-        all(target_arch = "x86_64", target_endian = "little"),
-        all(target_arch = "aarch64", target_endian = "little")
+        all(
+            target_arch = "x86_64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        ),
+        all(
+            target_arch = "aarch64",
+            target_pointer_width = "64",
+            target_endian = "little"
+        )
     ),
     allow(dead_code)
 )]
 #[inline(never)]
-fn compress_2x_pairs_scalar(
+pub(super) fn compress_2x_pairs_scalar(
     state0: &mut [u32; 4],
     blocks0: &[[u8; 64]],
     state1: &mut [u32; 4],
