@@ -26,7 +26,7 @@
       pkg-config
       python3
     ])
-    ++ lib.optionals pkgs.stdenv.isLinux (with pkgs; [
+    ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (with pkgs; [
       heaptrack
       perf
       valgrind

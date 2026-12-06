@@ -530,21 +530,29 @@ impl CreateRecoveryBackend {
         }
     }
 
+    /// Flush any staged batch inputs for the current chunk before reading out
+    /// recovery slices via `finish_recovery_chunk_into`.
     #[inline]
-    pub fn finish_chunk(&mut self, recovery_blocks: &mut [(u16, Vec<u8>)], block_size: usize) {
+    pub fn flush_chunk(&mut self) {
         self.flush_batch();
+    }
 
+    /// Un-tile a single recovery block's current chunk (`self.chunk_len` bytes)
+    /// into `out_dst` without allocating. Call `flush_chunk` once before invoking
+    /// this across recovery indices (safe to call in parallel across `recovery_idx`).
+    #[inline]
+    pub fn finish_recovery_chunk_into(&self, recovery_idx: usize, out_dst: &mut [u8]) {
         let chunk_len = self.chunk_len;
         let recovery_count = self.recovery_count;
+        debug_assert_eq!(out_dst.len(), chunk_len);
+        debug_assert!(recovery_idx < recovery_count);
         if chunk_len == 0 || recovery_count == 0 {
             return;
         }
 
         match &self.state {
             #[cfg(feature = "fearless-simd")]
-            TiledBackendState::FearlessSimd(state) => {
-                state.finish(recovery_blocks, chunk_len, block_size)
-            }
+            TiledBackendState::FearlessSimd(state) => state.finish_single(recovery_idx, out_dst),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 current_plane_words,
@@ -559,55 +567,33 @@ impl CreateRecoveryBackend {
                 let tiles = total_plane_words.div_ceil(TILE_PLANE_WORDS);
                 let isa = engine.isa();
 
-                recovery_blocks.par_iter_mut().enumerate().for_each(
-                    |(recovery_idx, (_, recovery_data))| {
-                        debug_assert!(recovery_data.capacity() >= block_size);
-                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
-                        let old_len = recovery_data.len();
-                        recovery_data.resize(old_len + chunk_len, 0);
-                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
-
-                        for tile_idx in 0..tiles {
-                            let (base_out_off, _, plane_words) =
-                                tile_layout(total_plane_words, tile_idx);
-                            let tile_start = base_out_off * recovery_count
-                                + recovery_idx * plane_words * GF16_BITS;
-                            let tile_src =
-                                &output_tiles[tile_start..tile_start + plane_words * GF16_BITS];
-                            let byte_start = tile_idx * TILE_BYTES;
-                            let byte_end =
-                                (byte_start + plane_words * BITSLICE_UNIT_BYTES).min(chunk_len);
-                            finish_tile_bitsliced(
-                                tile_src,
-                                &mut out_dst[byte_start..byte_end],
-                                plane_words,
-                                isa,
-                            );
-                        }
-                    },
-                );
+                for tile_idx in 0..tiles {
+                    let (base_out_off, _, plane_words) = tile_layout(total_plane_words, tile_idx);
+                    let tile_start =
+                        base_out_off * recovery_count + recovery_idx * plane_words * GF16_BITS;
+                    let tile_src =
+                        &output_tiles[tile_start..tile_start + plane_words * GF16_BITS];
+                    let byte_start = tile_idx * TILE_BYTES;
+                    let byte_end =
+                        (byte_start + plane_words * BITSLICE_UNIT_BYTES).min(chunk_len);
+                    finish_tile_bitsliced(
+                        tile_src,
+                        &mut out_dst[byte_start..byte_end],
+                        plane_words,
+                        isa,
+                    );
+                }
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
-            TiledBackendState::GfniAvx512 { output_tiles, .. } => {
-                recovery_blocks.par_iter_mut().enumerate().for_each(
-                    |(recovery_idx, (_, recovery_data))| {
-                        debug_assert!(recovery_data.capacity() >= block_size);
-                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
-                        let old_len = recovery_data.len();
-                        recovery_data.resize(old_len + chunk_len, 0);
-                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
-                        unsafe {
-                            finish_gfni_output_tiles_avx512(
-                                output_tiles,
-                                recovery_count,
-                                chunk_len,
-                                recovery_idx,
-                                out_dst,
-                            );
-                        }
-                    },
+            TiledBackendState::GfniAvx512 { output_tiles, .. } => unsafe {
+                finish_gfni_output_tiles_avx512(
+                    output_tiles,
+                    recovery_count,
+                    chunk_len,
+                    recovery_idx,
+                    out_dst,
                 );
-            }
+            },
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 current_padded_bytes,
@@ -619,42 +605,63 @@ impl CreateRecoveryBackend {
                 let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
                 let full_tile_out_stride = recovery_count * SHUFFLE2X_TILE_BYTES;
 
-                recovery_blocks.par_iter_mut().enumerate().for_each(
-                    |(recovery_idx, (_, recovery_data))| {
-                        debug_assert!(recovery_data.capacity() >= block_size);
-                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
-                        let old_len = recovery_data.len();
-                        recovery_data.resize(old_len + chunk_len, 0);
-                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
+                for tile_idx in 0..full_tiles {
+                    let src_start =
+                        tile_idx * full_tile_out_stride + recovery_idx * SHUFFLE2X_TILE_BYTES;
+                    let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+                    let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
+                    unsafe {
+                        finish_shuffle2x_avx2(
+                            &output_tiles[src_start..src_start + SHUFFLE2X_TILE_BYTES],
+                            &mut out_dst[byte_start..byte_end],
+                        );
+                    }
+                }
 
-                        for tile_idx in 0..full_tiles {
-                            let src_start = tile_idx * full_tile_out_stride
-                                + recovery_idx * SHUFFLE2X_TILE_BYTES;
-                            let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
-                            let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
-                            unsafe {
-                                finish_shuffle2x_avx2(
-                                    &output_tiles[src_start..src_start + SHUFFLE2X_TILE_BYTES],
-                                    &mut out_dst[byte_start..byte_end],
-                                );
-                            }
-                        }
-
-                        if tail_bytes > 0 {
-                            let src_start =
-                                full_tiles * full_tile_out_stride + recovery_idx * tail_bytes;
-                            let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
-                            unsafe {
-                                finish_shuffle2x_avx2(
-                                    &output_tiles[src_start..src_start + tail_bytes],
-                                    &mut out_dst[byte_start..chunk_len],
-                                );
-                            }
-                        }
-                    },
-                );
+                if tail_bytes > 0 {
+                    let src_start =
+                        full_tiles * full_tile_out_stride + recovery_idx * tail_bytes;
+                    let byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+                    unsafe {
+                        finish_shuffle2x_avx2(
+                            &output_tiles[src_start..src_start + tail_bytes],
+                            &mut out_dst[byte_start..chunk_len],
+                        );
+                    }
+                }
             }
         }
+    }
+
+    #[inline]
+    pub fn finish_chunk(&mut self, recovery_blocks: &mut [(u16, Vec<u8>)], block_size: usize) {
+        self.flush_batch();
+
+        let chunk_len = self.chunk_len;
+        let recovery_count = self.recovery_count;
+        if chunk_len == 0 || recovery_count == 0 {
+            return;
+        }
+
+        #[cfg(feature = "fearless-simd")]
+        if let TiledBackendState::FearlessSimd(state) = &self.state {
+            state.finish(recovery_blocks, chunk_len, block_size);
+            return;
+        }
+
+        #[cfg(not(feature = "fearless-simd"))]
+        recovery_blocks.par_iter_mut().enumerate().for_each(
+            |(recovery_idx, (_, recovery_data))| {
+                debug_assert!(recovery_data.capacity() >= block_size);
+                debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
+                let old_len = recovery_data.len();
+                recovery_data.resize(old_len + chunk_len, 0);
+                self.finish_recovery_chunk_into(
+                    recovery_idx,
+                    &mut recovery_data[old_len..old_len + chunk_len],
+                );
+            },
+        );
     }
 
     #[inline]

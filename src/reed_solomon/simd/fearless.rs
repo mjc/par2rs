@@ -84,14 +84,34 @@ impl FearlessBackend {
             });
     }
 
+    pub(crate) fn finish_single(&self, index: usize, out_dst: &mut [u8]) {
+        let tile_bytes = self.tile_bytes;
+        let output_stride = tile_bytes * (self.batch_tables.len() / BATCH_CAP);
+        for (dst, tile) in out_dst
+            .chunks_mut(tile_bytes)
+            .zip(self.output_tiles.chunks_exact(output_stride))
+        {
+            let start = index * tile_bytes;
+            let (lo, hi) = tile[start..start + tile_bytes].split_at(tile_bytes / 2);
+            let mut pairs = dst.chunks_exact_mut(2);
+            let pair_count = pairs.len();
+
+            for ((pair, &low), &high) in pairs.by_ref().zip(lo).zip(hi) {
+                pair[0] = low;
+                pair[1] = high;
+            }
+            if let [last] = pairs.into_remainder() {
+                *last = lo[pair_count];
+            }
+        }
+    }
+
     pub(crate) fn finish(
         &self,
         blocks: &mut [(u16, Vec<u8>)],
         chunk_len: usize,
         block_size: usize,
     ) {
-        let tile_bytes = self.tile_bytes;
-        let output_stride = tile_bytes * (self.batch_tables.len() / BATCH_CAP);
         blocks
             .par_iter_mut()
             .enumerate()
@@ -100,23 +120,7 @@ impl FearlessBackend {
                 debug_assert!(data.capacity() - data.len() >= chunk_len);
                 let start = data.len();
                 data.resize(start + chunk_len, 0);
-                for (dst, tile) in data[start..]
-                    .chunks_mut(tile_bytes)
-                    .zip(self.output_tiles.chunks_exact(output_stride))
-                {
-                    let start = index * tile_bytes;
-                    let (lo, hi) = tile[start..start + tile_bytes].split_at(tile_bytes / 2);
-                    let mut pairs = dst.chunks_exact_mut(2);
-                    let pair_count = pairs.len();
-
-                    for ((pair, &low), &high) in pairs.by_ref().zip(lo).zip(hi) {
-                        pair[0] = low;
-                        pair[1] = high;
-                    }
-                    if let [last] = pairs.into_remainder() {
-                        *last = lo[pair_count];
-                    }
-                }
+                self.finish_single(index, &mut data[start..]);
             });
     }
 }
