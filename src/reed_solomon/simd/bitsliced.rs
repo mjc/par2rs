@@ -1031,6 +1031,140 @@ pub fn mul_add_batch_slab(
     }
 }
 
+/// Build M4RI schedules and accumulate one batch of source chunks into tiled bit-sliced outputs.
+///
+/// When `direct_slots` is `Some(slots)`, transposes each 1 KiB tile lazily into a 16 KiB
+/// L1d-resident slab inside the parallel tile loop instead of pre-staging `pre_staged_slab`.
+#[allow(clippy::too_many_arguments)]
+pub fn flush_bitsliced_tile_slots(
+    isa: BitSliceIsa,
+    schedules: &mut [BatchXorSchedule],
+    coeffs: &[u16],
+    source_count: usize,
+    output_count: usize,
+    source_indices: &[usize],
+    chunk_len: usize,
+    total_plane_words: usize,
+    output_tiles: &mut [u64],
+    direct_slots: Option<&[&[u8]]>,
+    pre_staged_slab: &[u64],
+) {
+    use rayon::prelude::*;
+
+    let batch_len = source_indices.len();
+
+    schedules
+        .par_iter_mut()
+        .enumerate()
+        .for_each(|(out_idx, schedule)| {
+            let mut batch_coeffs = [0u16; BATCH_CAP];
+            let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
+            for (slot, &source_idx) in source_indices.iter().enumerate() {
+                batch_coeffs[slot] = coeff_row[source_idx];
+            }
+            schedule.fill_from_coeffs(&batch_coeffs[..batch_len]);
+        });
+
+    let schedules_ref = &*schedules;
+    let full_tiles = total_plane_words / TILE_PLANE_WORDS;
+    let tail_words = total_plane_words % TILE_PLANE_WORDS;
+    let full_out_tile_words = output_count * TILE_PLANE_WORDS * GF16_BITS;
+    let full_slab_tile_words = TILE_PLANE_WORDS * SLAB_PLANES;
+    let full_out_total = full_tiles * full_out_tile_words;
+    let full_slab_total = full_tiles * full_slab_tile_words;
+
+    let (full_outputs, tail_outputs) = output_tiles
+        [..output_count * total_plane_words * GF16_BITS]
+        .split_at_mut(full_out_total);
+
+    #[repr(C, align(64))]
+    struct AlignedBitTileSlab([u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+
+    let mut run_full = || {
+        if full_tiles == 0 {
+            return;
+        }
+        if let Some(slots) = direct_slots {
+            full_outputs
+                .par_chunks_exact_mut(full_out_tile_words)
+                .enumerate()
+                .for_each(|(tile_idx, out_tile)| {
+                    let byte_start = tile_idx * TILE_BYTES;
+                    let byte_end = (byte_start + TILE_BYTES).min(chunk_len);
+                    let mut local_slab =
+                        AlignedBitTileSlab([0u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+                    for (slot_idx, slot_data) in slots.iter().enumerate() {
+                        prepare_input_slot(
+                            &slot_data[byte_start..byte_end],
+                            &mut local_slab.0,
+                            slot_idx,
+                            isa,
+                        );
+                    }
+                    mul_add_tile_all_outputs(
+                        schedules_ref,
+                        &local_slab.0,
+                        TILE_PLANE_WORDS,
+                        out_tile,
+                        isa,
+                    );
+                });
+        } else {
+            let full_slabs = &pre_staged_slab[..full_slab_total];
+            full_outputs
+                .par_chunks_exact_mut(full_out_tile_words)
+                .zip(full_slabs.par_chunks_exact(full_slab_tile_words))
+                .for_each(|(out_tile, slab_tile)| {
+                    mul_add_tile_all_outputs(
+                        schedules_ref,
+                        slab_tile,
+                        TILE_PLANE_WORDS,
+                        out_tile,
+                        isa,
+                    );
+                });
+        }
+    };
+
+    if tail_words > 0 {
+        if let Some(slots) = direct_slots {
+            rayon::join(run_full, || {
+                let tail_byte_start = full_tiles * TILE_BYTES;
+                let mut tail_slab = AlignedBitTileSlab([0u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+                let active_tail = &mut tail_slab.0[..tail_words * SLAB_PLANES];
+                for (slot_idx, slot_data) in slots.iter().enumerate() {
+                    prepare_input_slot(
+                        &slot_data[tail_byte_start..chunk_len],
+                        active_tail,
+                        slot_idx,
+                        isa,
+                    );
+                }
+                mul_add_tile_all_outputs(
+                    schedules_ref,
+                    active_tail,
+                    tail_words,
+                    tail_outputs,
+                    isa,
+                );
+            });
+        } else {
+            let tail_slab = &pre_staged_slab[full_slab_total..total_plane_words * SLAB_PLANES];
+            rayon::join(run_full, || {
+                mul_add_tile_all_outputs(
+                    schedules_ref,
+                    tail_slab,
+                    tail_words,
+                    tail_outputs,
+                    isa,
+                );
+            });
+        }
+    } else {
+        run_full();
+    }
+}
+
 /// Auto-vectorized `dst ^= src` with runtime `#[target_feature]` multiversioning.
 #[inline]
 pub fn xor_slices_autovec(src: &[u8], dst: &mut [u8], isa: BitSliceIsa) {

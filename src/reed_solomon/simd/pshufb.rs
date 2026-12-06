@@ -784,6 +784,159 @@ pub unsafe fn mul_add_shuffle2x_tile_all_outputs_avx2(
     }
 }
 
+/// Build `Shuffle2xTable` rows and accumulate one batch into split-byte tiled outputs.
+///
+/// When `direct_slots` is `Some(slots)`, transposes each 1 KiB tile lazily into a 12 KiB
+/// L1d-resident slab inside the parallel tile loop instead of pre-staging `pre_staged_slab`.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+pub fn flush_shuffle2x_tile_slots(
+    batch_tables: &mut [Shuffle2xTable],
+    coeffs: &[u16],
+    source_count: usize,
+    output_count: usize,
+    source_indices: &[usize],
+    chunk_len: usize,
+    padded_bytes: usize,
+    output_tiles: &mut [u8],
+    direct_slots: Option<&[&[u8]]>,
+    pre_staged_slab: &[u8],
+) {
+    use rayon::prelude::*;
+
+    let batch_len = source_indices.len();
+    batch_tables
+        .par_chunks_exact_mut(SHUFFLE2X_BATCH_CAP)
+        .enumerate()
+        .for_each(|(out_idx, table_row)| {
+            let coeff_row = &coeffs[out_idx * source_count..(out_idx + 1) * source_count];
+            for (slot, &source_idx) in source_indices.iter().enumerate() {
+                let coeff = coeff_row[source_idx];
+                if coeff > 1 {
+                    table_row[slot] = Shuffle2xTable::from_coeff(coeff);
+                }
+            }
+        });
+
+    let batch_tables_ref = &*batch_tables;
+    let full_tiles = padded_bytes / SHUFFLE2X_TILE_BYTES;
+    let tail_bytes = padded_bytes % SHUFFLE2X_TILE_BYTES;
+    let full_out_tile_bytes = output_count * SHUFFLE2X_TILE_BYTES;
+    let full_slab_tile_bytes = SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES;
+    let full_out_total = full_tiles * full_out_tile_bytes;
+    let full_slab_total = full_tiles * full_slab_tile_bytes;
+
+    let (full_outputs, tail_outputs) =
+        output_tiles[..output_count * padded_bytes].split_at_mut(full_out_total);
+
+    #[repr(C, align(32))]
+    struct AlignedShuffleTileSlab([u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
+
+    let mut run_full = || {
+        if full_tiles == 0 {
+            return;
+        }
+        if let Some(slots) = direct_slots {
+            full_outputs
+                .par_chunks_exact_mut(full_out_tile_bytes)
+                .enumerate()
+                .for_each(|(tile_idx, out_tile)| {
+                    let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+                    let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
+                    let mut local_slab = AlignedShuffleTileSlab(
+                        [0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
+                    );
+                    for (slot_idx, slot_data) in slots.iter().enumerate() {
+                        let dst_start = slot_idx * SHUFFLE2X_TILE_BYTES;
+                        unsafe {
+                            prepare_shuffle2x_avx2(
+                                &slot_data[byte_start..byte_end],
+                                &mut local_slab.0[dst_start..dst_start + SHUFFLE2X_TILE_BYTES],
+                            );
+                        }
+                    }
+                    unsafe {
+                        mul_add_shuffle2x_tile_all_outputs_avx2(
+                            &local_slab.0[..batch_len * SHUFFLE2X_TILE_BYTES],
+                            SHUFFLE2X_TILE_BYTES,
+                            batch_len,
+                            SHUFFLE2X_BATCH_CAP,
+                            source_indices,
+                            source_count,
+                            coeffs,
+                            batch_tables_ref,
+                            out_tile,
+                        );
+                    }
+                });
+        } else {
+            let full_slabs = &pre_staged_slab[..full_slab_total];
+            full_outputs
+                .par_chunks_exact_mut(full_out_tile_bytes)
+                .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
+                .for_each(|(out_tile, slab_tile)| unsafe {
+                    mul_add_shuffle2x_tile_all_outputs_avx2(
+                        slab_tile,
+                        SHUFFLE2X_TILE_BYTES,
+                        batch_len,
+                        SHUFFLE2X_BATCH_CAP,
+                        source_indices,
+                        source_count,
+                        coeffs,
+                        batch_tables_ref,
+                        out_tile,
+                    );
+                });
+        }
+    };
+
+    if tail_bytes > 0 {
+        if let Some(slots) = direct_slots {
+            rayon::join(run_full, || unsafe {
+                let tail_byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+                let mut tail_slab =
+                    AlignedShuffleTileSlab([0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
+                let active_tail = &mut tail_slab.0[..batch_len * tail_bytes];
+                for (slot_idx, slot_data) in slots.iter().enumerate() {
+                    let dst_start = slot_idx * tail_bytes;
+                    prepare_shuffle2x_avx2(
+                        &slot_data[tail_byte_start..chunk_len],
+                        &mut active_tail[dst_start..dst_start + tail_bytes],
+                    );
+                }
+                mul_add_shuffle2x_tile_all_outputs_avx2(
+                    active_tail,
+                    tail_bytes,
+                    batch_len,
+                    SHUFFLE2X_BATCH_CAP,
+                    source_indices,
+                    source_count,
+                    coeffs,
+                    batch_tables_ref,
+                    tail_outputs,
+                );
+            });
+        } else {
+            let tail_slab = &pre_staged_slab[full_slab_total..SHUFFLE2X_BATCH_CAP * padded_bytes];
+            rayon::join(run_full, || unsafe {
+                mul_add_shuffle2x_tile_all_outputs_avx2(
+                    tail_slab,
+                    tail_bytes,
+                    batch_len,
+                    SHUFFLE2X_BATCH_CAP,
+                    source_indices,
+                    source_count,
+                    coeffs,
+                    batch_tables_ref,
+                    tail_outputs,
+                );
+            });
+        }
+    } else {
+        run_full();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(target_arch = "x86_64")]
