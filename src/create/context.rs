@@ -3105,7 +3105,7 @@ mod tests {
             source_files.push(info);
         }
 
-        for batch_cap in [1usize, 3, 6, 12, 64] {
+        for batch_cap in [1usize, 3, 4, 6, 12, 64] {
             let mut scheduler = SingleChunkBatchScheduler::new(&file_block_meta, batch_cap);
             let mut batch: Vec<BatchInputSlot> = (0..batch_cap)
                 .map(|_| BatchInputSlot {
@@ -3364,7 +3364,7 @@ mod tests {
             let path = tmp.path().join(format!("b_{f_idx:02}.bin"));
             let len = block_size * 4 + (f_idx * 97) % block_size;
             let data: Vec<u8> = (0..len)
-                .map(|i| ((i.wrapping_mul(17 + f_idx) ^ (i >> 2)) & 0xFF) as u8)
+                .map(|i| ((i.wrapping_mul(17 + f_idx) ^ (i >> 2) ^ (i / block_size)) & 0xFF) as u8)
                 .collect();
             std::fs::write(&path, data).unwrap();
             src_paths.push(path);
