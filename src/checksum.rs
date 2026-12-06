@@ -1234,4 +1234,104 @@ mod tests {
         assert_eq!(base.finalize_bytes(), compute_md5_bytes(&full_a));
         assert_eq!(branch_b.finalize_bytes(), compute_md5_bytes(&full_b));
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_file_md5_update_zero_pad_matches_explicit_zeros(
+                prefix_len in 0usize..=4096,
+                zero_pad in 0usize..=20_000,
+                seed in any::<u64>(),
+            ) {
+                let mut prng = seed ^ 0x9E37_79B9_7F4A_7C15;
+                let prefix: Vec<u8> = (0..prefix_len)
+                    .map(|_| {
+                        prng ^= prng << 13;
+                        prng ^= prng >> 7;
+                        prng ^= prng << 17;
+                        (prng & 0xFF) as u8
+                    })
+                    .collect();
+
+                let mut streamed = FileMd5Hasher::new();
+                streamed.update(&prefix);
+                streamed.update_zero_pad(zero_pad);
+
+                let mut explicit = Vec::with_capacity(prefix_len + zero_pad);
+                explicit.extend_from_slice(&prefix);
+                explicit.resize(prefix_len + zero_pad, 0);
+
+                prop_assert_eq!(streamed.finalize_bytes(), compute_md5_bytes(&explicit));
+            }
+
+            #[test]
+            fn prop_hash_accumulator_dual_roundtrip_matches_independent_md5(
+                prefix_len in 0usize..=20_000,
+                block_len in 64usize..=2048,
+                block_count in 1usize..=4,
+                tail_len in 0usize..=2048,
+                suffix_len in 0usize..=4096,
+                seed in any::<u64>(),
+            ) {
+                let mut prng = seed ^ 0xA076_1D64_78BD_642F;
+                let mut next_bytes = |n: usize| -> Vec<u8> {
+                    (0..n)
+                        .map(|_| {
+                            prng ^= prng << 13;
+                            prng ^= prng >> 7;
+                            prng ^= prng << 17;
+                            (prng & 0xFF) as u8
+                        })
+                        .collect()
+                };
+
+                let prefix = next_bytes(prefix_len);
+                let blocks: Vec<Vec<u8>> = (0..block_count).map(|_| next_bytes(block_len)).collect();
+                let tail = next_bytes(tail_len.min(block_len));
+                let suffix = next_bytes(suffix_len);
+
+                let mut acc = HashAccumulator::new();
+                acc.update_in_place(&prefix);
+                let mut dual = acc.into_dual();
+
+                for blk in &blocks {
+                    dual.reset_lane1();
+                    for chunk in blk.chunks(137) {
+                        dual.update_both(chunk);
+                    }
+                    let got = dual.finalize_lane1_and_reset();
+                    prop_assert_eq!(got, compute_md5(blk));
+                }
+
+                if !tail.is_empty() {
+                    dual.reset_lane1();
+                    dual.update_both(&tail);
+                    let zero_pad = block_len - tail.len();
+                    let got_tail = dual.finalize_lane1_padded_and_reset(zero_pad);
+                    let mut padded = tail.clone();
+                    padded.resize(block_len, 0);
+                    prop_assert_eq!(got_tail, compute_md5(&padded));
+                }
+
+                let mut acc_after = HashAccumulator::from_dual(dual);
+                acc_after.update_in_place(&suffix);
+                let (got_16k, got_full, got_len) = acc_after.finalize_with_len();
+
+                let mut whole = Vec::new();
+                whole.extend_from_slice(&prefix);
+                for blk in &blocks {
+                    whole.extend_from_slice(blk);
+                }
+                whole.extend_from_slice(&tail);
+                whole.extend_from_slice(&suffix);
+
+                prop_assert_eq!(got_len, whole.len() as u64);
+                prop_assert_eq!(got_full, compute_md5(&whole));
+                prop_assert_eq!(got_16k, compute_md5(&whole[..whole.len().min(16 * 1024)]));
+            }
+        }
+    }
 }

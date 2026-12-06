@@ -15,7 +15,7 @@ use crate::create::backend::{BatchInputSlot, CreateRecoveryBackend};
 use crate::domain::{BlockSize, ChunkSize, RecoverySetId, SourceBlockCount};
 use crate::reed_solomon::AlignedVec;
 use rayon::prelude::*;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -400,16 +400,18 @@ impl VolumeWriterPool {
     }
 }
 
-/// Removes staged temporary output files created by this run if creation fails
-/// before all outputs are atomically published.
+/// Removes staged temporary files and newly published (non-overwrite) destination
+/// files created by this run if creation fails before the entire set is published.
 struct CreatedOutputGuard {
     staged_paths: Vec<PathBuf>,
+    published_paths: Vec<PathBuf>,
 }
 
 impl CreatedOutputGuard {
     fn new() -> Self {
         Self {
             staged_paths: Vec::new(),
+            published_paths: Vec::new(),
         }
     }
 
@@ -422,11 +424,23 @@ impl CreatedOutputGuard {
             self.staged_paths.swap_remove(pos);
         }
     }
+
+    fn record_published(&mut self, path: PathBuf) {
+        self.published_paths.push(path);
+    }
+
+    fn commit(mut self) {
+        self.staged_paths.clear();
+        self.published_paths.clear();
+    }
 }
 
 impl Drop for CreatedOutputGuard {
     fn drop(&mut self) {
         for path in &self.staged_paths {
+            let _ = std::fs::remove_file(path);
+        }
+        for path in &self.published_paths {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -492,6 +506,7 @@ fn publish_staged_file(
         Ok(()) => {
             let _ = std::fs::remove_file(staged);
             guard.release(staged);
+            guard.record_published(dest.to_path_buf());
             Ok(())
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -515,6 +530,7 @@ fn publish_staged_file(
                 source: e,
             })?;
             guard.release(staged);
+            guard.record_published(dest.to_path_buf());
             Ok(())
         }
     }
@@ -1607,6 +1623,16 @@ impl CreateContext {
             .chain(volume_paths.iter().map(PathBuf::as_path))
             .collect();
 
+        let mut unique_outputs: FxHashSet<&Path> = FxHashSet::default();
+        for &path in &output_paths {
+            if !unique_outputs.insert(path) {
+                return Err(CreateError::Other(format!(
+                    "volume plan produced duplicate output path: {}",
+                    path.display()
+                )));
+            }
+        }
+
         if !self.config.overwrite_existing {
             for path in &output_paths {
                 if path.exists() {
@@ -1697,6 +1723,7 @@ impl CreateContext {
                 self.config.overwrite_existing,
                 &mut cleanup_guard,
             )?;
+            cleanup_guard.commit();
             self.output_files
                 .push(index_path.to_string_lossy().to_string());
             return Ok(());
@@ -1890,6 +1917,7 @@ impl CreateContext {
                 &mut cleanup_guard,
             )?;
         }
+        cleanup_guard.commit();
 
         self.output_files
             .push(index_path.to_string_lossy().to_string());
@@ -2351,5 +2379,197 @@ mod tests {
 
         // 4096 * (2 + small_source_count) << 1GB, so chunk = full block
         assert_eq!(ctx.block_size(), 4096);
+    }
+
+    #[test]
+    fn duplicate_volume_paths_rejected_without_leaving_outputs_and_guard_rolls_back_published() {
+        use std::io::Write;
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("dup.bin");
+        let par2 = tmp.path().join("dup.par2");
+        std::fs::write(&src, vec![0x5Au8; 1024]).unwrap();
+
+        // recovery_file_count (4) > recovery_block_count (2) emits duplicate *.volN+0.par2 paths.
+        let mut ctx = crate::create::CreateContextBuilder::new()
+            .output_name(par2.to_str().unwrap())
+            .source_files(vec![src])
+            .block_size(256)
+            .recovery_block_count(2)
+            .recovery_file_count(4)
+            .recovery_file_scheme(RecoveryFileScheme::Uniform)
+            .quiet(true)
+            .build()
+            .unwrap();
+        assert!(ctx.create().is_err());
+        assert!(!par2.exists(), "rejected plan must not leave index file");
+
+        // Verify CreatedOutputGuard removes already-published non-overwrite files if a later publish fails.
+        let out1 = tmp.path().join("published_1.par2");
+        let out2 = tmp.path().join("published_2.par2");
+        std::fs::write(&out2, b"preexisting").unwrap();
+        {
+            let mut guard = CreatedOutputGuard::new();
+            let (s1, mut f1) = create_staged_output_file(&out1, &mut guard).unwrap();
+            f1.write_all(b"one").unwrap();
+            drop(f1);
+            let (s2, mut f2) = create_staged_output_file(&out2, &mut guard).unwrap();
+            f2.write_all(b"two").unwrap();
+            drop(f2);
+            publish_staged_file(&s1, &out1, false, &mut guard).unwrap();
+            assert!(out1.exists());
+            assert!(publish_staged_file(&s2, &out2, false, &mut guard).is_err());
+            // guard drops without commit -> must delete out1 and s2, preserving preexisting out2.
+        }
+        assert!(
+            !out1.exists(),
+            "guard must roll back published non-overwrite file"
+        );
+        assert_eq!(std::fs::read(&out2).unwrap(), b"preexisting");
+    }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn prop_plan_create_chunk_and_batch_respects_budget_and_alignment(
+                block_words in 1usize..=(16 * 1024 * 1024),
+                source_blocks in 1usize..=10_000,
+                recovery_blocks in 1usize..=256,
+                memory_kib in 16usize..=(4 * 1024 * 1024),
+            ) {
+                let block_size = block_words * 4;
+                let memory_limit = memory_kib * 1024;
+                let (chunk_size, batch_cap) = plan_create_chunk_and_batch(
+                    block_size,
+                    source_blocks,
+                    recovery_blocks,
+                    memory_limit,
+                );
+
+                let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+                let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+                let stream_write_slots = recovery_blocks.min(MAX_STREAM_WRITE_SLOTS);
+                let max_batch_cap = backend_batch_cap.min(source_blocks).max(1);
+                let slots_for = |cap: usize| -> usize {
+                    let raw = if source_blocks > cap {
+                        cap.saturating_mul(2)
+                    } else {
+                        cap
+                    };
+                    recovery_blocks
+                        .saturating_add(staging_slots)
+                        .saturating_add(stream_write_slots)
+                        .saturating_add(raw)
+                        .max(1)
+                };
+
+                prop_assert!(chunk_size >= 4);
+                prop_assert!(chunk_size <= block_size.min(MAX_CREATE_CHUNK_SIZE));
+                prop_assert_eq!(chunk_size % 4, 0);
+                prop_assert!(batch_cap >= 1 && batch_cap <= max_batch_cap);
+
+                let used_slots = slots_for(batch_cap);
+                if chunk_size > 4 {
+                    prop_assert!(
+                        chunk_size.saturating_mul(used_slots) <= memory_limit,
+                        "planned chunk_size ({chunk_size}) * slots ({used_slots}) exceeded memory_limit ({memory_limit})"
+                    );
+                }
+
+                if block_size.saturating_mul(slots_for(max_batch_cap)) <= memory_limit {
+                    prop_assert_eq!(chunk_size, block_size.min(MAX_CREATE_CHUNK_SIZE));
+                    prop_assert_eq!(batch_cap, max_batch_cap);
+                }
+            }
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(16))]
+
+            #[test]
+            fn prop_multi_chunk_streaming_create_matches_single_chunk_byte_for_byte(
+                file_sizes in prop::collection::vec(1usize..=8192, 1..=3),
+                block_words in 16usize..=512,
+                recovery_blocks in 1u32..=6,
+                scheme_idx in 0u8..3,
+                rec_files in 1u32..=3,
+                threads in 1u32..=4,
+                seed in any::<u64>(),
+            ) {
+                let block_size = (block_words * 4) as u64;
+                let scheme = match scheme_idx {
+                    0 => RecoveryFileScheme::Uniform,
+                    1 => RecoveryFileScheme::Variable,
+                    _ => RecoveryFileScheme::Limited,
+                };
+                let rec_file_count = rec_files.min(recovery_blocks);
+
+                let tmp = tempfile::tempdir().unwrap();
+                let mut prng = seed ^ 0x517C_C1B7_2722_0A95;
+                let mut src_paths = Vec::with_capacity(file_sizes.len());
+                for (f_idx, &len) in file_sizes.iter().enumerate() {
+                    let path = tmp.path().join(format!("prop_{f_idx}.bin"));
+                    let data: Vec<u8> = (0..len)
+                        .map(|_| {
+                            prng ^= prng << 13;
+                            prng ^= prng >> 7;
+                            prng ^= prng << 17;
+                            (prng & 0xFF) as u8
+                        })
+                        .collect();
+                    std::fs::write(&path, data).unwrap();
+                    src_paths.push(path);
+                }
+
+                let single_dir = tmp.path().join("single");
+                let multi_dir = tmp.path().join("multi");
+                std::fs::create_dir_all(&single_dir).unwrap();
+                std::fs::create_dir_all(&multi_dir).unwrap();
+
+                let single_par2 = single_dir.join("set.par2");
+                let multi_par2 = multi_dir.join("set.par2");
+
+                let mut single_ctx = crate::create::CreateContextBuilder::new()
+                    .output_name(single_par2.to_str().unwrap())
+                    .base_path(tmp.path().to_path_buf())
+                    .source_files(src_paths.clone())
+                    .block_size(block_size)
+                    .recovery_block_count(recovery_blocks)
+                    .recovery_file_count(rec_file_count)
+                    .recovery_file_scheme(scheme)
+                    .thread_count(threads)
+                    .quiet(true)
+                    .build()
+                    .unwrap();
+                single_ctx.create().unwrap();
+
+                // Force multi-chunk streaming with a tiny memory budget.
+                let mut multi_ctx = crate::create::CreateContextBuilder::new()
+                    .output_name(multi_par2.to_str().unwrap())
+                    .base_path(tmp.path().to_path_buf())
+                    .source_files(src_paths)
+                    .block_size(block_size)
+                    .recovery_block_count(recovery_blocks)
+                    .recovery_file_count(rec_file_count)
+                    .recovery_file_scheme(scheme)
+                    .memory_limit(4096)
+                    .thread_count(threads)
+                    .quiet(true)
+                    .build()
+                    .unwrap();
+                multi_ctx.create().unwrap();
+
+                prop_assert_eq!(single_ctx.output_files().len(), multi_ctx.output_files().len());
+                for (s_path, m_path) in single_ctx
+                    .output_files()
+                    .iter()
+                    .zip(multi_ctx.output_files().iter())
+                {
+                    prop_assert_eq!(std::fs::read(s_path).unwrap(), std::fs::read(m_path).unwrap());
+                }
+            }
+        }
     }
 }

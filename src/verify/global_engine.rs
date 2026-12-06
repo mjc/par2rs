@@ -7269,4 +7269,202 @@ mod tests {
         assert_eq!(meta.actual_file_hash, Some(damaged_hashes.hash_full));
         assert_eq!(meta.actual_file_hash_16k, Some(damaged_hashes.hash_16k));
     }
+
+    mod prop_tests {
+        use super::*;
+        use crate::checksum::{
+            compute_block_checksums, compute_block_checksums_padded, FileCheckSummer,
+        };
+        use crate::reporters::SilentVerificationReporter;
+        use proptest::prelude::*;
+        use std::fs::File;
+        use std::io::Write;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(24))]
+
+            /// Property: Large-block streaming verification (Paths A, B, C DualMd5, C BlockOnly)
+            /// discovers the exact same block positions and file digests as the non-streaming
+            /// baseline scanner across intact, single/multi-damaged, and displaced files.
+            #[test]
+            fn prop_large_block_streaming_matches_baseline_across_all_paths(
+                block_kib in 4usize..=16,
+                full_blocks in 3usize..=8,
+                tail_bytes in 0usize..=4095,
+                scenario in 0u8..4,
+                corrupt_a in 0usize..8,
+                corrupt_b in 0usize..8,
+                junk_prefix in 1usize..=257,
+                seed in any::<u64>(),
+            ) {
+                struct ThresholdGuard(usize);
+                impl Drop for ThresholdGuard {
+                    fn drop(&mut self) {
+                        TEST_LARGE_BLOCK_STREAMING_THRESHOLD.with(|c| c.set(self.0));
+                    }
+                }
+
+                let block_size = block_kib * 1024;
+                let partial_len = tail_bytes % block_size;
+                let total_len = full_blocks * block_size + partial_len;
+
+                let mut prng = seed ^ 0x9E37_79B9_7F4A_7C15;
+                let original: Vec<u8> = (0..total_len)
+                    .map(|_| {
+                        prng ^= prng << 13;
+                        prng ^= prng >> 7;
+                        prng ^= prng << 17;
+                        (prng & 0xFF) as u8
+                    })
+                    .collect();
+
+                let mut checksums = Vec::new();
+                for chunk in original.chunks(block_size) {
+                    if chunk.len() == block_size {
+                        checksums.push(compute_block_checksums(chunk));
+                    } else {
+                        checksums.push(compute_block_checksums_padded(chunk, block_size));
+                    }
+                }
+
+                let temp_dir = tempfile::tempdir().unwrap();
+                let target_bytes = match scenario {
+                    0 => original.clone(), // Intact
+                    1 => {
+                        // Single corrupted block
+                        let mut b = original.clone();
+                        let blk = corrupt_a % full_blocks;
+                        b[blk * block_size + 17] ^= 0xFF;
+                        b
+                    }
+                    2 => {
+                        // Two corrupted blocks (forces Phase 2 re-entry when separated)
+                        let mut b = original.clone();
+                        let b1 = corrupt_a % full_blocks;
+                        let b2 = corrupt_b % full_blocks;
+                        b[b1 * block_size + 17] ^= 0xFF;
+                        b[b2 * block_size + 31] ^= 0xA5;
+                        b
+                    }
+                    _ => {
+                        // Displaced file with leading junk bytes
+                        let mut b = vec![0xD3u8; junk_prefix];
+                        b.extend_from_slice(&original);
+                        b
+                    }
+                };
+
+                let target_path = temp_dir.path().join("prop_target.bin");
+                File::create(&target_path)
+                    .unwrap()
+                    .write_all(&target_bytes)
+                    .unwrap();
+                let expected_hashes =
+                    FileCheckSummer::new(target_path.to_string_lossy().into_owned(), block_size)
+                        .unwrap()
+                        .compute_file_hashes()
+                        .unwrap();
+
+                let file_id = FileId::new([42; 16]);
+                let mut file_desc = create_test_file_desc(file_id, original.len() as u64);
+                file_desc.file_name = b"prop_target.bin".to_vec();
+                file_desc.md5_hash = crate::checksum::compute_md5(&original);
+                file_desc.md5_16k =
+                    crate::checksum::compute_md5(&original[..original.len().min(16 * 1024)]);
+
+                let packets = vec![
+                    crate::Packet::Main(crate::packets::MainPacket {
+                        length: 92,
+                        md5: Md5Hash::new([0; 16]),
+                        set_id: crate::domain::RecoverySetId::new([7; 16]),
+                        slice_size: block_size as u64,
+                        file_count: 1,
+                        file_ids: vec![file_id],
+                        non_recovery_file_ids: vec![],
+                    }),
+                    crate::Packet::FileDescription(file_desc),
+                    crate::Packet::InputFileSliceChecksum(
+                        crate::packets::InputFileSliceChecksumPacket {
+                            length: 64 + 16 + (checksums.len() * 20) as u64,
+                            md5: Md5Hash::new([0; 16]),
+                            set_id: crate::domain::RecoverySetId::new([7; 16]),
+                            file_id,
+                            slice_checksums: checksums,
+                        },
+                    ),
+                ];
+
+                let engine =
+                    GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
+                let reporter = SilentVerificationReporter;
+                let reporter_lock = Mutex::new(&reporter);
+                let pool = rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .build()
+                    .unwrap();
+
+                let run_with = |threshold: usize, parallel: bool, compute_hashes: bool| {
+                    let run = || {
+                        let prev = TEST_LARGE_BLOCK_STREAMING_THRESHOLD.with(|c| {
+                            let old = c.get();
+                            c.set(threshold);
+                            old
+                        });
+                        let _guard = ThresholdGuard(prev);
+                        engine.scan_single_file_with_options(
+                            &target_path,
+                            FileSize::new(target_bytes.len() as u64),
+                            Some(file_id),
+                            compute_hashes,
+                            parallel,
+                            true,
+                            &reporter_lock,
+                        )
+                    };
+                    if parallel {
+                        pool.install(run)
+                    } else {
+                        run()
+                    }
+                };
+
+                // Oracle: standard non-streaming scanner
+                let (base_map, base_meta) = run_with(usize::MAX, false, true);
+                let mut base_found = base_meta.found_blocks.clone();
+                base_found.sort_unstable_by_key(|&(off, id, blk)| (off, *id.as_bytes(), blk));
+
+                // Check all 4 large-block streaming modes against the oracle
+                for (parallel, compute_hashes) in
+                    [(true, false), (true, true), (false, true), (false, false)]
+                {
+                    let (map, meta) = run_with(block_size - 1, parallel, compute_hashes);
+                    let mut got_found = meta.found_blocks.clone();
+                    got_found.sort_unstable_by_key(|&(off, id, blk)| (off, *id.as_bytes(), blk));
+                    prop_assert_eq!(
+                        map.len(),
+                        base_map.len(),
+                        "block count mismatch for parallel={}, hashes={}, scenario={}",
+                        parallel,
+                        compute_hashes,
+                        scenario
+                    );
+                    prop_assert_eq!(
+                        got_found,
+                        base_found.clone(),
+                        "found_blocks mismatch for parallel={}, hashes={}, scenario={}",
+                        parallel,
+                        compute_hashes,
+                        scenario
+                    );
+                    if compute_hashes {
+                        prop_assert_eq!(meta.actual_file_hash, Some(expected_hashes.hash_full));
+                        prop_assert_eq!(meta.actual_file_hash_16k, Some(expected_hashes.hash_16k));
+                        prop_assert_eq!(meta.actual_file_size, Some(target_bytes.len() as u64));
+                    } else {
+                        prop_assert_eq!(meta.actual_file_hash, None);
+                    }
+                }
+            }
+        }
+    }
 }
