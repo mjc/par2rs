@@ -1,5 +1,8 @@
 target
+.devenv
 .direnv
+devenv.local.nix
+devenv.local.yaml
 perf*
 benchmark_output.txt
 flamegraph.svg
