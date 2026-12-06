@@ -4,7 +4,7 @@
 //! as data is written, eliminating the need to re-read files for verification.
 //! The MD5 computation happens inline with writes and does not block I/O.
 
-use md5::{Digest, Md5};
+use crate::checksum::FileMd5Hasher;
 use std::io::{self, Write};
 
 /// A writer that computes MD5 hash of all data written through it.
@@ -31,7 +31,7 @@ use std::io::{self, Write};
 /// ```
 pub struct Md5Writer<W: Write> {
     inner: W,
-    hasher: Md5,
+    hasher: FileMd5Hasher,
 }
 
 impl<W: Write> Md5Writer<W> {
@@ -39,7 +39,7 @@ impl<W: Write> Md5Writer<W> {
     pub fn new(inner: W) -> Self {
         Self {
             inner,
-            hasher: crate::checksum::new_md5_hasher(),
+            hasher: FileMd5Hasher::new(),
         }
     }
 
@@ -48,8 +48,7 @@ impl<W: Write> Md5Writer<W> {
     /// This consumes the Md5Writer and returns the wrapped writer along with
     /// the computed MD5 hash as a 16-byte array.
     pub fn finalize(self) -> (W, [u8; 16]) {
-        let hash = self.hasher.finalize();
-        (self.inner, hash.into())
+        (self.inner, self.hasher.finalize_bytes())
     }
 
     /// Get a reference to the inner writer
@@ -88,6 +87,7 @@ impl<W: Write> Write for Md5Writer<W> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use md5::Digest;
 
     #[test]
     fn test_md5_writer_computes_correct_hash() {

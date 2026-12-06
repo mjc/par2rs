@@ -103,54 +103,7 @@ fn calculate_chunk_size_impl(
     aligned.clamp(4, block_size.min(MAX_CREATE_CHUNK_SIZE))
 }
 
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone)]
-struct FileMd5Hasher(md5::Md5);
-
-#[cfg(not(target_arch = "x86_64"))]
-#[derive(Clone)]
-struct FileMd5Hasher(Md5State);
-
-impl FileMd5Hasher {
-    #[inline]
-    fn new() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use md5::Digest;
-            Self(md5::Md5::new())
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Self(Md5State::new())
-        }
-    }
-
-    #[inline]
-    fn update(&mut self, data: &[u8]) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use md5::Digest;
-            self.0.update(data);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            self.0.update(data);
-        }
-    }
-
-    #[inline]
-    fn finalize_bytes(self) -> [u8; 16] {
-        #[cfg(target_arch = "x86_64")]
-        {
-            use md5::Digest;
-            self.0.finalize().into()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            self.0.finalize_bytes()
-        }
-    }
-}
+use crate::checksum::FileMd5Hasher;
 
 #[inline]
 fn hash_batch_blocks(
