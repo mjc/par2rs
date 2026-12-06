@@ -13,9 +13,7 @@ use std::sync::OnceLock;
 use rayon::prelude::*;
 
 use super::galois::{Galois16, GaloisTable};
-#[cfg(not(target_arch = "aarch64"))]
-use super::simd::common::process_slice_multiply_add_coeff_scalar;
-use super::simd::common::process_slice_xor;
+use super::simd::common::{process_slice_multiply_add_coeff_scalar, process_slice_xor};
 #[cfg(target_arch = "x86_64")]
 use super::simd::gfni::{
     finish_gfni_avx512, is_gfni_avx512_supported, prepare_gfni_avx512, GfniTable, GFNI_PAIR_BYTES,
@@ -363,17 +361,19 @@ unsafe fn lch_butterfly_inv_gfni(left: &mut [u8], right: &mut [u8], twiddle: u16
     }
 }
 
-/// Contiguous `rows x band_padded` workspace avoiding per-term heap allocations.
+/// Contiguous `rows x band_padded` workspace backed by `Vec<u16>` so rows
+/// always satisfy `u16` alignment while avoiding per-term heap allocations.
 struct BandMatrix {
-    data: Vec<u8>,
+    data: Vec<u16>,
     stride: usize,
 }
 
 impl BandMatrix {
     #[inline]
     fn new(rows: usize, stride: usize) -> Self {
+        debug_assert_eq!(stride % 2, 0);
         Self {
-            data: vec![0u8; rows * stride],
+            data: vec![0u16; rows * (stride / 2)],
             stride,
         }
     }
@@ -383,36 +383,48 @@ impl BandMatrix {
         if self.stride == 0 {
             0
         } else {
-            self.data.len() / self.stride
+            (self.data.len() * 2) / self.stride
         }
     }
 
     #[inline]
     fn clear_prefix(&mut self, rows: usize) {
-        self.data[..rows * self.stride].fill(0);
+        self.data[..rows * (self.stride / 2)].fill(0);
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        bytemuck::cast_slice(&self.data)
+    }
+
+    #[inline]
+    fn as_bytes_mut(&mut self) -> &mut [u8] {
+        bytemuck::cast_slice_mut(&mut self.data)
     }
 
     #[inline]
     fn row(&self, idx: usize) -> &[u8] {
         let start = idx * self.stride;
-        &self.data[start..start + self.stride]
+        &self.as_bytes()[start..start + self.stride]
     }
 
     #[inline]
     fn row_mut(&mut self, idx: usize) -> &mut [u8] {
-        let start = idx * self.stride;
-        &mut self.data[start..start + self.stride]
+        let stride = self.stride;
+        let start = idx * stride;
+        &mut self.as_bytes_mut()[start..start + stride]
     }
 
     #[inline]
     fn row_pair_mut(&mut self, i: usize, j: usize) -> (&mut [u8], &mut [u8]) {
         debug_assert_ne!(i, j);
         let s = self.stride;
+        let bytes = self.as_bytes_mut();
         if i < j {
-            let (lo, hi) = self.data.split_at_mut(j * s);
+            let (lo, hi) = bytes.split_at_mut(j * s);
             (&mut lo[i * s..(i + 1) * s], &mut hi[..s])
         } else {
-            let (lo, hi) = self.data.split_at_mut(i * s);
+            let (lo, hi) = bytes.split_at_mut(i * s);
             (&mut hi[..s], &mut lo[j * s..(j + 1) * s])
         }
     }
@@ -740,7 +752,7 @@ fn band_lch_forward(bands: &mut BandMatrix, count: usize, omega: &[u16], ops: Ba
             let twiddle = omega[start >> b];
             let base_byte = start * stride_bytes;
             let (left_slice, right_slice) =
-                bands.data[base_byte..base_byte + 2 * byte_span].split_at_mut(byte_span);
+                bands.as_bytes_mut()[base_byte..base_byte + 2 * byte_span].split_at_mut(byte_span);
             for i in 0..span {
                 let off = i * stride_bytes;
                 ops.lch_butterfly_fwd(
@@ -767,7 +779,7 @@ fn band_lch_inverse(bands: &mut BandMatrix, count: usize, omega: &[u16], ops: Ba
             let twiddle = omega[start >> b];
             let base_byte = start * stride_bytes;
             let (left_slice, right_slice) =
-                bands.data[base_byte..base_byte + 2 * byte_span].split_at_mut(byte_span);
+                bands.as_bytes_mut()[base_byte..base_byte + 2 * byte_span].split_at_mut(byte_span);
             for i in 0..span {
                 let off = i * stride_bytes;
                 ops.lch_butterfly_inv(
@@ -825,7 +837,8 @@ fn band_poly_mul_scalar_acc(
         }
         let copy_bytes = a_len * band_stride;
         let src_start = a_start * band_stride;
-        scratch.data[..copy_bytes].copy_from_slice(&a.data[src_start..src_start + copy_bytes]);
+        scratch.as_bytes_mut()[..copy_bytes]
+            .copy_from_slice(&a.as_bytes()[src_start..src_start + copy_bytes]);
 
         band_monomial_to_novel(scratch, fft_len, ops);
         band_lch_forward(scratch, fft_len, &tables.omega, ops);
@@ -1896,6 +1909,7 @@ impl TransformSyndromeAcc {
             .iter()
             .map(|&idx| base_values[idx])
             .collect();
+        let caller_cap = requested_chunk_size.min(slice_size).max(1);
 
         // When M is large or memory budget for tree stack exceeds ~96 MiB at >= 32 KiB chunks,
         // prefer streaming CRT buckets whose working buffer is independent of N and M.
@@ -1914,10 +1928,7 @@ impl TransformSyndromeAcc {
                 let per_strip = depth.saturating_mul(m).saturating_mul(STRIP_BYTES).max(1);
                 let max_strips = (96 * 1024 * 1024 / per_strip).max(1);
                 let budget_chunk = max_strips.saturating_mul(STRIP_BYTES);
-                let chosen = requested_chunk_size
-                    .min(budget_chunk)
-                    .min(slice_size.max(1))
-                    .max(STRIP_BYTES.min(slice_size.max(1)));
+                let chosen = caller_cap.min(budget_chunk);
                 let pre = precompute_power_sum(&active_bases, first_exp, count);
                 return (
                     Self {
@@ -1946,10 +1957,7 @@ impl TransformSyndromeAcc {
         let budget = 64 * 1024 * 1024usize;
         let max_crt_chunk =
             ((budget / (slots_needed + m).max(1)) / STRIP_BYTES).max(4) * STRIP_BYTES;
-        let chosen = requested_chunk_size
-            .min(max_crt_chunk)
-            .min(slice_size.max(1))
-            .max(STRIP_BYTES.min(slice_size.max(1)));
+        let chosen = caller_cap.min(max_crt_chunk);
 
         let mut buckets = Vec::new();
         if pre.prefer_u_outer {
@@ -2767,5 +2775,25 @@ mod tests {
                 );
             }
         }
+
+        // Verify TransformSyndromeAcc never raises chunk size above caller's requested limit.
+        let avail_bases = RecoveryBlockEncoder::new(16_384, 2048)
+            .base_values()
+            .to_vec();
+        let avail_idx: Vec<usize> = (0..2048).collect();
+        let exps: Vec<u16> = (0..256u16).collect();
+        let plan = choose_eval_plan(avail_idx.len(), &exps);
+        let (_, capped_4k) =
+            TransformSyndromeAcc::new(&avail_bases, &avail_idx, &exps, 4096, 16_384, plan);
+        assert!(capped_4k <= 4096, "expected <= 4096, got {capped_4k}");
+        let (_, capped_crt) = TransformSyndromeAcc::new(
+            &avail_bases,
+            &avail_idx,
+            &exps,
+            4096,
+            16_384,
+            EvalPlan::Crt255x257,
+        );
+        assert!(capped_crt <= 4096, "expected <= 4096, got {capped_crt}");
     }
 }

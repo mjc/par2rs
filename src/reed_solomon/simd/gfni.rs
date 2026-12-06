@@ -671,12 +671,14 @@ pub unsafe fn flush_gfni_tile_slots(
                 );
             }
         } else {
+            let mut tmp_tile = [0u8; GFNI_TILE_BYTES];
             for (slot_idx, slot_data) in slots.iter().enumerate() {
-                let dst_slice = std::slice::from_raw_parts_mut(
+                prepare_gfni_avx512(&slot_data[byte_start..byte_end], &mut tmp_tile);
+                std::ptr::copy_nonoverlapping(
+                    tmp_tile.as_ptr(),
                     slab_base.add(slot_idx * GFNI_TILE_BYTES),
                     GFNI_TILE_BYTES,
                 );
-                prepare_gfni_avx512(&slot_data[byte_start..byte_end], dst_slice);
             }
         }
 
@@ -765,17 +767,20 @@ pub unsafe fn flush_gfni_tile_slots(
                 let mut tail_slab = AlignedGfniTileSlab(
                     [const { std::mem::MaybeUninit::uninit() }; GFNI_BATCH_CAP * GFNI_TILE_BYTES],
                 );
-                let active_tail = std::slice::from_raw_parts_mut(
-                    tail_slab.0.as_mut_ptr() as *mut u8,
-                    batch_len * tail_bytes,
-                );
+                let tail_base = tail_slab.0.as_mut_ptr().cast::<u8>();
+                let mut tmp_tail = [0u8; GFNI_TILE_BYTES];
                 for (slot_idx, slot_data) in slots.iter().enumerate() {
-                    let dst_start = slot_idx * tail_bytes;
                     prepare_gfni_avx512(
                         &slot_data[tail_byte_start..chunk_len],
-                        &mut active_tail[dst_start..dst_start + tail_bytes],
+                        &mut tmp_tail[..tail_bytes],
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        tmp_tail.as_ptr(),
+                        tail_base.add(slot_idx * tail_bytes),
+                        tail_bytes,
                     );
                 }
+                let active_tail = std::slice::from_raw_parts(tail_base, batch_len * tail_bytes);
                 mul_add_gfni_tail_tile_all_outputs_avx512(
                     active_tail,
                     tail_bytes,
@@ -1008,6 +1013,70 @@ mod tests {
             }
             assert_eq!(&roundtrip[..src.len()], src.as_slice());
             assert!(roundtrip[src.len()..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn gfni_partial_129_and_tail_chunks_match_scalar() {
+        if !is_gfni_avx512_supported() {
+            return;
+        }
+        let source_count = 6usize;
+        let output_count = 5usize;
+        let coeffs: Vec<u16> = (0..source_count * output_count)
+            .map(|i| ((i * 73 + 1) & 0xFFFF) as u16)
+            .collect();
+        let source_indices: Vec<usize> = (0..source_count).collect();
+
+        // 129 -> 1 partial full tile (padded 256); 33 -> 1 tail pair (128); 385 -> 1 full + 1 tail (128).
+        for &chunk_len in &[33usize, 129, 257, 385] {
+            let padded_bytes = gfni_padded_bytes(chunk_len);
+            let inputs: Vec<Vec<u8>> = (0..source_count)
+                .map(|s| {
+                    (0..chunk_len)
+                        .map(|i| ((i * 19 + s * 23 + 5) & 0xFF) as u8)
+                        .collect()
+                })
+                .collect();
+            let slot_refs: Vec<&[u8]> = inputs.iter().map(|v| v.as_slice()).collect();
+
+            let mut output_tiles = vec![0u8; output_count * padded_bytes];
+            let mut batch_tables = vec![GfniTable::zeroed(); output_count * GFNI_BATCH_CAP];
+            unsafe {
+                flush_gfni_tile_slots(
+                    &mut batch_tables,
+                    &coeffs,
+                    source_count,
+                    output_count,
+                    &source_indices,
+                    chunk_len,
+                    &mut output_tiles,
+                    Some(&slot_refs),
+                    &[],
+                );
+            }
+
+            for o in 0..output_count {
+                let mut expected = vec![0u8; chunk_len];
+                for s in 0..source_count {
+                    let tbl = build_split_mul_table(Galois16::new(coeffs[o * source_count + s]));
+                    process_slice_multiply_add(&inputs[s], &mut expected, &tbl);
+                }
+                let mut got = vec![0u8; chunk_len];
+                unsafe {
+                    finish_gfni_output_tiles_avx512(
+                        &output_tiles,
+                        output_count,
+                        chunk_len,
+                        o,
+                        &mut got,
+                    );
+                }
+                assert_eq!(
+                    got, expected,
+                    "GFNI partial/tail mismatch chunk_len={chunk_len} o={o}"
+                );
+            }
         }
     }
 }

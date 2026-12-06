@@ -1033,15 +1033,17 @@ pub unsafe fn flush_shuffle2x_tile_slots(
         } else {
             let valid_len = byte_end - byte_start;
             let written = shuffle2x_padded_bytes(valid_len);
+            let mut tmp_tile = [0u8; SHUFFLE2X_TILE_BYTES];
             for (slot_idx, slot_data) in slots.iter().enumerate() {
-                let dst_slice = std::slice::from_raw_parts_mut(
+                prepare_shuffle2x_avx2(&slot_data[byte_start..byte_end], &mut tmp_tile);
+                if written < SHUFFLE2X_TILE_BYTES {
+                    tmp_tile[written..].fill(0);
+                }
+                std::ptr::copy_nonoverlapping(
+                    tmp_tile.as_ptr(),
                     slab_base.add(slot_idx * SHUFFLE2X_TILE_BYTES),
                     SHUFFLE2X_TILE_BYTES,
                 );
-                prepare_shuffle2x_avx2(&slot_data[byte_start..byte_end], dst_slice);
-                if written < SHUFFLE2X_TILE_BYTES {
-                    dst_slice[written..].fill(0);
-                }
             }
         }
 
@@ -1139,17 +1141,20 @@ pub unsafe fn flush_shuffle2x_tile_slots(
                     [const { std::mem::MaybeUninit::uninit() };
                         SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
                 );
-                let active_tail = std::slice::from_raw_parts_mut(
-                    tail_slab.0.as_mut_ptr() as *mut u8,
-                    batch_len * tail_bytes,
-                );
+                let tail_base = tail_slab.0.as_mut_ptr().cast::<u8>();
+                let mut tmp_tail = [0u8; SHUFFLE2X_TILE_BYTES];
                 for (slot_idx, slot_data) in slots.iter().enumerate() {
-                    let dst_start = slot_idx * tail_bytes;
                     prepare_shuffle2x_avx2(
                         &slot_data[tail_byte_start..chunk_len],
-                        &mut active_tail[dst_start..dst_start + tail_bytes],
+                        &mut tmp_tail[..tail_bytes],
+                    );
+                    std::ptr::copy_nonoverlapping(
+                        tmp_tail.as_ptr(),
+                        tail_base.add(slot_idx * tail_bytes),
+                        tail_bytes,
                     );
                 }
+                let active_tail = std::slice::from_raw_parts(tail_base, batch_len * tail_bytes);
                 apply_scheduled_tile(
                     active_tail,
                     tail_bytes,
@@ -1420,7 +1425,7 @@ mod tests {
         ];
         let source_indices: Vec<usize> = vec![0, 1, 3, 5, 6];
 
-        for len in [17usize, 1000, 1024, 2111] {
+        for len in [17usize, 33, 65, 993, 1000, 1024, 1057, 2111] {
             let padded = super::shuffle2x_padded_bytes(len);
             let inputs: Vec<Vec<u8>> = source_indices
                 .iter()

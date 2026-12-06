@@ -19,7 +19,7 @@
 //! Uses James Plank's "Screaming Fast Galois Field Arithmetic" technique adapted
 //! for 16-bit fields (see `simd_pshufb.rs` for details).
 
-use crate::reed_solomon::galois::{gcd, Galois16};
+use crate::reed_solomon::galois::{gcd, Galois16, GaloisTable};
 use crate::reed_solomon::simd::bitsliced::{
     finish_tile_bitsliced, flush_bitsliced_tile_slots, plane_words_for_bytes, tile_layout,
     BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
@@ -1120,11 +1120,78 @@ impl TiledReconstructionBackend {
         self.flush_batch_with_slots(Some(slots));
     }
 
+    /// Flush batched raw slice references directly via L1d per-tile staging without allocating `input_slab`.
+    pub(crate) fn process_direct_refs(&mut self, source_start: usize, inputs: &[&[u8]]) {
+        if inputs.is_empty() || self.chunk_len == 0 || self.output_count == 0 {
+            return;
+        }
+        if self.batch_len > 0 {
+            self.flush_batch();
+        }
+        let batch_cap = self.batch_capacity();
+        let chunk_len = self.chunk_len;
+        let mut cursor = 0usize;
+        while cursor < inputs.len() {
+            let take = batch_cap.min(inputs.len() - cursor);
+            let src_start = source_start + cursor;
+            debug_assert!(src_start + take <= self.source_count);
+            match &mut self.state {
+                TiledReconState::BitSliced {
+                    batch_source_indices,
+                    ..
+                } => {
+                    for i in 0..take {
+                        batch_source_indices[i] = src_start + i;
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                TiledReconState::GfniAvx512 {
+                    batch_source_indices,
+                    ..
+                } => {
+                    for i in 0..take {
+                        batch_source_indices[i] = src_start + i;
+                    }
+                }
+                #[cfg(target_arch = "x86_64")]
+                TiledReconState::Shuffle2xAvx2 {
+                    batch_source_indices,
+                    ..
+                } => {
+                    for i in 0..take {
+                        batch_source_indices[i] = src_start + i;
+                    }
+                }
+            }
+            let mut refs = [&[][..]; 64];
+            for (dst, &src) in refs[..take].iter_mut().zip(&inputs[cursor..cursor + take]) {
+                debug_assert!(src.len() >= chunk_len);
+                *dst = &src[..chunk_len];
+            }
+            self.batch_len = take;
+            self.flush_direct_or_slab(Some(&refs[..take]));
+            cursor += take;
+        }
+    }
+
     fn flush_batch(&mut self) {
-        self.flush_batch_with_slots(None);
+        self.flush_direct_or_slab(None);
     }
 
     fn flush_batch_with_slots(&mut self, direct_slots: Option<&[ReconBatchSlot]>) {
+        let mut slot_refs = [&[][..]; 64];
+        let chunk_len = self.chunk_len;
+        let batch_len = self.batch_len;
+        let direct_slices = direct_slots.map(|slots| {
+            for (dst, slot) in slot_refs[..batch_len].iter_mut().zip(slots.iter()) {
+                *dst = &slot.data[..chunk_len];
+            }
+            &slot_refs[..batch_len]
+        });
+        self.flush_direct_or_slab(direct_slices);
+    }
+
+    fn flush_direct_or_slab(&mut self, slot_slices: Option<&[&[u8]]>) {
         if self.batch_len == 0 || self.chunk_len == 0 || self.output_count == 0 {
             self.batch_len = 0;
             return;
@@ -1146,13 +1213,6 @@ impl TiledReconstructionBackend {
                 engine,
                 ..
             } => {
-                let mut slot_refs = [&[][..]; BATCH_CAP];
-                let slot_slices = direct_slots.map(|slots| {
-                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
-                        *dst = &slot.data[..chunk_len];
-                    }
-                    &slot_refs[..batch_len]
-                });
                 flush_bitsliced_tile_slots(
                     engine.isa(),
                     schedules,
@@ -1174,28 +1234,19 @@ impl TiledReconstructionBackend {
                 batch_tables,
                 batch_source_indices,
                 ..
-            } => {
-                let mut slot_refs = [&[][..]; GFNI_BATCH_CAP];
-                let slot_slices = direct_slots.map(|slots| {
-                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
-                        *dst = &slot.data[..chunk_len];
-                    }
-                    &slot_refs[..batch_len]
-                });
-                unsafe {
-                    flush_gfni_tile_slots(
-                        batch_tables,
-                        coeffs,
-                        source_count,
-                        output_count,
-                        &batch_source_indices[..batch_len],
-                        chunk_len,
-                        output_tiles,
-                        slot_slices,
-                        input_slab,
-                    );
-                }
-            }
+            } => unsafe {
+                flush_gfni_tile_slots(
+                    batch_tables,
+                    coeffs,
+                    source_count,
+                    output_count,
+                    &batch_source_indices[..batch_len],
+                    chunk_len,
+                    output_tiles,
+                    slot_slices,
+                    input_slab,
+                );
+            },
             #[cfg(target_arch = "x86_64")]
             TiledReconState::Shuffle2xAvx2 {
                 output_tiles,
@@ -1203,28 +1254,19 @@ impl TiledReconstructionBackend {
                 batch_tables,
                 batch_source_indices,
                 ..
-            } => {
-                let mut slot_refs = [&[][..]; SHUFFLE2X_BATCH_CAP];
-                let slot_slices = direct_slots.map(|slots| {
-                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
-                        *dst = &slot.data[..chunk_len];
-                    }
-                    &slot_refs[..batch_len]
-                });
-                unsafe {
-                    flush_shuffle2x_tile_slots(
-                        batch_tables,
-                        coeffs,
-                        source_count,
-                        output_count,
-                        &batch_source_indices[..batch_len],
-                        chunk_len,
-                        output_tiles,
-                        slot_slices,
-                        input_slab,
-                    );
-                }
-            }
+            } => unsafe {
+                flush_shuffle2x_tile_slots(
+                    batch_tables,
+                    coeffs,
+                    source_count,
+                    output_count,
+                    &batch_source_indices[..batch_len],
+                    chunk_len,
+                    output_tiles,
+                    slot_slices,
+                    input_slab,
+                );
+            },
         }
 
         self.batch_len = 0;
@@ -1412,6 +1454,19 @@ fn chunked_reconstruction_chunk_size(
     } else {
         seq_chunk_size
     }
+}
+
+#[inline]
+fn gf_pow_narrowed_exp(table: &GaloisTable, base: u16, exponent_u32: u32) -> u16 {
+    if base == 0 {
+        return 0;
+    }
+    let exp = exponent_u32 as u16;
+    if exp == 0 {
+        return 1;
+    }
+    let log_val = table.log[base as usize] as u32;
+    table.antilog[((log_val * exp as u32) % 65535) as usize]
 }
 
 fn invert_gf_matrix_flat(matrix_flat: &[u16], n: usize) -> Result<Vec<u16>, String> {
@@ -1989,15 +2044,13 @@ impl ReconstructionEngine {
         let gf_table = Galois16::table();
         let mut matrix = vec![vec![Galois16::new(0); num_missing]; num_missing];
         for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(num_missing).enumerate() {
-            let exponent = recovery_slice.exponent as u32;
+            let exponent_u32 = recovery_slice.exponent;
             for (col_idx, &global_missing_idx) in global_missing_indices.iter().enumerate() {
-                let base = self.base_values[global_missing_idx];
-                let val = if base == 0 {
-                    0
-                } else {
-                    let log_val = gf_table.log[base as usize] as u32;
-                    gf_table.antilog[((log_val * exponent) % 65535) as usize]
-                };
+                let val = gf_pow_narrowed_exp(
+                    gf_table,
+                    self.base_values[global_missing_idx],
+                    exponent_u32,
+                );
                 matrix[eq_idx][col_idx] = Galois16::new(val);
             }
         }
@@ -2014,15 +2067,17 @@ impl ReconstructionEngine {
             .collect();
         let mut slice_coefficients: Vec<Vec<u16>> = Vec::with_capacity(num_missing);
         for recovery_slice in self.recovery_slices.iter().take(num_missing) {
-            let exponent = recovery_slice.exponent as u32;
+            let exp = (recovery_slice.exponent as u16) as u32;
             let coeffs: Vec<u16> = valid_available
                 .iter()
                 .zip(avail_logs.iter())
                 .map(|(&global_idx, &log_val)| {
                     if self.base_values[global_idx] == 0 {
                         0
+                    } else if exp == 0 {
+                        1
                     } else {
-                        gf_table.antilog[((log_val as u32 * exponent) % 65535) as usize]
+                        gf_table.antilog[((log_val as u32 * exp) % 65535) as usize]
                     }
                 })
                 .collect();
@@ -2231,7 +2286,10 @@ impl ReconstructionEngine {
         } else {
             Vec::new()
         };
-        let eval_plan = if all_u16_exp && self.slice_size > 0 {
+        let eval_plan = if all_u16_exp
+            && self.slice_size > 0
+            && (requested_chunk_size >= 8192 || self.slice_size <= requested_chunk_size)
+        {
             choose_eval_plan(valid_available.len(), &exp_u16)
         } else {
             EvalPlan::Dense
@@ -2252,7 +2310,7 @@ impl ReconstructionEngine {
                 &self.base_values,
                 &valid_available,
                 &exp_u16,
-                requested_chunk_size.max(64 * 1024),
+                requested_chunk_size,
                 self.slice_size,
                 eval_plan,
             );
@@ -2822,16 +2880,14 @@ impl ReconstructionEngine {
         let gf_table = Galois16::table();
         let mut matrix = vec![0u16; n * n];
         for (eq_idx, recovery_slice) in self.recovery_slices.iter().take(n).enumerate() {
-            let exponent = recovery_slice.exponent as u32;
+            let exponent_u32 = recovery_slice.exponent;
             let row = &mut matrix[eq_idx * n..(eq_idx + 1) * n];
             for (col_idx, &global_missing_idx) in global_missing_indices.iter().enumerate() {
-                let base = self.base_values[global_missing_idx];
-                row[col_idx] = if base == 0 {
-                    0
-                } else {
-                    let log_val = gf_table.log[base as usize] as u32;
-                    gf_table.antilog[((log_val * exponent) % 65535) as usize]
-                };
+                row[col_idx] = gf_pow_narrowed_exp(
+                    gf_table,
+                    self.base_values[global_missing_idx],
+                    exponent_u32,
+                );
             }
         }
         invert_gf_matrix_flat(&matrix, n).map_err(|e| format!("Failed to invert matrix: {}", e))
@@ -4556,5 +4612,103 @@ mod tests {
         for &m in &missing_indices {
             assert_eq!(writers[&m], all_slices[m], "mismatch at missing slice {m}");
         }
+    }
+
+    #[test]
+    fn prepare_and_reconstruct_preserve_wide_u32_exponents() {
+        let slice_size = 64usize;
+        let total_slices = 5usize;
+        let all_slices: Vec<Vec<u8>> = (0..total_slices)
+            .map(|s| {
+                (0..slice_size)
+                    .map(|b| ((s * 29 + b * 11 + 3) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+        let refs: Vec<&[u8]> = all_slices.iter().map(|v| v.as_slice()).collect();
+
+        // Build seed engine only to inspect its PAR2 base_values.
+        let seed_engine = ReconstructionEngine::new(slice_size, total_slices, vec![]);
+        // 65536 narrows to 0; u32::MAX - 1 narrows to 65534 (distinct mod 65535 -> invertible).
+        let wide_exps = [65536u32, u32::MAX - 1];
+        let packets: Vec<RecoverySlicePacket> = wide_exps
+            .iter()
+            .map(|&wide_exp| {
+                let mut rec = vec![0u8; slice_size];
+                for (idx, src) in refs.iter().enumerate() {
+                    let coeff = Galois16::new(seed_engine.base_values[idx]).pow(wide_exp as u16);
+                    let tbl = build_split_mul_table(coeff);
+                    process_slice_multiply_add(src, &mut rec, &tbl);
+                }
+                RecoverySlicePacket {
+                    length: (68 + rec.len()) as u64,
+                    md5: crate::domain::Md5Hash::new([0u8; 16]),
+                    set_id: crate::domain::RecoverySetId::new([0u8; 16]),
+                    type_of_packet: *b"PAR 2.0\0RecvSlic",
+                    exponent: wide_exp,
+                    recovery_data: rec,
+                }
+            })
+            .collect();
+
+        let engine = ReconstructionEngine::new(slice_size, total_slices, packets);
+        let missing = [1usize, 3];
+        let available: Vec<usize> = (0..total_slices).filter(|i| !missing.contains(i)).collect();
+
+        // Both prepare_reconstruction and invert_missing_matrix_flat must handle wide u32 exponents
+        // identically to prior `exponent as u16` without overflow panic.
+        let prepared = engine
+            .prepare_reconstruction(&missing, &available)
+            .expect("prepare");
+        assert_eq!(
+            prepared.coeffs.len(),
+            missing.len() * (missing.len() + available.len())
+        );
+        let inv_flat = engine
+            .invert_missing_matrix_flat(&missing)
+            .expect("invert_flat");
+        assert_eq!(inv_flat.len(), 4);
+
+        let mut avail_map: HashMap<usize, Vec<u8>> = HashMap::default();
+        for &idx in &available {
+            avail_map.insert(idx, all_slices[idx].clone());
+        }
+        let res = engine.reconstruct_missing_slices_global(&avail_map, &missing, total_slices);
+        assert!(
+            res.success,
+            "wide exponent repair failed: {:?}",
+            res.error_message
+        );
+        for &m in &missing {
+            assert_eq!(res.reconstructed_slices[&m], all_slices[m]);
+        }
+
+        // Also exercise u32::MAX (exponent 65535 -> coeff 1) without u32 multiplication overflow.
+        let mut rec_max = vec![0u8; slice_size];
+        for (idx, src) in refs.iter().enumerate() {
+            let coeff = Galois16::new(seed_engine.base_values[idx]).pow(u32::MAX as u16);
+            let tbl = build_split_mul_table(coeff);
+            process_slice_multiply_add(src, &mut rec_max, &tbl);
+        }
+        let pkt_max = RecoverySlicePacket {
+            length: (68 + rec_max.len()) as u64,
+            md5: crate::domain::Md5Hash::new([0u8; 16]),
+            set_id: crate::domain::RecoverySetId::new([0u8; 16]),
+            type_of_packet: *b"PAR 2.0\0RecvSlic",
+            exponent: u32::MAX,
+            recovery_data: rec_max,
+        };
+        let eng_max = ReconstructionEngine::new(slice_size, total_slices, vec![pkt_max]);
+        let mut avail_one: HashMap<usize, Vec<u8>> = HashMap::default();
+        for idx in [0usize, 1, 3, 4] {
+            avail_one.insert(idx, all_slices[idx].clone());
+        }
+        let res_max = eng_max.reconstruct_missing_slices_global(&avail_one, &[2], total_slices);
+        assert!(
+            res_max.success,
+            "u32::MAX repair failed: {:?}",
+            res_max.error_message
+        );
+        assert_eq!(res_max.reconstructed_slices[&2], all_slices[2]);
     }
 }

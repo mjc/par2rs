@@ -204,9 +204,15 @@ impl RecoveryBlockEncoder {
             return Ok(exponents.iter().copied().zip(outputs).collect());
         }
 
-        if exponents.len() >= 2 && self.block_size >= 64 {
-            let output_count = exponents.len();
-            let source_count = self.total_input_blocks;
+        let output_count = exponents.len();
+        let source_count = self.total_input_blocks;
+        if output_count >= 4
+            && source_count >= 8
+            && source_count
+                .saturating_mul(output_count)
+                .saturating_mul(self.block_size)
+                >= 512 * 1024
+        {
             let gf_table = Galois16::table();
             let mut coeffs = vec![0u16; output_count * source_count];
             for (out_idx, &exp) in exponents.iter().enumerate() {
@@ -236,12 +242,15 @@ impl RecoveryBlockEncoder {
             };
 
             let mut offset = 0usize;
+            let mut chunk_refs: Vec<&[u8]> = Vec::with_capacity(source_count);
             while offset < self.block_size {
                 let chunk_len = (self.block_size - offset).min(chunk_size);
                 backend.begin_chunk(chunk_len);
-                for (src_idx, src) in input_blocks.iter().enumerate() {
-                    backend.add_input(src_idx, &src[offset..offset + chunk_len]);
+                chunk_refs.clear();
+                for &src in input_blocks {
+                    chunk_refs.push(&src[offset..offset + chunk_len]);
                 }
+                backend.process_direct_refs(0, &chunk_refs);
                 if chunk_size >= self.block_size {
                     backend.finish_chunk_into(&mut outputs);
                 } else {
@@ -258,7 +267,7 @@ impl RecoveryBlockEncoder {
             return Ok(exponents.iter().copied().zip(outputs).collect());
         }
 
-        // Fallback for single recovery exponent or tiny blocks
+        // Lightweight path for small encode jobs avoids allocating tiled slabs/tables
         exponents
             .par_iter()
             .map(|&exponent| {
