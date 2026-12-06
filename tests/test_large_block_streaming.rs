@@ -310,6 +310,16 @@ fn staged_create_bounded_volume_pool_limited_fallback_and_overwrite() {
     let src = tmp.path().join("bounded_vols.bin");
     write_deterministic_file(&src, 4096 * 2, 100);
     let lim_par2 = tmp.path().join("limited_fallback.par2");
+
+    // Zero memory_limit must be rejected during builder validation.
+    assert!(CreateContextBuilder::new()
+        .output_name(lim_par2.to_str().unwrap())
+        .source_files(vec![src.clone()])
+        .block_size(4096)
+        .recovery_block_count(1)
+        .memory_limit(0)
+        .build()
+        .is_err());
     let mut lim_ctx = CreateContextBuilder::new()
         .output_name(lim_par2.to_str().unwrap())
         .source_files(vec![src.clone()])
