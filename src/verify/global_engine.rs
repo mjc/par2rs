@@ -78,13 +78,18 @@ type LocalBlockMap = HashMap<(Md5Hash, Crc32Value), SmallVec<[(FileId, u32); 2]>
 /// simultaneous file MD5, block CRC32, and block MD5 computation.
 const L1_HASH_CHUNK_SIZE: usize = 16 * 1024;
 
-/// Target buffer size (3 MiB) for each buffer in the double-buffered parallel
-/// Phase 1 loop (yields 16 blocks / ~2.05 MiB per buffer for ~131 KiB blocks).
+/// Target buffer size (3 MiB) for scalar/narrow-SIMD Phase 1 batching.
 const PARALLEL_BATCH_TARGET_BYTES: usize = 3 * 1024 * 1024;
+/// Maximum single-buffer byte budget (18 MiB) when filling wide SIMD MD5
+/// lanes (`8`/`16`) on multi-gigabyte inputs whose PAR2 block size is ~1-4 MiB
+/// (for example 2 GiB / 2000 blocks = 1,073,744 B, where 16 blocks = 16.38 MiB).
+const SIMD_BATCH_MAX_BYTES: usize = 18 * 1024 * 1024;
 /// Maximum number of blocks per parallel Phase 1 batch.
 const PARALLEL_MAX_BATCH_BLOCKS: usize = 16;
 /// Skip parallel batch double-buffering for gigantic (> 8 MiB) single blocks.
 const PARALLEL_MAX_SINGLE_BLOCK_BYTES: usize = 8 * 1024 * 1024;
+/// Consecutive aligned block matches in Phase 2 before re-entering batched SIMD scanning.
+const PHASE2_REENTRY_MATCH_STREAK: usize = 2;
 /// Byte threshold for PAR2's 16 KiB file prefix MD5.
 const HASH_16K_THRESHOLD: u64 = 16 * 1024;
 
@@ -143,11 +148,27 @@ impl StreamingFileMd5 {
     }
 }
 
-/// File-level MD5 accumulator carried into Phase 2 fallback from either the
-/// single-threaded `DualMd5` path or the parallel `StreamingFileMd5` path.
+/// File-level MD5 accumulator carried across batched Phase 1 and Phase 2 fallback.
+#[derive(Clone)]
 enum Phase2FileHasher {
     DualLane(crate::checksum::HashAccumulator),
     Streaming(StreamingFileMd5),
+}
+
+/// Exit state from a batched SIMD aligned scanning segment.
+enum BatchedSegmentExit {
+    /// Reached EOF cleanly with all aligned blocks matched.
+    CompletedEof,
+    /// First read at offset 0 failed with an I/O error before any data was read.
+    IoErrorBeforeData,
+    /// Encountered an I/O error after scanning some data; caller should stop.
+    StoppedOnIoError,
+    /// Encountered an aligned block mismatch; `buffer`, `state`, and `file_hasher`
+    /// are positioned at the mismatch boundary for Phase 2 rolling-CRC scanning.
+    Mismatch {
+        initial_crc: Crc32Value,
+        at_eof: bool,
+    },
 }
 
 impl Phase2FileHasher {
@@ -262,10 +283,14 @@ fn should_use_batched_phase1(
         return true;
     }
     // On x86_64 with AVX2/AVX-512F, single-core FileMd5Hasher (asm) + SIMD
-    // multi-buffer block MD5 (6.4-10.0 GB/s) outperforms scalar 2-way DualMd5.
+    // multi-buffer block MD5 (6.3-10.0 GB/s) outperforms scalar 2-way DualMd5
+    // once a batch has at least 4 blocks; at 2 blocks it falls back to md5x2
+    // and would run slower than DualMd5.
     #[cfg(target_arch = "x86_64")]
     {
+        let batch_blocks = parallel_batch_blocks(block_size);
         crate::checksum::md5mb::active_md5_lanes() >= 8
+            && batch_blocks >= 4
             && actual_len >= (block_size as u64).saturating_mul(8)
     }
     #[cfg(not(target_arch = "x86_64"))]
@@ -276,6 +301,35 @@ fn should_use_batched_phase1(
 
 #[inline]
 fn parallel_batch_blocks(block_size: usize) -> usize {
+    let lanes = crate::checksum::md5mb::active_md5_lanes();
+    if lanes >= 8 {
+        let max_by_bytes = SIMD_BATCH_MAX_BYTES / block_size;
+        if lanes >= 16 {
+            if max_by_bytes >= 16 {
+                return PARALLEL_MAX_BATCH_BLOCKS;
+            }
+            if max_by_bytes >= 8 {
+                return 8;
+            }
+            if max_by_bytes >= 4 {
+                return 4;
+            }
+            return 2;
+        }
+        // 8-lane SIMD (AVX2 / ARM64 NEON 2x4): use 16 blocks (2 waves) for
+        // <= 256 KiB blocks so single-file Rayon fan-out can run two waves in
+        // parallel, and 8 blocks up to ~2.25 MiB blocks for multi-GB inputs.
+        if block_size <= 256 * 1024 {
+            return PARALLEL_MAX_BATCH_BLOCKS;
+        }
+        if max_by_bytes >= 8 {
+            return 8;
+        }
+        if max_by_bytes >= 4 {
+            return 4;
+        }
+        return 2;
+    }
     let raw = (PARALLEL_BATCH_TARGET_BYTES / block_size).clamp(2, PARALLEL_MAX_BATCH_BLOCKS);
     // Keep even block counts (>= 2) so all full blocks pair cleanly in `compress_2x`.
     (raw & !1).max(2)
@@ -890,7 +944,7 @@ impl GlobalVerificationEngine {
         use crate::verify::scanner_state::ScannerState;
         use crate::verify::types::{BlockSize, BufferPosition, BufferSize, ScanBuffer};
         use std::fs::File;
-        use std::io::{Read, Seek, SeekFrom};
+        use std::io::Read;
 
         let block_size = BlockSize::new(self.block_table.block_size() as usize);
         let block_size_usize = block_size.as_usize();
@@ -922,7 +976,6 @@ impl GlobalVerificationEngine {
             expected_file_id.and_then(|fid| SuggestedBlock::from_file(&self.block_table, fid, 0));
 
         let mut dual_hasher: Option<DualMd5> = None;
-        let mut streaming_file_md5: Option<StreamingFileMd5> = None;
         let mut file_hasher: Option<Phase2FileHasher> = None;
         let mut aligned_complete = true;
         let mut at_eof = false;
@@ -933,6 +986,25 @@ impl GlobalVerificationEngine {
         state.scan_metadata.found_blocks.reserve(expected_blocks);
 
         let use_parallel_batch_tasks = parallel && rayon::current_num_threads() > 1;
+        let batch_blocks = parallel_batch_blocks(block_size_usize);
+        let batch_capacity = batch_blocks * block_size_usize;
+        let mut curr_buf: Vec<u8> = Vec::new();
+        let mut next_buf: Vec<u8> = Vec::new();
+        let mut block_hashes: Vec<(Md5Hash, Crc32Value)> = Vec::new();
+
+        let can_reenter_batched = block_size_usize > 0
+            && block_size_usize <= PARALLEL_MAX_SINGLE_BLOCK_BYTES
+            && (use_parallel_batch_tasks || {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    crate::checksum::md5mb::active_md5_lanes() >= 8 && batch_blocks >= 4
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    false
+                }
+            });
+
         if should_use_batched_phase1(
             parallel,
             block_size_usize,
@@ -941,326 +1013,49 @@ impl GlobalVerificationEngine {
         ) {
             // PHASE 1 (BATCHED SIMD): Double-buffered batched aligned scanning.
             // Uses SIMD multi-buffer MD5 (`md5mb`) for aligned block checksums,
-            // overlapping with single-stream `file_md5` and next-batch prefetching
+            // overlapping with single-stream `file_hasher` and next-batch prefetching
             // when per-file Rayon fan-out is enabled.
-            let batch_blocks = parallel_batch_blocks(block_size_usize);
-            let batch_capacity = batch_blocks * block_size_usize;
-            let mut curr_buf = vec![0u8; batch_capacity];
-            let mut next_buf = if use_parallel_batch_tasks {
-                vec![0u8; batch_capacity]
-            } else {
-                Vec::new()
-            };
-            let mut block_hashes =
-                vec![(Md5Hash::new([0u8; 16]), Crc32Value::new(0)); batch_blocks];
-
-            let first_read = read_full_or_eof(&mut file, &mut curr_buf);
-            if first_read.bytes_read == 0 && first_read.hit_error {
-                return (local_block_map, FileScanMetadata::new());
+            curr_buf.resize(batch_capacity, 0);
+            if use_parallel_batch_tasks {
+                next_buf.resize(batch_capacity, 0);
             }
-            let mut curr_len = first_read.bytes_read;
-            let mut curr_hit_error = first_read.hit_error;
-            let mut curr_file_offset: u64 = 0;
-            let mut file_md5 = (compute_file_hashes && !curr_hit_error).then(StreamingFileMd5::new);
+            block_hashes.resize(batch_blocks, (Md5Hash::new([0u8; 16]), Crc32Value::new(0)));
+            file_hasher =
+                compute_file_hashes.then(|| Phase2FileHasher::Streaming(StreamingFileMd5::new()));
 
-            if curr_len == 0 {
-                at_eof = true;
-            } else {
-                loop {
-                    let full_blocks = curr_len / block_size_usize;
-                    let full_bytes = full_blocks * block_size_usize;
-                    let remainder = curr_len - full_bytes;
-                    let curr_is_eof = !curr_hit_error && curr_len < batch_capacity;
-                    let can_prefetch = use_parallel_batch_tasks && !curr_hit_error && !curr_is_eof;
-
-                    if full_blocks == 0 {
-                        if curr_hit_error {
-                            file_md5 = None;
-                            state.bytes_in_buffer = BufferSize::new(0);
-                            break;
-                        }
-                        if remainder > 0 {
-                            state.buffer_position = BufferPosition::zero();
-                            let partial_data = &curr_buf[..remainder];
-                            if let Some(ref mut fmd5) = file_md5 {
-                                fmd5.update(partial_data);
-                            }
-                            self.try_match_partial_block_with_hint(
-                                partial_data,
-                                block_size_usize,
-                                &mut local_block_map,
-                                &mut state,
-                                &mut suggested_next,
-                            );
-                            state.bytes_processed.advance_by_bytes(remainder as u64);
-                        }
-                        state.bytes_in_buffer = BufferSize::new(0);
-                        at_eof = true;
-                        break;
-                    }
-
-                    let md5_before_batch = file_md5.clone();
-                    let mut prefetch_result: Option<BatchReadOutcome> = None;
-
-                    if let Some(ref mut fmd5) = file_md5 {
-                        if use_parallel_batch_tasks {
-                            rayon::join(
-                                || fmd5.update(&curr_buf[..full_bytes]),
-                                || {
-                                    if can_prefetch {
-                                        rayon::join(
-                                            || {
-                                                hash_aligned_blocks_mb_into(
-                                                    &curr_buf[..full_bytes],
-                                                    block_size_usize,
-                                                    full_blocks,
-                                                    true,
-                                                    &mut block_hashes[..full_blocks],
-                                                );
-                                            },
-                                            || {
-                                                prefetch_result = Some(read_full_or_eof(
-                                                    &mut file,
-                                                    &mut next_buf,
-                                                ));
-                                            },
-                                        );
-                                    } else {
-                                        hash_aligned_blocks_mb_into(
-                                            &curr_buf[..full_bytes],
-                                            block_size_usize,
-                                            full_blocks,
-                                            true,
-                                            &mut block_hashes[..full_blocks],
-                                        );
-                                    }
-                                },
-                            );
-                        } else {
-                            fmd5.update(&curr_buf[..full_bytes]);
-                            hash_aligned_blocks_mb_into(
-                                &curr_buf[..full_bytes],
-                                block_size_usize,
-                                full_blocks,
-                                false,
-                                &mut block_hashes[..full_blocks],
-                            );
-                        }
-                    } else if can_prefetch {
-                        rayon::join(
-                            || {
-                                hash_aligned_blocks_mb_into(
-                                    &curr_buf[..full_bytes],
-                                    block_size_usize,
-                                    full_blocks,
-                                    use_parallel_batch_tasks,
-                                    &mut block_hashes[..full_blocks],
-                                );
-                            },
-                            || {
-                                prefetch_result = Some(read_full_or_eof(&mut file, &mut next_buf));
-                            },
-                        );
-                    } else {
-                        hash_aligned_blocks_mb_into(
-                            &curr_buf[..full_bytes],
-                            block_size_usize,
-                            full_blocks,
-                            use_parallel_batch_tasks,
-                            &mut block_hashes[..full_blocks],
-                        );
-                    }
-
-                    let mut mismatch_block_idx: Option<usize> = None;
-                    for (i, &(md5_hash, crc32)) in block_hashes[..full_blocks].iter().enumerate() {
-                        state.buffer_position = BufferPosition::new(i * block_size_usize);
-                        let matched = self.match_checksums_with_hint(
-                            md5_hash,
-                            crc32,
-                            &mut local_block_map,
-                            &mut state,
-                            &mut suggested_next,
-                        );
-                        if !matched.is_match() {
-                            mismatch_block_idx = Some(i);
-                            break;
-                        }
-                    }
-
-                    if let Some(mismatch_i) = mismatch_block_idx {
-                        // Reconstruct exact Phase 2 state at the first mismatched block boundary.
-                        let mismatch_pos = mismatch_i * block_size_usize;
-                        let mismatch_offset = curr_file_offset + mismatch_pos as u64;
-
-                        buffer = ScanBuffer::with_capacity(buffer_capacity);
-                        let avail_in_curr = curr_len - mismatch_pos;
-                        let take_curr = avail_in_curr.min(buffer_capacity);
-                        buffer.as_mut_slice()[..take_curr]
-                            .copy_from_slice(&curr_buf[mismatch_pos..mismatch_pos + take_curr]);
-
-                        let mut loaded = take_curr;
-                        let mut hit_eof = curr_is_eof && take_curr == avail_in_curr;
-                        let mut io_ok = !curr_hit_error;
-
-                        if curr_hit_error {
-                            // Do not attempt further reads or treat error truncation as EOF.
-                            hit_eof = true;
-                        } else if loaded < buffer_capacity && !curr_is_eof {
-                            match prefetch_result {
-                                Some(outcome) => {
-                                    let take_next =
-                                        outcome.bytes_read.min(buffer_capacity - loaded);
-                                    if take_next > 0 {
-                                        buffer.as_mut_slice()[loaded..loaded + take_next]
-                                            .copy_from_slice(&next_buf[..take_next]);
-                                        loaded += take_next;
-                                    }
-                                    if outcome.hit_error {
-                                        io_ok = false;
-                                        hit_eof = true;
-                                    } else if outcome.bytes_read < batch_capacity
-                                        && take_next == outcome.bytes_read
-                                    {
-                                        hit_eof = true;
-                                    }
-                                }
-                                None => {
-                                    if file
-                                        .seek(SeekFrom::Start(mismatch_offset + loaded as u64))
-                                        .is_ok()
-                                    {
-                                        match buffer.read_into_slice(&mut file, loaded) {
-                                            Ok(n) => {
-                                                loaded += n;
-                                                if loaded < buffer_capacity {
-                                                    hit_eof = true;
-                                                }
-                                            }
-                                            Err(_) => {
-                                                io_ok = false;
-                                                hit_eof = true;
-                                            }
-                                        }
-                                    } else {
-                                        io_ok = false;
-                                        hit_eof = true;
-                                    }
-                                }
-                            }
-                        }
-
-                        if io_ok && !hit_eof {
-                            let resume_offset = mismatch_offset + loaded as u64;
-                            if file.seek(SeekFrom::Start(resume_offset)).is_err() {
-                                io_ok = false;
-                                hit_eof = true;
-                            }
-                        }
-
-                        state.bytes_processed.advance_by_bytes(mismatch_pos as u64);
-                        state.buffer_position = BufferPosition::zero();
-                        state.bytes_in_buffer = BufferSize::new(loaded);
-                        if mismatch_offset > 0 {
-                            state.scan_phase.mark_advanced();
-                        }
-
-                        if io_ok {
-                            if let Some(mut fmd5) = md5_before_batch {
-                                fmd5.update(&curr_buf[..mismatch_pos]);
-                                fmd5.update(&buffer.as_slice()[..loaded]);
-                                file_hasher = Some(Phase2FileHasher::Streaming(fmd5));
-                            }
-                        }
-                        file_md5 = None;
-                        phase2_initial_crc = Some(block_hashes[mismatch_i].1);
-                        at_eof = hit_eof;
-                        aligned_complete = false;
-                        break;
-                    }
-
-                    // All full blocks in this batch matched.
-                    state.bytes_processed.advance_by_bytes(full_bytes as u64);
-                    curr_file_offset += full_bytes as u64;
-                    state.buffer_position = BufferPosition::zero();
-                    if report_progress {
-                        Self::report_progress(reporter_lock, &state, file_size);
-                    }
-
-                    if curr_hit_error {
-                        // All complete blocks preceding the I/O error are recorded; stop
-                        // without treating trailing bytes as EOF or publishing a full digest.
-                        file_md5 = None;
-                        state.bytes_in_buffer = BufferSize::new(0);
-                        break;
-                    }
-
-                    if remainder > 0 {
-                        let partial_data = &curr_buf[full_bytes..curr_len];
-                        if let Some(ref mut fmd5) = file_md5 {
-                            fmd5.update(partial_data);
-                        }
-                        self.try_match_partial_block_with_hint(
-                            partial_data,
-                            block_size_usize,
-                            &mut local_block_map,
-                            &mut state,
-                            &mut suggested_next,
-                        );
-                        state.bytes_processed.advance_by_bytes(remainder as u64);
-                        state.bytes_in_buffer = BufferSize::new(0);
-                        at_eof = true;
-                        break;
-                    }
-
-                    if curr_is_eof {
-                        state.bytes_in_buffer = BufferSize::new(0);
-                        at_eof = true;
-                        break;
-                    }
-
-                    let next_read = if use_parallel_batch_tasks {
-                        prefetch_result
-                    } else {
-                        Some(read_full_or_eof(&mut file, &mut curr_buf))
-                    };
-
-                    match next_read {
-                        Some(BatchReadOutcome {
-                            bytes_read: 0,
-                            hit_error: false,
-                        }) => {
-                            state.bytes_in_buffer = BufferSize::new(0);
-                            at_eof = true;
-                            break;
-                        }
-                        Some(BatchReadOutcome {
-                            bytes_read: 0,
-                            hit_error: true,
-                        })
-                        | None => {
-                            file_md5 = None;
-                            state.bytes_in_buffer = BufferSize::new(0);
-                            break;
-                        }
-                        Some(BatchReadOutcome {
-                            bytes_read: n,
-                            hit_error,
-                        }) => {
-                            if use_parallel_batch_tasks {
-                                std::mem::swap(&mut curr_buf, &mut next_buf);
-                            }
-                            curr_len = n;
-                            curr_hit_error = hit_error;
-                            if hit_error {
-                                file_md5 = None;
-                            }
-                            state.scan_phase.mark_advanced();
-                        }
-                    }
+            match self.run_batched_aligned_segment(
+                &mut file,
+                &mut curr_buf,
+                &mut next_buf,
+                &mut block_hashes,
+                &mut buffer,
+                0,
+                use_parallel_batch_tasks,
+                block_size,
+                file_size,
+                &mut state,
+                &mut local_block_map,
+                &mut suggested_next,
+                &mut file_hasher,
+                report_progress,
+                reporter_lock,
+            ) {
+                BatchedSegmentExit::IoErrorBeforeData => {
+                    return (local_block_map, FileScanMetadata::new());
+                }
+                BatchedSegmentExit::CompletedEof => {
+                    at_eof = true;
+                }
+                BatchedSegmentExit::StoppedOnIoError => {}
+                BatchedSegmentExit::Mismatch {
+                    initial_crc,
+                    at_eof: mismatch_eof,
+                } => {
+                    phase2_initial_crc = Some(initial_crc);
+                    at_eof = mismatch_eof;
+                    aligned_complete = false;
                 }
             }
-
-            streaming_file_md5 = file_md5;
         } else {
             // PHASE 1 (SINGLE-THREADED): Zero-Rayon-overhead DualMd5 path.
             buffer = ScanBuffer::with_capacity(buffer_capacity);
@@ -1446,6 +1241,7 @@ impl GlobalVerificationEngine {
                     std::cmp::min(self.skip_leeway.saturating_mul(2), block_size_usize);
                 let scan_skip = block_size_usize.saturating_sub(scan_distance);
                 let mut consecutive_non_matches = 0usize;
+                let mut consecutive_matches = 0usize;
 
                 loop {
                     step_count += 1;
@@ -1491,16 +1287,66 @@ impl GlobalVerificationEngine {
                     ) {
                         ScanAction::SkipBlock => {
                             consecutive_non_matches = 0;
+                            consecutive_matches = consecutive_matches.saturating_add(1);
                             // Jump forward by block size; CRC will be computed once after slide.
                             state.skip_block(block_size);
                             state.clear_rolling_crc();
                         }
                         ScanAction::AdvanceOneByte => {
-                            state.advance_one_byte();
+                            consecutive_matches = 0;
                             let table = rolling_table
                                 .get_or_insert_with(|| RollingCrcTable::new(block_size_usize));
-                            state.slide_crc_one_byte(table, &buffer, block_size);
-                            consecutive_non_matches = consecutive_non_matches.saturating_add(1);
+                            let pos = state.buffer_position.as_usize();
+                            let bytes_in_buffer = state.bytes_in_buffer.as_usize();
+                            let max_pos_for_block =
+                                bytes_in_buffer.saturating_sub(block_size_usize);
+                            let max_steps_before_skip =
+                                if self.data_skipping && scan_skip > 0 && scan_distance > 0 {
+                                    scan_distance.saturating_sub(consecutive_non_matches)
+                                } else {
+                                    usize::MAX
+                                };
+                            let steps_allowed = max_pos_for_block
+                                .min(block_size_usize)
+                                .saturating_sub(pos)
+                                .min(max_steps_before_skip);
+
+                            if steps_allowed > 0 {
+                                if let Some(crc_val) = state.rolling_crc {
+                                    // Tight register-resident rolling-CRC scan using the L1d
+                                    // 64 Kbit CRC32 prefilter to skip non-matching bytes
+                                    // without probing `FxHashMap` or re-entering outer checks.
+                                    let buf = buffer.as_slice();
+                                    let out_slice = &buf[pos..pos + steps_allowed];
+                                    let in_slice = &buf[pos + block_size_usize
+                                        ..pos + block_size_usize + steps_allowed];
+                                    let mut crc = crc_val.as_u32();
+                                    let mut advanced = 0usize;
+                                    for (&out_b, &in_b) in out_slice.iter().zip(in_slice.iter()) {
+                                        crc = table.slide(crc, in_b, out_b);
+                                        advanced += 1;
+                                        if self
+                                            .block_table
+                                            .might_contain_crc32(Crc32Value::new(crc))
+                                        {
+                                            break;
+                                        }
+                                    }
+                                    state.advance_by(advanced);
+                                    state.set_rolling_crc(Some(Crc32Value::new(crc)));
+                                    consecutive_non_matches =
+                                        consecutive_non_matches.saturating_add(advanced);
+                                } else {
+                                    state.advance_one_byte();
+                                    state.slide_crc_one_byte(table, &buffer, block_size);
+                                    consecutive_non_matches =
+                                        consecutive_non_matches.saturating_add(1);
+                                }
+                            } else {
+                                state.advance_one_byte();
+                                state.slide_crc_one_byte(table, &buffer, block_size);
+                                consecutive_non_matches = consecutive_non_matches.saturating_add(1);
+                            }
 
                             if self.data_skipping
                                 && scan_skip > 0
@@ -1540,6 +1386,71 @@ impl GlobalVerificationEngine {
                         }
                     }
 
+                    // After resynchronizing on consecutive valid blocks, re-enter batched SIMD
+                    // `md5mb` scanning so remaining intact regions of multi-GB damaged files
+                    // do not stay stuck in single-threaded scalar `compute_md5_only`.
+                    if can_reenter_batched
+                        && consecutive_matches >= PHASE2_REENTRY_MATCH_STREAK
+                        && !at_eof
+                        && state.buffer_position == BufferPosition::zero()
+                        && state.bytes_in_buffer.as_usize() == buffer_capacity
+                        && file_size
+                            .as_u64()
+                            .saturating_sub(state.bytes_processed.as_u64())
+                            >= (block_size_usize as u64).saturating_mul(4)
+                    {
+                        if curr_buf.is_empty() {
+                            curr_buf.resize(batch_capacity, 0);
+                            if use_parallel_batch_tasks {
+                                next_buf.resize(batch_capacity, 0);
+                            }
+                            block_hashes.resize(
+                                batch_blocks,
+                                (Md5Hash::new([0u8; 16]), Crc32Value::new(0)),
+                            );
+                        }
+                        let initial_avail = state.bytes_in_buffer.as_usize();
+                        curr_buf[..initial_avail]
+                            .copy_from_slice(&buffer.as_slice()[..initial_avail]);
+
+                        match self.run_batched_aligned_segment(
+                            &mut file,
+                            &mut curr_buf,
+                            &mut next_buf,
+                            &mut block_hashes,
+                            &mut buffer,
+                            initial_avail,
+                            use_parallel_batch_tasks,
+                            block_size,
+                            file_size,
+                            &mut state,
+                            &mut local_block_map,
+                            &mut suggested_next,
+                            &mut file_hasher,
+                            report_progress,
+                            reporter_lock,
+                        ) {
+                            BatchedSegmentExit::CompletedEof => {
+                                at_eof = true;
+                                break;
+                            }
+                            BatchedSegmentExit::IoErrorBeforeData
+                            | BatchedSegmentExit::StoppedOnIoError => {
+                                break;
+                            }
+                            BatchedSegmentExit::Mismatch {
+                                initial_crc,
+                                at_eof: mismatch_eof,
+                            } => {
+                                state.set_rolling_crc(Some(initial_crc));
+                                at_eof = mismatch_eof;
+                                consecutive_matches = 0;
+                                consecutive_non_matches = 0;
+                                continue;
+                            }
+                        }
+                    }
+
                     // Recompute CRC once when not preserved across a skip or slide
                     if state.rolling_crc.is_none() && state.can_fit_block(block_size) {
                         let new_crc =
@@ -1556,12 +1467,7 @@ impl GlobalVerificationEngine {
         }
 
         // Finalize single-pass file hashes (draining any unread tail if Phase 2 stopped early).
-        if let Some(stream) = streaming_file_md5 {
-            let (hash_16k, hash_full, total_bytes) = stream.finalize_with_len();
-            state.scan_metadata.actual_file_hash = Some(hash_full);
-            state.scan_metadata.actual_file_hash_16k = Some(hash_16k);
-            state.scan_metadata.actual_file_size = Some(total_bytes);
-        } else if let Some(dual) = dual_hasher {
+        if let Some(dual) = dual_hasher {
             let (hash_16k, hash_full, total_bytes) = dual.finalize_lane0_with_16k();
             state.scan_metadata.actual_file_hash = Some(hash_full);
             state.scan_metadata.actual_file_hash_16k = Some(hash_16k);
@@ -1569,6 +1475,9 @@ impl GlobalVerificationEngine {
         } else if let Some(mut acc) = file_hasher {
             let mut drain_ok = true;
             if !at_eof {
+                if buffer.as_slice().is_empty() {
+                    buffer = ScanBuffer::with_capacity(buffer_capacity);
+                }
                 loop {
                     match file.read(buffer.as_mut_slice()) {
                         Ok(0) => break,
@@ -1590,6 +1499,400 @@ impl GlobalVerificationEngine {
         }
 
         (local_block_map, state.scan_metadata)
+    }
+
+    /// Run a batched SIMD aligned scanning segment starting at `state.bytes_processed`,
+    /// where `curr_buf[..initial_avail]` already contains `initial_avail` prefetched bytes
+    /// (also already fed into `file_hasher` when `initial_avail > 0`).
+    #[allow(clippy::too_many_arguments)]
+    fn run_batched_aligned_segment<'a, R: VerificationReporter>(
+        &'a self,
+        file: &mut std::fs::File,
+        curr_buf: &mut Vec<u8>,
+        next_buf: &mut Vec<u8>,
+        block_hashes: &mut [(Md5Hash, Crc32Value)],
+        buffer: &mut super::types::ScanBuffer,
+        initial_avail: usize,
+        use_parallel_batch_tasks: bool,
+        block_size: super::types::BlockSize,
+        file_size: super::types::FileSize,
+        state: &mut ScannerState,
+        local_block_map: &mut LocalBlockMap,
+        suggested_next: &mut Option<SuggestedBlock<'a>>,
+        file_hasher: &mut Option<Phase2FileHasher>,
+        report_progress: bool,
+        reporter_lock: &Mutex<&R>,
+    ) -> BatchedSegmentExit {
+        use super::types::{BufferPosition, BufferSize, ScanBuffer};
+        use std::io::{Seek, SeekFrom};
+
+        let block_size_usize = block_size.as_usize();
+        let buffer_capacity = block_size.doubled();
+        let batch_capacity = curr_buf.len();
+
+        let tail_read = read_full_or_eof(file, &mut curr_buf[initial_avail..]);
+        if initial_avail == 0 && tail_read.bytes_read == 0 && tail_read.hit_error {
+            return BatchedSegmentExit::IoErrorBeforeData;
+        }
+
+        let mut curr_len = initial_avail + tail_read.bytes_read;
+        let mut curr_hit_error = tail_read.hit_error;
+        let mut curr_file_offset = state.bytes_processed.as_u64();
+        let mut hashed_prefix = initial_avail;
+        // On the first batch of a Phase 2 re-entry (`initial_avail > 0`), we know
+        // this file already had damage. Avoid speculatively hashing `file_hasher`
+        // or prefetching `next_buf` until this batch confirms an intact run;
+        // otherwise a mismatch inside the batch would discard and re-hash the
+        // entire batch's `file_hasher` work and waste a full batch read + seek.
+        let mut speculative_overlap = initial_avail == 0;
+        if curr_hit_error {
+            *file_hasher = None;
+        }
+
+        if curr_len == 0 {
+            return BatchedSegmentExit::CompletedEof;
+        }
+
+        loop {
+            let full_blocks = curr_len / block_size_usize;
+            let full_bytes = full_blocks * block_size_usize;
+            let remainder = curr_len - full_bytes;
+            let curr_is_eof = !curr_hit_error && curr_len < batch_capacity;
+            let can_prefetch =
+                speculative_overlap && use_parallel_batch_tasks && !curr_hit_error && !curr_is_eof;
+
+            if full_blocks == 0 {
+                if curr_hit_error {
+                    *file_hasher = None;
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    return BatchedSegmentExit::StoppedOnIoError;
+                }
+                if remainder > 0 {
+                    state.buffer_position = BufferPosition::zero();
+                    let partial_data = &curr_buf[..remainder];
+                    if remainder > hashed_prefix {
+                        if let Some(ref mut fmd5) = file_hasher {
+                            fmd5.update_in_place(&curr_buf[hashed_prefix..remainder]);
+                        }
+                    }
+                    self.try_match_partial_block_with_hint(
+                        partial_data,
+                        block_size_usize,
+                        local_block_map,
+                        state,
+                        suggested_next,
+                    );
+                    state.bytes_processed.advance_by_bytes(remainder as u64);
+                }
+                state.bytes_in_buffer = BufferSize::new(0);
+                return BatchedSegmentExit::CompletedEof;
+            }
+
+            let hasher_before_unhashed = if speculative_overlap {
+                file_hasher.clone()
+            } else {
+                None
+            };
+            let mut prefetch_result: Option<BatchReadOutcome> = None;
+            let hash_start = hashed_prefix.min(full_bytes);
+
+            if speculative_overlap {
+                if let Some(ref mut fmd5) = file_hasher {
+                    if use_parallel_batch_tasks {
+                        rayon::join(
+                            || {
+                                if hash_start < full_bytes {
+                                    fmd5.update_in_place(&curr_buf[hash_start..full_bytes]);
+                                }
+                            },
+                            || {
+                                if can_prefetch {
+                                    rayon::join(
+                                        || {
+                                            hash_aligned_blocks_mb_into(
+                                                &curr_buf[..full_bytes],
+                                                block_size_usize,
+                                                full_blocks,
+                                                true,
+                                                &mut block_hashes[..full_blocks],
+                                            );
+                                        },
+                                        || {
+                                            prefetch_result =
+                                                Some(read_full_or_eof(file, next_buf));
+                                        },
+                                    );
+                                } else {
+                                    hash_aligned_blocks_mb_into(
+                                        &curr_buf[..full_bytes],
+                                        block_size_usize,
+                                        full_blocks,
+                                        true,
+                                        &mut block_hashes[..full_blocks],
+                                    );
+                                }
+                            },
+                        );
+                    } else {
+                        if hash_start < full_bytes {
+                            fmd5.update_in_place(&curr_buf[hash_start..full_bytes]);
+                        }
+                        hash_aligned_blocks_mb_into(
+                            &curr_buf[..full_bytes],
+                            block_size_usize,
+                            full_blocks,
+                            false,
+                            &mut block_hashes[..full_blocks],
+                        );
+                    }
+                } else if can_prefetch {
+                    rayon::join(
+                        || {
+                            hash_aligned_blocks_mb_into(
+                                &curr_buf[..full_bytes],
+                                block_size_usize,
+                                full_blocks,
+                                use_parallel_batch_tasks,
+                                &mut block_hashes[..full_blocks],
+                            );
+                        },
+                        || {
+                            prefetch_result = Some(read_full_or_eof(file, next_buf));
+                        },
+                    );
+                } else {
+                    hash_aligned_blocks_mb_into(
+                        &curr_buf[..full_bytes],
+                        block_size_usize,
+                        full_blocks,
+                        use_parallel_batch_tasks,
+                        &mut block_hashes[..full_blocks],
+                    );
+                }
+            } else {
+                // Non-speculative first re-entry batch: verify block checksums with
+                // `md5mb` first, then feed `file_hasher` once for the exact kept span.
+                hash_aligned_blocks_mb_into(
+                    &curr_buf[..full_bytes],
+                    block_size_usize,
+                    full_blocks,
+                    use_parallel_batch_tasks,
+                    &mut block_hashes[..full_blocks],
+                );
+            }
+
+            let mut mismatch_block_idx: Option<usize> = None;
+            for (i, &(md5_hash, crc32)) in block_hashes[..full_blocks].iter().enumerate() {
+                state.buffer_position = BufferPosition::new(i * block_size_usize);
+                let matched = self.match_checksums_with_hint(
+                    md5_hash,
+                    crc32,
+                    local_block_map,
+                    state,
+                    suggested_next,
+                );
+                if !matched.is_match() {
+                    mismatch_block_idx = Some(i);
+                    break;
+                }
+            }
+
+            if let Some(mismatch_i) = mismatch_block_idx {
+                // Reconstruct exact Phase 2 state at the first mismatched block boundary.
+                let mismatch_pos = mismatch_i * block_size_usize;
+                let mismatch_offset = curr_file_offset + mismatch_pos as u64;
+
+                if buffer.as_slice().len() != buffer_capacity {
+                    *buffer = ScanBuffer::with_capacity(buffer_capacity);
+                }
+                let avail_in_curr = curr_len - mismatch_pos;
+                let take_curr = avail_in_curr.min(buffer_capacity);
+                buffer.as_mut_slice()[..take_curr]
+                    .copy_from_slice(&curr_buf[mismatch_pos..mismatch_pos + take_curr]);
+
+                let mut loaded = take_curr;
+                let mut hit_eof = curr_is_eof && take_curr == avail_in_curr;
+                let mut io_ok = !curr_hit_error;
+
+                if curr_hit_error {
+                    hit_eof = true;
+                } else if loaded < buffer_capacity && !curr_is_eof {
+                    match prefetch_result {
+                        Some(outcome) => {
+                            let take_next = outcome.bytes_read.min(buffer_capacity - loaded);
+                            if take_next > 0 {
+                                buffer.as_mut_slice()[loaded..loaded + take_next]
+                                    .copy_from_slice(&next_buf[..take_next]);
+                                loaded += take_next;
+                            }
+                            if outcome.hit_error {
+                                io_ok = false;
+                                hit_eof = true;
+                            } else if outcome.bytes_read < batch_capacity
+                                && take_next == outcome.bytes_read
+                            {
+                                hit_eof = true;
+                            }
+                        }
+                        None => {
+                            if file
+                                .seek(SeekFrom::Start(mismatch_offset + loaded as u64))
+                                .is_ok()
+                            {
+                                match buffer.read_into_slice(file, loaded) {
+                                    Ok(n) => {
+                                        loaded += n;
+                                        if loaded < buffer_capacity {
+                                            hit_eof = true;
+                                        }
+                                    }
+                                    Err(_) => {
+                                        io_ok = false;
+                                        hit_eof = true;
+                                    }
+                                }
+                            } else {
+                                io_ok = false;
+                                hit_eof = true;
+                            }
+                        }
+                    }
+                }
+
+                if io_ok && !hit_eof {
+                    let resume_offset = mismatch_offset + loaded as u64;
+                    if file.seek(SeekFrom::Start(resume_offset)).is_err() {
+                        io_ok = false;
+                        hit_eof = true;
+                    }
+                }
+
+                state.bytes_processed.advance_by_bytes(mismatch_pos as u64);
+                state.buffer_position = BufferPosition::zero();
+                state.bytes_in_buffer = BufferSize::new(loaded);
+                if mismatch_offset > 0 {
+                    state.scan_phase.mark_advanced();
+                }
+
+                if io_ok {
+                    let base_hasher = if speculative_overlap {
+                        hasher_before_unhashed
+                    } else {
+                        file_hasher.take()
+                    };
+                    if let Some(mut fmd5) = base_hasher {
+                        // Since `hashed_prefix <= buffer_capacity` and `take_curr =
+                        // min(curr_len - mismatch_pos, buffer_capacity)`,
+                        // `mismatch_pos + take_curr >= hashed_prefix` always holds.
+                        let keep_end_in_curr = mismatch_pos + take_curr;
+                        debug_assert!(keep_end_in_curr >= hashed_prefix);
+                        if keep_end_in_curr > hashed_prefix {
+                            fmd5.update_in_place(&curr_buf[hashed_prefix..keep_end_in_curr]);
+                        }
+                        if loaded > take_curr {
+                            fmd5.update_in_place(&buffer.as_slice()[take_curr..loaded]);
+                        }
+                        *file_hasher = Some(fmd5);
+                    } else {
+                        *file_hasher = None;
+                    }
+                } else {
+                    *file_hasher = None;
+                }
+
+                return BatchedSegmentExit::Mismatch {
+                    initial_crc: block_hashes[mismatch_i].1,
+                    at_eof: hit_eof,
+                };
+            }
+
+            // All full blocks in this batch matched.
+            if !speculative_overlap {
+                if let Some(ref mut fmd5) = file_hasher {
+                    if hash_start < full_bytes {
+                        fmd5.update_in_place(&curr_buf[hash_start..full_bytes]);
+                    }
+                }
+            }
+            state.bytes_processed.advance_by_bytes(full_bytes as u64);
+            curr_file_offset += full_bytes as u64;
+            state.buffer_position = BufferPosition::zero();
+            if report_progress {
+                Self::report_progress(reporter_lock, state, file_size);
+            }
+
+            if curr_hit_error {
+                *file_hasher = None;
+                state.bytes_in_buffer = BufferSize::new(0);
+                return BatchedSegmentExit::StoppedOnIoError;
+            }
+
+            if remainder > 0 {
+                let partial_data = &curr_buf[full_bytes..curr_len];
+                let tail_start = full_bytes.max(hashed_prefix);
+                if tail_start < curr_len {
+                    if let Some(ref mut fmd5) = file_hasher {
+                        fmd5.update_in_place(&curr_buf[tail_start..curr_len]);
+                    }
+                }
+                self.try_match_partial_block_with_hint(
+                    partial_data,
+                    block_size_usize,
+                    local_block_map,
+                    state,
+                    suggested_next,
+                );
+                state.bytes_processed.advance_by_bytes(remainder as u64);
+                state.bytes_in_buffer = BufferSize::new(0);
+                return BatchedSegmentExit::CompletedEof;
+            }
+
+            if curr_is_eof {
+                state.bytes_in_buffer = BufferSize::new(0);
+                return BatchedSegmentExit::CompletedEof;
+            }
+
+            let next_read = if can_prefetch {
+                prefetch_result
+            } else {
+                Some(read_full_or_eof(file, curr_buf))
+            };
+
+            match next_read {
+                Some(BatchReadOutcome {
+                    bytes_read: 0,
+                    hit_error: false,
+                }) => {
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    return BatchedSegmentExit::CompletedEof;
+                }
+                Some(BatchReadOutcome {
+                    bytes_read: 0,
+                    hit_error: true,
+                })
+                | None => {
+                    *file_hasher = None;
+                    state.bytes_in_buffer = BufferSize::new(0);
+                    return BatchedSegmentExit::StoppedOnIoError;
+                }
+                Some(BatchReadOutcome {
+                    bytes_read: n,
+                    hit_error,
+                }) => {
+                    if can_prefetch {
+                        std::mem::swap(curr_buf, next_buf);
+                    }
+                    curr_len = n;
+                    curr_hit_error = hit_error;
+                    hashed_prefix = 0;
+                    speculative_overlap = true;
+                    if hit_error {
+                        *file_hasher = None;
+                    }
+                    state.scan_phase.mark_advanced();
+                }
+            }
+        }
     }
 
     fn record_file_hashes(
@@ -5460,5 +5763,168 @@ mod tests {
             }
         );
         assert!(buf[..300].iter().all(|&b| b == 0x42));
+    }
+
+    #[test]
+    fn test_phase2_reentry_preserves_blocks_and_file_hashes_across_multiple_damaged_and_displaced_regions(
+    ) {
+        use crate::checksum::{
+            compute_block_checksums, compute_block_checksums_padded, FileCheckSummer,
+        };
+        use crate::reporters::SilentVerificationReporter;
+        use std::fs::File;
+        use std::io::Write;
+
+        let block_size = 4096usize;
+        let full_block_count = 48usize;
+        let partial_len = 513usize;
+        let original: Vec<u8> = (0..(full_block_count * block_size + partial_len))
+            .map(|i| ((i * 37 + (i / block_size) * 149 + 13) % 256) as u8)
+            .collect();
+
+        let temp_dir = tempfile::tempdir().unwrap();
+        let orig_path = temp_dir.path().join("reentry.bin");
+        File::create(&orig_path)
+            .unwrap()
+            .write_all(&original)
+            .unwrap();
+
+        let orig_hashes =
+            FileCheckSummer::new(orig_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        let mut checksums = Vec::new();
+        for chunk in original.chunks(block_size) {
+            if chunk.len() == block_size {
+                checksums.push(compute_block_checksums(chunk));
+            } else {
+                checksums.push(compute_block_checksums_padded(chunk, block_size));
+            }
+        }
+
+        let file_id = FileId::new([77; 16]);
+        let mut file_desc = create_test_file_desc(file_id, original.len() as u64);
+        file_desc.file_name = b"reentry.bin".to_vec();
+        file_desc.md5_hash = orig_hashes.hash_full;
+        file_desc.md5_16k = orig_hashes.hash_16k;
+
+        let packets = vec![
+            crate::Packet::Main(crate::packets::MainPacket {
+                length: 92,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([2; 16]),
+                slice_size: block_size as u64,
+                file_count: 1,
+                file_ids: vec![file_id],
+                non_recovery_file_ids: vec![],
+            }),
+            crate::Packet::FileDescription(file_desc),
+            crate::Packet::InputFileSliceChecksum(crate::packets::InputFileSliceChecksumPacket {
+                length: 64 + 16 + (checksums.len() * 20) as u64,
+                md5: Md5Hash::new([0; 16]),
+                set_id: crate::domain::RecoverySetId::new([2; 16]),
+                file_id,
+                slice_checksums: checksums,
+            }),
+        ];
+
+        let engine = GlobalVerificationEngine::from_packets(&packets, temp_dir.path()).unwrap();
+        let reporter = SilentVerificationReporter;
+        let reporter_lock = Mutex::new(&reporter);
+
+        // Case 1: Multiple damaged blocks (block 0, block 20, block 35) force repeated
+        // Phase 1 -> Phase 2 -> Phase 1 re-entries across aligned blocks and trailing partial.
+        let mut damaged = original.clone();
+        for &bad_blk in &[0usize, 20, 35] {
+            let off = bad_blk * block_size + 111;
+            damaged[off] ^= 0xFF;
+            damaged[off + 1] ^= 0xAA;
+        }
+        let damaged_path = temp_dir.path().join("damaged.bin");
+        File::create(&damaged_path)
+            .unwrap()
+            .write_all(&damaged)
+            .unwrap();
+        let expected_damaged_hashes =
+            FileCheckSummer::new(damaged_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        for (parallel, compute_hashes) in [(true, true), (true, false), (false, true)] {
+            let (map, meta) = engine.scan_single_file_with_options(
+                &damaged_path,
+                FileSize::new(damaged.len() as u64),
+                Some(file_id),
+                compute_hashes,
+                parallel,
+                true,
+                &reporter_lock,
+            );
+            assert_eq!(map.len(), full_block_count + 1 - 3);
+            assert_eq!(meta.found_blocks.len(), full_block_count + 1 - 3);
+            for &bad_blk in &[0u32, 20, 35] {
+                assert!(!meta.found_blocks.iter().any(|&(_, _, blk)| blk == bad_blk));
+            }
+            if compute_hashes {
+                assert_eq!(
+                    meta.actual_file_hash,
+                    Some(expected_damaged_hashes.hash_full)
+                );
+                assert_eq!(
+                    meta.actual_file_hash_16k,
+                    Some(expected_damaged_hashes.hash_16k)
+                );
+                assert_eq!(meta.actual_file_size, Some(damaged.len() as u64));
+            } else {
+                assert_eq!(meta.actual_file_hash, None);
+            }
+        }
+
+        // Case 2: Displaced file (500 junk bytes prepended) + damaged block 24 forces
+        // Phase 2 rolling resync to an unaligned offset, Phase 2 -> Phase 1 re-entry at
+        // an unaligned offset, and another mismatch handoff mid-file.
+        let mut displaced = vec![0xA5u8; 500];
+        displaced.extend_from_slice(&original[..full_block_count * block_size]);
+        displaced[500 + 24 * block_size + 77] ^= 0x5A;
+        let displaced_path = temp_dir.path().join("displaced.bin");
+        File::create(&displaced_path)
+            .unwrap()
+            .write_all(&displaced)
+            .unwrap();
+        let expected_displaced_hashes =
+            FileCheckSummer::new(displaced_path.to_string_lossy().into_owned(), block_size)
+                .unwrap()
+                .compute_file_hashes()
+                .unwrap();
+
+        for parallel in [true, false] {
+            let (map, meta) = engine.scan_single_file_with_options(
+                &displaced_path,
+                FileSize::new(displaced.len() as u64),
+                Some(file_id),
+                true,
+                parallel,
+                true,
+                &reporter_lock,
+            );
+            assert_eq!(map.len(), full_block_count - 1);
+            assert!(!meta.found_blocks.iter().any(|&(_, _, blk)| blk == 24));
+            assert!(meta.found_blocks.contains(&(500, file_id, 0)));
+            assert!(meta
+                .found_blocks
+                .contains(&(500 + 25 * block_size, file_id, 25)));
+            assert_eq!(
+                meta.actual_file_hash,
+                Some(expected_displaced_hashes.hash_full)
+            );
+            assert_eq!(
+                meta.actual_file_hash_16k,
+                Some(expected_displaced_hashes.hash_16k)
+            );
+            assert_eq!(meta.actual_file_size, Some(displaced.len() as u64));
+        }
     }
 }

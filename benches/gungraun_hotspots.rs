@@ -234,6 +234,57 @@ fn bench_rolling_crc_slide((table, buf, scan_bytes): (RollingCrcTable, Vec<u8>, 
     black_box(crc)
 }
 
+#[cfg(target_os = "linux")]
+fn setup_rolling_crc_lookup(
+    scan_bytes: usize,
+) -> (
+    RollingCrcTable,
+    par2rs::verify::GlobalBlockTable,
+    Vec<u8>,
+    usize,
+) {
+    use par2rs::domain::{Crc32Value, FileId, Md5Hash};
+    use par2rs::verify::GlobalBlockTable;
+
+    let window_size = 16 * 1024;
+    let table = RollingCrcTable::new(window_size);
+    let buf = make_bytes(window_size + scan_bytes, 29);
+    let mut block_table = GlobalBlockTable::new(window_size as u64);
+    let file_id = FileId::new([7u8; 16]);
+    for i in 0..2000u32 {
+        let crc = Crc32Value::new(i.wrapping_mul(0x9E37_79B1).wrapping_add(0x1357_9BDF));
+        let mut md5 = [0u8; 16];
+        md5[..4].copy_from_slice(&i.to_le_bytes());
+        block_table.add_block(file_id, i, Md5Hash::new(md5), crc, window_size as u64);
+    }
+    (table, block_table, buf, scan_bytes)
+}
+
+#[cfg(target_os = "linux")]
+#[library_benchmark]
+#[bench::scan_64k_2000blocks(args = [64 * 1024], setup = setup_rolling_crc_lookup)]
+fn bench_rolling_crc_lookup(
+    (table, block_table, buf, scan_bytes): (
+        RollingCrcTable,
+        par2rs::verify::GlobalBlockTable,
+        Vec<u8>,
+        usize,
+    ),
+) -> (u32, usize) {
+    use par2rs::domain::Crc32Value;
+
+    let window_size = table.window_size();
+    let mut crc = 0x1234_5678u32;
+    let mut hits = 0usize;
+    for pos in 0..scan_bytes {
+        if block_table.find_by_crc32(Crc32Value::new(crc)).is_some() {
+            hits += 1;
+        }
+        crc = table.slide(crc, buf[pos + window_size], buf[pos]);
+    }
+    black_box((crc, hits))
+}
+
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 library_benchmark_group!(
     name = hotspot_group,
@@ -243,6 +294,7 @@ library_benchmark_group!(
         bench_shuffle2x_avx2_tile,
         bench_bitsliced_tile,
         bench_rolling_crc_slide,
+        bench_rolling_crc_lookup,
     ]
 );
 
@@ -254,6 +306,7 @@ library_benchmark_group!(
         bench_md5_md5mb,
         bench_bitsliced_tile,
         bench_rolling_crc_slide,
+        bench_rolling_crc_lookup,
     ]
 );
 

@@ -93,6 +93,23 @@ mod md5_benches {
             });
     }
 
+    #[divan::bench(args = [2, 8, 16], sample_count = 30)]
+    fn batch_1m_blocks_md5mb(bencher: Bencher, block_count: usize) {
+        use par2rs::checksum::md5mb::hash_many_equal_len;
+        let block_len = 1024 * 1024;
+        let blocks: Vec<Vec<u8>> = (0..block_count)
+            .map(|s| make_bytes(block_len, s + 1))
+            .collect();
+        let refs: Vec<&[u8]> = blocks.iter().map(Vec::as_slice).collect();
+        let mut out = vec![[0u8; 16]; block_count];
+        bencher
+            .counter(BytesCount::new((block_len * block_count) as u64))
+            .bench_local(|| {
+                hash_many_equal_len(black_box(&refs), &mut out);
+                black_box(out[0])
+            });
+    }
+
     #[cfg(target_arch = "x86_64")]
     #[divan::bench(args = [16 * 1024, 128 * 1024])]
     fn batch_16_blocks_avx2_8x(bencher: Bencher, block_len: usize) {
@@ -428,6 +445,39 @@ mod rolling_crc_benches {
                     crc = table.slide(crc, black_box(buf[pos + window_size]), black_box(buf[pos]));
                 }
                 black_box(crc)
+            });
+    }
+
+    #[divan::bench(args = [64 * 1024, 256 * 1024])]
+    fn scan_damaged_window_lookup(bencher: Bencher, scan_bytes: usize) {
+        use par2rs::domain::{Crc32Value, FileId, Md5Hash};
+        use par2rs::verify::GlobalBlockTable;
+
+        let window_size = 16 * 1024;
+        let table = RollingCrcTable::new(window_size);
+        let buf = make_bytes(window_size + scan_bytes, 29);
+
+        let mut block_table = GlobalBlockTable::new(window_size as u64);
+        let file_id = FileId::new([7u8; 16]);
+        for i in 0..2000u32 {
+            let crc = Crc32Value::new(i.wrapping_mul(0x9E37_79B1).wrapping_add(0x1357_9BDF));
+            let mut md5 = [0u8; 16];
+            md5[..4].copy_from_slice(&i.to_le_bytes());
+            block_table.add_block(file_id, i, Md5Hash::new(md5), crc, window_size as u64);
+        }
+
+        bencher
+            .counter(BytesCount::new(scan_bytes as u64))
+            .bench_local(|| {
+                let mut crc = 0x1234_5678u32;
+                let mut hits = 0usize;
+                for pos in 0..scan_bytes {
+                    if block_table.find_by_crc32(Crc32Value::new(crc)).is_some() {
+                        hits += 1;
+                    }
+                    crc = table.slide(crc, buf[pos + window_size], buf[pos]);
+                }
+                black_box((crc, hits))
             });
     }
 }

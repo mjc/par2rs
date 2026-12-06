@@ -108,7 +108,20 @@ pub(crate) struct FileBlockRef {
 /// - Full MD5 verification for confirmed matches
 /// - Handling of duplicate blocks (same content in multiple locations)
 /// - Efficient iteration over all blocks
+/// Size in `u64` words of the L1d-resident CRC32 prefilter bitmap (65,536 bits = 8 KiB).
+const CRC_FILTER_WORDS: usize = 1024;
+
+#[inline(always)]
+fn crc_filter_slot(crc32: Crc32Value) -> (usize, u64) {
+    let raw = crc32.as_u32();
+    let idx = ((raw ^ (raw >> 16)) & 0xFFFF) as usize;
+    (idx >> 6, 1u64 << (idx & 63))
+}
+
 pub struct GlobalBlockTable {
+    /// L1d-resident 64 Kbit direct-indexed CRC32 prefilter to reject non-matching
+    /// rolling-CRC bytes without probing `crc_table`.
+    crc_filter: Box<[u64; CRC_FILTER_WORDS]>,
     /// Primary hash table indexed by CRC32 for fast lookup
     crc_table: HashMap<Crc32Value, Vec<GlobalBlockEntry>>,
     /// Per-file ordered block checksums for sequential expected-block checks
@@ -123,6 +136,10 @@ impl GlobalBlockTable {
     /// Create a new global block table
     pub fn new(block_size: u64) -> Self {
         Self {
+            crc_filter: vec![0u64; CRC_FILTER_WORDS]
+                .into_boxed_slice()
+                .try_into()
+                .expect("exact CRC_FILTER_WORDS allocation"),
             crc_table: HashMap::default(),
             file_blocks: HashMap::default(),
             stats: GlobalTableStats::default(),
@@ -149,8 +166,10 @@ impl GlobalBlockTable {
             block_size,
         );
 
-        // Update statistics
+        // Update statistics and L1d CRC prefilter
         self.stats.total_blocks += 1;
+        let (word, mask) = crc_filter_slot(crc32);
+        self.crc_filter[word] |= mask;
 
         let mut existing_duplicate_pos: Option<GlobalBlockPosition> = None;
 
@@ -204,10 +223,21 @@ impl GlobalBlockTable {
         });
     }
 
+    /// Fast O(1) L1d prefilter check for rolling-CRC scans.
+    ///
+    /// Returns `false` only when `crc32` is guaranteed absent from the table.
+    #[inline(always)]
+    pub fn might_contain_crc32(&self, crc32: Crc32Value) -> bool {
+        let (word, mask) = crc_filter_slot(crc32);
+        (self.crc_filter[word] & mask) != 0
+    }
+
     /// Find blocks matching the given CRC32
     #[inline(always)]
     pub fn find_by_crc32(&self, crc32: Crc32Value) -> Option<&[GlobalBlockEntry]> {
-        // Direct HashMap lookup - FxHashMap is very fast for integer keys
+        if !self.might_contain_crc32(crc32) {
+            return None;
+        }
         self.crc_table.get(&crc32).map(|v| v.as_slice())
     }
 
@@ -428,5 +458,34 @@ mod tests {
             assert_eq!(block.position.block_number, i as u32);
             assert_eq!(block.position.file_id, file_id);
         }
+    }
+
+    #[test]
+    fn test_crc_prefilter_has_no_false_negatives_and_rejects_absent_crcs() {
+        let mut table = GlobalBlockTable::new(4096);
+        let file_id = FileId::new([9; 16]);
+        let mut inserted = Vec::new();
+        for i in 0..2000u32 {
+            let crc = Crc32Value::new(i.wrapping_mul(0x9E37_79B1).wrapping_add(0x1357_9BDF));
+            let mut md5 = [0u8; 16];
+            md5[..4].copy_from_slice(&i.to_le_bytes());
+            table.add_block(file_id, i, Md5Hash::new(md5), crc, 4096);
+            inserted.push(crc);
+        }
+
+        for crc in inserted {
+            assert!(table.might_contain_crc32(crc));
+            assert!(table.find_by_crc32(crc).is_some());
+        }
+
+        // Across 10,000 arbitrary absent CRCs, the 64 Kbit filter should reject >90%.
+        let mut rejected = 0usize;
+        for probe in 0..10_000u32 {
+            let crc = Crc32Value::new(probe.wrapping_mul(0x85EB_CA6B).wrapping_add(0xC2B2_AE35));
+            if table.find_by_crc32(crc).is_none() && !table.might_contain_crc32(crc) {
+                rejected += 1;
+            }
+        }
+        assert!(rejected > 9_000, "expected >90% rejection, got {rejected}");
     }
 }

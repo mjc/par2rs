@@ -492,6 +492,7 @@ pub struct ChecksumResults {
 }
 
 /// State for accumulating 16 KiB and full-file MD5 hashes while reading sequentially.
+#[derive(Clone)]
 pub(crate) struct HashAccumulator {
     file_md5: Md5State,
     hash_16k: Option<Md5Hash>,
