@@ -25,11 +25,11 @@ use crate::reed_solomon::simd::bitsliced::{
     BatchXorSchedule, BATCH_CAP, BITSLICE_UNIT_BYTES, GF16_BITS, SLAB_PLANES, TILE_BYTES,
     TILE_PLANE_WORDS,
 };
+#[cfg(target_arch = "x86_64")]
+use crate::reed_solomon::simd::common::process_slice_xor;
 use crate::reed_solomon::simd::common::{
     process_slice_multiply_add_coeff_scalar, process_slice_multiply_mode, WriteOp,
 };
-#[cfg(target_arch = "x86_64")]
-use crate::reed_solomon::simd::common::process_slice_xor;
 use crate::reed_solomon::simd::portable::process_slice_multiply_add_coeff_portable_simd;
 use crate::reed_solomon::simd::tiled::{BitSlicedEngine, Gf16TiledEngine};
 use crate::reed_solomon::simd::{detect_simd_support, process_slice_multiply_add_simd, SimdLevel};
@@ -1646,7 +1646,6 @@ impl ReconstructionEngine {
                                     );
                                 }
                             }
-                            return;
                         }
                         SimdLevel::PortableSimd => {
                             for eq_idx in 0..num_missing {
@@ -1662,7 +1661,6 @@ impl ReconstructionEngine {
                                     );
                                 }
                             }
-                            return;
                         }
                         SimdLevel::Ssse3 | SimdLevel::None => {
                             #[cfg(not(target_arch = "x86_64"))]
@@ -1678,7 +1676,6 @@ impl ReconstructionEngine {
                                     factor,
                                 );
                             }
-                            return;
                         }
                         #[cfg(not(target_arch = "x86_64"))]
                         SimdLevel::Avx2 => {}
@@ -1815,55 +1812,56 @@ impl ReconstructionEngine {
                 },
             }
 
-            let read_recon_input = |item: &ReconInputSource,
-                                    dst: &mut [u8],
-                                    num_chunks: usize,
-                                    total_avail: usize,
-                                    chunk_offset: usize,
-                                    input_provider: &mut dyn crate::repair::slice_provider::SliceProvider|
-             -> std::result::Result<Option<usize>, String> {
-                let len = dst.len();
-                match *item {
-                    ReconInputSource::Recovery {
-                        source_idx,
-                        exponent,
-                    } => {
-                        let valid_bytes = recovery_provider
-                            .read_recovery_chunk_into(exponent, chunk_offset, dst)
-                            .map_err(|e| format!("Failed to read recovery chunk: {}", e))?;
-                        if valid_bytes < len {
-                            dst[valid_bytes..len].fill(0);
+            let read_recon_input =
+                |item: &ReconInputSource,
+                 dst: &mut [u8],
+                 num_chunks: usize,
+                 total_avail: usize,
+                 chunk_offset: usize,
+                 input_provider: &mut dyn crate::repair::slice_provider::SliceProvider|
+                 -> std::result::Result<Option<usize>, String> {
+                    let len = dst.len();
+                    match *item {
+                        ReconInputSource::Recovery {
+                            source_idx,
+                            exponent,
+                        } => {
+                            let valid_bytes = recovery_provider
+                                .read_recovery_chunk_into(exponent, chunk_offset, dst)
+                                .map_err(|e| format!("Failed to read recovery chunk: {}", e))?;
+                            if valid_bytes < len {
+                                dst[valid_bytes..len].fill(0);
+                            }
+                            Ok(Some(source_idx))
                         }
-                        Ok(Some(source_idx))
+                        ReconInputSource::Available {
+                            avail_idx,
+                            source_idx,
+                            global_idx,
+                        } => {
+                            if num_chunks == 1 && avail_idx % 100 == 0 && total_avail > 0 {
+                                let percentage = (avail_idx as f64 / total_avail as f64) * 100.0;
+                                print!("\rRepairing: {:.1}%", percentage);
+                                std::io::Write::flush(&mut std::io::stdout()).ok();
+                            }
+                            let valid_bytes = input_provider
+                                .read_chunk_into(global_idx, chunk_offset, dst)
+                                .map_err(|e| {
+                                    format!(
+                                        "Failed to read input chunk from slice {}: {}",
+                                        global_idx, e
+                                    )
+                                })?;
+                            if valid_bytes == 0 {
+                                return Ok(None);
+                            }
+                            if valid_bytes < len {
+                                dst[valid_bytes..len].fill(0);
+                            }
+                            Ok(Some(source_idx))
+                        }
                     }
-                    ReconInputSource::Available {
-                        avail_idx,
-                        source_idx,
-                        global_idx,
-                    } => {
-                        if num_chunks == 1 && avail_idx % 100 == 0 && total_avail > 0 {
-                            let percentage = (avail_idx as f64 / total_avail as f64) * 100.0;
-                            print!("\rRepairing: {:.1}%", percentage);
-                            std::io::Write::flush(&mut std::io::stdout()).ok();
-                        }
-                        let valid_bytes = input_provider
-                            .read_chunk_into(global_idx, chunk_offset, dst)
-                            .map_err(|e| {
-                                format!(
-                                    "Failed to read input chunk from slice {}: {}",
-                                    global_idx, e
-                                )
-                            })?;
-                        if valid_bytes == 0 {
-                            return Ok(None);
-                        }
-                        if valid_bytes < len {
-                            dst[valid_bytes..len].fill(0);
-                        }
-                        Ok(Some(source_idx))
-                    }
-                }
-            };
+                };
 
             let mut active_inputs: Vec<ReconInputSource> =
                 Vec::with_capacity(num_missing + valid_available.len());
@@ -1977,16 +1975,17 @@ impl ReconstructionEngine {
                             Ok(filled)
                         };
 
-                    let mut cur_len = match fill_batch(&mut cur_batch, &mut input_cursor, input_provider) {
-                        Ok(n) => n,
-                        Err(error_message) => {
-                            return ReconstructionResult {
-                                success: false,
-                                reconstructed_slices: HashMap::default(),
-                                error_message: Some(error_message),
-                            };
-                        }
-                    };
+                    let mut cur_len =
+                        match fill_batch(&mut cur_batch, &mut input_cursor, input_provider) {
+                            Ok(n) => n,
+                            Err(error_message) => {
+                                return ReconstructionResult {
+                                    success: false,
+                                    reconstructed_slices: HashMap::default(),
+                                    error_message: Some(error_message),
+                                };
+                            }
+                        };
 
                     while cur_len > 0 {
                         if use_double_buffer {

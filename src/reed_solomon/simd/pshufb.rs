@@ -843,9 +843,8 @@ pub fn flush_shuffle2x_tile_slots(
                 .for_each(|(tile_idx, out_tile)| {
                     let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
                     let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
-                    let mut local_slab = AlignedShuffleTileSlab(
-                        [0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
-                    );
+                    let mut local_slab =
+                        AlignedShuffleTileSlab([0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
                     for (slot_idx, slot_data) in slots.iter().enumerate() {
                         let dst_start = slot_idx * SHUFFLE2X_TILE_BYTES;
                         unsafe {
