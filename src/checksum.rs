@@ -20,23 +20,15 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub mod rolling_crc;
 pub use rolling_crc::crc_zero_pad;
 
+mod md5_asm;
 // Export multi-buffer SIMD MD5 module (AVX-512F 16-way, AVX2 8-way, NEON 8-way/4-way)
 pub mod md5mb;
-// Export 2-way interleaved pure-Rust MD5 module
+// Export 2-way interleaved MD5 module
 pub mod md5x2;
 pub use md5x2::{DualMd5, Md5State};
 
-/// Fixed zero buffer used to feed trailing zero-padding into MD5 without heap allocation.
-static ZERO_PAD_BUFFER: [u8; 4096] = [0u8; 4096];
-
-#[inline]
-fn update_md5_zero_pad(hasher: &mut Md5, mut zero_pad: usize) {
-    while zero_pad > 0 {
-        let chunk = zero_pad.min(ZERO_PAD_BUFFER.len());
-        hasher.update(&ZERO_PAD_BUFFER[..chunk]);
-        zero_pad -= chunk;
-    }
-}
+/// Chunk size for interleaved MD5 + CRC32 passes so data stays hot in L1 cache.
+const FOLD_CHUNK: usize = 16 * 1024;
 
 // Export MD5 reader for streaming hash computation during reads
 mod md5_reader;
@@ -49,18 +41,13 @@ pub use md5_reader::Md5Reader;
 /// Compute MD5 hash of data in one shot
 #[inline]
 pub fn compute_md5(data: &[u8]) -> Md5Hash {
-    Md5Hash::new(Md5::digest(data).into())
+    let mut state = Md5State::new();
+    state.update(data);
+    state.finalize()
 }
 
-/// Single-stream incremental MD5 hasher dispatched to `Md5State` on non-x86_64
-/// (faster than `md5::Md5` on Apple Silicon) and `md5::Md5` on x86-64.
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone)]
-pub struct FileMd5Hasher(Md5);
-
-/// Single-stream incremental MD5 hasher dispatched to `Md5State` on non-x86_64
-/// (faster than `md5::Md5` on Apple Silicon) and `md5::Md5` on x86-64.
-#[cfg(not(target_arch = "x86_64"))]
+/// Single-stream incremental MD5 hasher backed by `Md5State`
+/// (`md5-x86_64.pl` / AVX-512VL on x86-64, `md5-armv8.pl` on AArch64).
 #[derive(Clone)]
 pub struct FileMd5Hasher(Md5State);
 
@@ -74,50 +61,25 @@ impl FileMd5Hasher {
     /// Create a new streaming single-stream MD5 hasher.
     #[inline]
     pub fn new() -> Self {
-        #[cfg(target_arch = "x86_64")]
-        {
-            Self(Md5::new())
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            Self(Md5State::new())
-        }
+        Self(Md5State::new())
     }
 
     /// Update the MD5 state with an arbitrary byte slice.
     #[inline]
     pub fn update(&mut self, data: &[u8]) {
-        #[cfg(target_arch = "x86_64")]
-        {
-            Digest::update(&mut self.0, data);
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            self.0.update(data);
-        }
+        self.0.update(data);
     }
 
     /// Feed `zero_pad` zero bytes into the MD5 state without heap allocation.
     #[inline]
-    pub fn update_zero_pad(&mut self, mut zero_pad: usize) {
-        while zero_pad > 0 {
-            let chunk = zero_pad.min(ZERO_PAD_BUFFER.len());
-            self.update(&ZERO_PAD_BUFFER[..chunk]);
-            zero_pad -= chunk;
-        }
+    pub fn update_zero_pad(&mut self, zero_pad: usize) {
+        self.0.update_zero_pad(zero_pad);
     }
 
     /// Finalize the MD5 digest and return raw digest bytes.
     #[inline]
     pub fn finalize_bytes(self) -> [u8; 16] {
-        #[cfg(target_arch = "x86_64")]
-        {
-            self.0.finalize().into()
-        }
-        #[cfg(not(target_arch = "x86_64"))]
-        {
-            self.0.finalize_bytes()
-        }
+        self.0.finalize_bytes()
     }
 }
 
@@ -136,7 +98,9 @@ pub fn finalize_md5(hasher: Md5) -> Md5Hash {
 /// Compute MD5 hash as raw bytes (for packet verification)
 #[inline]
 pub fn compute_md5_bytes(data: &[u8]) -> [u8; 16] {
-    Md5::digest(data).into()
+    let mut state = Md5State::new();
+    state.update(data);
+    state.finalize_bytes()
 }
 
 // ============================================================================
@@ -215,47 +179,47 @@ pub fn compute_block_checksums_padded(data: &[u8], block_size: usize) -> (Md5Has
 #[inline]
 pub fn compute_md5_crc32_simultaneous(data: &[u8]) -> (Md5Hash, Crc32Value) {
     use crc32fast::Hasher as Crc32Hasher;
-    use md5::Digest;
 
-    let mut md5_hasher = Md5::new();
+    let mut md5_hasher = Md5State::new();
     let mut crc_hasher = Crc32Hasher::new();
 
-    // Process data in a single pass, updating both hash states
-    // This keeps data hot in CPU cache for both operations
-    md5_hasher.update(data);
-    crc_hasher.update(data);
+    // Process data in L1-resident windows, running CRC32 then MD5 per window
+    // so both passes share hot cache lines.
+    for chunk in data.chunks(FOLD_CHUNK) {
+        crc_hasher.update(chunk);
+        md5_hasher.update(chunk);
+    }
 
-    (
-        Md5Hash::new(md5_hasher.finalize().into()),
-        Crc32Value::new(crc_hasher.finalize()),
-    )
+    (md5_hasher.finalize(), Crc32Value::new(crc_hasher.finalize()))
 }
 
 /// Compute MD5 and CRC32 simultaneously with zero-padding without heap allocation.
 ///
 /// Partial blocks at the end of files are zero-padded to `target_size` by
-/// feeding MD5 from a fixed zero buffer and extending CRC32 algebraically.
+/// feeding MD5 zeros in-place and extending CRC32 algebraically.
 #[inline]
 pub fn compute_md5_crc32_simultaneous_padded(
     data: &[u8],
     target_size: usize,
 ) -> (Md5Hash, Crc32Value) {
-    use md5::Digest;
+    use crc32fast::Hasher as Crc32Hasher;
 
-    let mut md5_hasher = Md5::new();
-    md5_hasher.update(data);
-    let mut crc = crc32fast::hash(data);
+    let mut md5_hasher = Md5State::new();
+    let mut crc_hasher = Crc32Hasher::new();
 
+    for chunk in data.chunks(FOLD_CHUNK) {
+        crc_hasher.update(chunk);
+        md5_hasher.update(chunk);
+    }
+
+    let mut crc = crc_hasher.finalize();
     if data.len() < target_size {
         let zero_pad = target_size - data.len();
-        update_md5_zero_pad(&mut md5_hasher, zero_pad);
+        md5_hasher.update_zero_pad(zero_pad);
         crc = crc_zero_pad(crc, zero_pad);
     }
 
-    (
-        Md5Hash::new(md5_hasher.finalize().into()),
-        Crc32Value::new(crc),
-    )
+    (md5_hasher.finalize(), Crc32Value::new(crc))
 }
 
 /// Compute only MD5 hash (when CRC32 is already known from rolling window)
@@ -264,10 +228,7 @@ pub fn compute_md5_crc32_simultaneous_padded(
 /// rolling window and only need to verify the MD5 hash.
 #[inline]
 pub fn compute_md5_only(data: &[u8]) -> Md5Hash {
-    use md5::Digest;
-    let mut hasher = Md5::new();
-    hasher.update(data);
-    Md5Hash::new(hasher.finalize().into())
+    compute_md5(data)
 }
 
 // ============================================================================

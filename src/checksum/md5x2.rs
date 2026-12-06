@@ -7,10 +7,11 @@
 //! same loop exposes instruction-level parallelism so both chains execute in
 //! parallel using safe Rust.
 
+use super::md5_asm;
 use crate::domain::Md5Hash;
 
 const INIT_STATE: [u32; 4] = [0x6745_2301, 0xefcd_ab89, 0x98ba_dcfe, 0x1032_5476];
-const ZERO_BLOCK: [u8; 64] = [0u8; 64];
+const ZERO_BLOCKS: [[u8; 64]; 64] = [[0u8; 64]; 64];
 const HASH_16K_THRESHOLD: u64 = 16 * 1024;
 
 #[inline(always)]
@@ -91,8 +92,22 @@ pub fn compress_1x(state: &mut [u32; 4], block: &[u8; 64]) {
 }
 
 /// Compress a slice of 64-byte MD5 blocks into `state`.
-#[inline(never)]
+#[inline]
 pub(super) fn compress_1x_blocks(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
+    if !md5_asm::dispatch_compress_1x_blocks(state, blocks) {
+        compress_1x_blocks_scalar(state, blocks);
+    }
+}
+
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_endian = "little"),
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
+    allow(dead_code)
+)]
+#[inline(never)]
+fn compress_1x_blocks_scalar(state: &mut [u32; 4], blocks: &[[u8; 64]]) {
     let [mut sa, mut sb, mut sc, mut sd] = *state;
 
     for block in blocks {
@@ -196,8 +211,27 @@ pub fn compress_2x(
     );
 }
 
-#[inline(never)]
+#[inline]
 fn compress_2x_pairs(
+    state0: &mut [u32; 4],
+    blocks0: &[[u8; 64]],
+    state1: &mut [u32; 4],
+    blocks1: &[[u8; 64]],
+) {
+    if !md5_asm::dispatch_compress_2x_pairs(state0, blocks0, state1, blocks1) {
+        compress_2x_pairs_scalar(state0, blocks0, state1, blocks1);
+    }
+}
+
+#[cfg_attr(
+    any(
+        all(target_arch = "x86_64", target_endian = "little"),
+        all(target_arch = "aarch64", target_endian = "little")
+    ),
+    allow(dead_code)
+)]
+#[inline(never)]
+fn compress_2x_pairs_scalar(
     state0: &mut [u32; 4],
     blocks0: &[[u8; 64]],
     state1: &mut [u32; 4],
@@ -453,8 +487,9 @@ impl Md5State {
         }
 
         while zero_bytes >= 64 {
-            compress_1x(&mut self.state, &ZERO_BLOCK);
-            zero_bytes -= 64;
+            let nblocks = (zero_bytes / 64).min(ZERO_BLOCKS.len());
+            compress_1x_blocks(&mut self.state, &ZERO_BLOCKS[..nblocks]);
+            zero_bytes -= nblocks * 64;
         }
 
         if zero_bytes > 0 {
@@ -691,9 +726,23 @@ impl Md5State {
     /// Finalize the current digest and reset `self` for the next message.
     #[inline]
     pub fn finalize_and_reset(&mut self) -> Md5Hash {
-        let digest = self.clone().finalize();
+        let mut state = self.state;
+        let bit_len = self.total_len.wrapping_mul(8);
+        let mut tail = [0u8; 128];
+        tail[..self.buf_len].copy_from_slice(&self.buf[..self.buf_len]);
+        tail[self.buf_len] = 0x80;
+        let pad_len = if self.buf_len < 56 { 64 } else { 128 };
+        tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_le_bytes());
+        compress_1x_blocks(&mut state, tail[..pad_len].as_chunks::<64>().0);
+
         self.reset();
-        digest
+
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&state[0].to_le_bytes());
+        out[4..8].copy_from_slice(&state[1].to_le_bytes());
+        out[8..12].copy_from_slice(&state[2].to_le_bytes());
+        out[12..16].copy_from_slice(&state[3].to_le_bytes());
+        Md5Hash::new(out)
     }
 
     /// Append `zero_pad` zero bytes, finalize the digest, and reset `self`.

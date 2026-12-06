@@ -3,7 +3,7 @@
 //! This module provides a reader wrapper that computes MD5 hash incrementally
 //! as data is read, eliminating the need to make separate passes for hashing.
 
-use md5::{Digest, Md5};
+use crate::checksum::FileMd5Hasher;
 use std::io::{self, Read};
 
 /// A reader that computes MD5 hash of all data read through it.
@@ -12,7 +12,7 @@ use std::io::{self, Read};
 /// overhead while eliminating the need for separate hashing passes.
 pub struct Md5Reader<R: Read> {
     inner: R,
-    hasher: Md5,
+    hasher: FileMd5Hasher,
 }
 
 impl<R: Read> Md5Reader<R> {
@@ -20,14 +20,13 @@ impl<R: Read> Md5Reader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
-            hasher: crate::checksum::new_md5_hasher(),
+            hasher: FileMd5Hasher::new(),
         }
     }
 
     /// Finalize the hash and return the inner reader and computed MD5 hash
     pub fn finalize(self) -> (R, [u8; 16]) {
-        let hash = self.hasher.finalize();
-        (self.inner, hash.into())
+        (self.inner, self.hasher.finalize_bytes())
     }
 
     /// Get a reference to the inner reader
@@ -52,6 +51,7 @@ impl<R: Read> Read for Md5Reader<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use md5::Digest;
     use std::io::Cursor;
 
     #[test]
