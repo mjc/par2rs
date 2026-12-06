@@ -166,6 +166,12 @@ impl CreateConfig {
             ));
         }
 
+        if self.memory_limit == Some(0) {
+            return Err(CreateError::Other(
+                "Memory limit must be greater than 0".to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -192,6 +198,13 @@ mod tests {
             source_files: vec![PathBuf::from("a.dat")],
             ..CreateConfig::default()
         }
+    }
+
+    #[test]
+    fn validate_rejects_zero_memory_limit() {
+        let mut cfg = valid_config();
+        cfg.memory_limit = Some(0);
+        assert!(cfg.validate().is_err());
     }
 
     // --- Default ---
