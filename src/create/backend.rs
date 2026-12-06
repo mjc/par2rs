@@ -17,6 +17,11 @@ use rayon::prelude::*;
 use crate::reed_solomon::simd::fearless::FearlessBackend;
 
 #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+use crate::reed_solomon::simd::gfni::{
+    finish_gfni_output_tiles_avx512, flush_gfni_tile_slots, gfni_padded_bytes,
+    is_gfni_avx512_supported, prepare_gfni_slot_avx512, GfniTable, GFNI_BATCH_CAP,
+};
+#[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
 use crate::reed_solomon::simd::pshufb::{
     finish_shuffle2x_avx2, flush_shuffle2x_tile_slots, prepare_shuffle2x_avx2,
     shuffle2x_padded_bytes, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
@@ -37,6 +42,15 @@ enum TiledBackendState {
         schedules: Vec<BatchXorSchedule>,
         batch_source_indices: [usize; BATCH_CAP],
         engine: BitSlicedEngine,
+    },
+    #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+    GfniAvx512 {
+        max_padded_bytes: usize,
+        current_padded_bytes: usize,
+        output_tiles: Vec<u8>,
+        input_slab: Vec<u8>,
+        batch_tables: Vec<GfniTable>,
+        batch_source_indices: [usize; GFNI_BATCH_CAP],
     },
     #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
     Shuffle2xAvx2 {
@@ -98,7 +112,17 @@ impl CreateRecoveryBackend {
         );
 
         #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
-        let state = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+        let state = if is_gfni_avx512_supported() {
+            let max_padded_bytes = gfni_padded_bytes(max_chunk_len);
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
+                current_padded_bytes: 0,
+                output_tiles: vec![0u8; recovery_count * max_padded_bytes],
+                input_slab: Vec::new(),
+                batch_tables: vec![GfniTable::zeroed(); recovery_count * GFNI_BATCH_CAP],
+                batch_source_indices: [0; GFNI_BATCH_CAP],
+            }
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
             let max_padded_bytes = shuffle2x_padded_bytes(max_chunk_len);
             TiledBackendState::Shuffle2xAvx2 {
                 max_padded_bytes,
@@ -176,6 +200,18 @@ impl CreateRecoveryBackend {
                 output_tiles[..active_words].fill(0);
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
+                current_padded_bytes,
+                output_tiles,
+                ..
+            } => {
+                *current_padded_bytes = gfni_padded_bytes(chunk_len);
+                debug_assert!(*current_padded_bytes <= *max_padded_bytes);
+                let active_bytes = self.recovery_count * (*current_padded_bytes);
+                output_tiles[..active_bytes].fill(0);
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 max_padded_bytes,
                 current_padded_bytes,
@@ -200,7 +236,9 @@ impl CreateRecoveryBackend {
         }
         #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
         {
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+            if is_gfni_avx512_supported() {
+                GFNI_BATCH_CAP
+            } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
                 SHUFFLE2X_BATCH_CAP
             } else {
                 BATCH_CAP
@@ -219,6 +257,8 @@ impl CreateRecoveryBackend {
             TiledBackendState::FearlessSimd(_) => FearlessBackend::batch_capacity(),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced { .. } => BATCH_CAP,
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 { .. } => GFNI_BATCH_CAP,
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 { .. } => SHUFFLE2X_BATCH_CAP,
         }
@@ -254,6 +294,18 @@ impl CreateRecoveryBackend {
             }
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
+                batch_source_indices,
+                ..
+            } => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
+                    batch_source_indices[slot_idx] = slot.source_idx;
+                }
+                self.batch_len = slots.len();
+                self.flush_batch_with_slots(Some(slots));
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
                 batch_source_indices,
                 ..
             } => {
@@ -325,6 +377,23 @@ impl CreateRecoveryBackend {
                 slot + 1 == BATCH_CAP
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(GFNI_BATCH_CAP * (*max_padded_bytes), 0);
+                }
+                unsafe {
+                    prepare_gfni_slot_avx512(input_chunk, *current_padded_bytes, input_slab, slot);
+                }
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == GFNI_BATCH_CAP
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 max_padded_bytes,
                 current_padded_bytes,
@@ -374,6 +443,23 @@ impl CreateRecoveryBackend {
                 engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == BATCH_CAP
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(GFNI_BATCH_CAP * (*max_padded_bytes), 0);
+                }
+                unsafe {
+                    prepare_gfni_slot_avx512(input_chunk, *current_padded_bytes, input_slab, slot);
+                }
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == GFNI_BATCH_CAP
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
@@ -482,6 +568,27 @@ impl CreateRecoveryBackend {
                                 &mut out_dst[byte_start..byte_end],
                                 plane_words,
                                 isa,
+                            );
+                        }
+                    },
+                );
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 { output_tiles, .. } => {
+                recovery_blocks.par_iter_mut().enumerate().for_each(
+                    |(recovery_idx, (_, recovery_data))| {
+                        debug_assert!(recovery_data.capacity() >= block_size);
+                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
+                        let old_len = recovery_data.len();
+                        recovery_data.resize(old_len + chunk_len, 0);
+                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
+                        unsafe {
+                            finish_gfni_output_tiles_avx512(
+                                output_tiles,
+                                recovery_count,
+                                chunk_len,
+                                recovery_idx,
+                                out_dst,
                             );
                         }
                     },
@@ -599,6 +706,35 @@ impl CreateRecoveryBackend {
                     slot_slices,
                     input_slab,
                 );
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                output_tiles,
+                input_slab,
+                batch_tables,
+                batch_source_indices,
+                ..
+            } => {
+                let mut slot_refs = [&[][..]; GFNI_BATCH_CAP];
+                let slot_slices = direct_slots.map(|slots| {
+                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
+                        *dst = &slot.data[..chunk_len];
+                    }
+                    &slot_refs[..batch_len]
+                });
+                unsafe {
+                    flush_gfni_tile_slots(
+                        batch_tables,
+                        coeffs,
+                        source_count,
+                        recovery_count,
+                        &batch_source_indices[..batch_len],
+                        chunk_len,
+                        output_tiles,
+                        slot_slices,
+                        input_slab,
+                    );
+                }
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
