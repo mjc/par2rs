@@ -715,26 +715,36 @@ impl RepairContext {
         )?;
         let result = if let Some(thread_count) = self.threads {
             let thread_count = thread_count.max(1);
-            match rayon::ThreadPoolBuilder::new()
-                .num_threads(thread_count)
-                .build()
-            {
-                Ok(pool) => pool.install(|| {
-                    reconstruction_engine.reconstruct_missing_slices_chunked(
-                        &mut input_provider,
-                        &recovery_provider,
-                        &all_missing_global,
-                        &mut output_buffers,
-                        optimal_chunk_size,
-                    )
-                }),
-                Err(_) => reconstruction_engine.reconstruct_missing_slices_chunked(
+            if thread_count == rayon::current_num_threads() {
+                reconstruction_engine.reconstruct_missing_slices_chunked(
                     &mut input_provider,
                     &recovery_provider,
                     &all_missing_global,
                     &mut output_buffers,
                     optimal_chunk_size,
-                ),
+                )
+            } else {
+                match rayon::ThreadPoolBuilder::new()
+                    .num_threads(thread_count)
+                    .build()
+                {
+                    Ok(pool) => pool.install(|| {
+                        reconstruction_engine.reconstruct_missing_slices_chunked(
+                            &mut input_provider,
+                            &recovery_provider,
+                            &all_missing_global,
+                            &mut output_buffers,
+                            optimal_chunk_size,
+                        )
+                    }),
+                    Err(_) => reconstruction_engine.reconstruct_missing_slices_chunked(
+                        &mut input_provider,
+                        &recovery_provider,
+                        &all_missing_global,
+                        &mut output_buffers,
+                        optimal_chunk_size,
+                    ),
+                }
             }
         } else {
             reconstruction_engine.reconstruct_missing_slices_chunked(
@@ -1084,16 +1094,16 @@ pub fn repair_files_with_base_path_and_extra_files(
     if !extra_files.is_empty() || verify_config.rename_only {
         repair_verify_config.skip_full_file_md5 = false;
     }
-    let mut verification_results =
-        run_repair_verification(&par2_files, &repair_verify_config, &base_path, extra_files);
+    let mut verification_results = run_repair_verification(
+        &initial_packet_set,
+        &repair_verify_config,
+        &base_path,
+        extra_files,
+    );
 
-    // Re-load packets for repair context (verification consumed them)
-    // This is acceptable since packet parsing is fast (no recovery slice data)
-    let packet_set = crate::par2_files::load_par2_packets(&par2_files, false, false);
-
-    // Create repair context using builder
+    // Create repair context using builder, reusing the already-validated packet set.
     let mut repair_builder = RepairContextBuilder::new()
-        .packets(packet_set.packets)
+        .packets(initial_packet_set.packets)
         .metadata(metadata)
         .base_path(base_path.clone())
         .reporter(reporter)
@@ -1110,8 +1120,13 @@ pub fn repair_files_with_base_path_and_extra_files(
 
     let renamed_files = repair_context.restore_renamed_files(&verification_results)?;
     if !renamed_files.is_empty() {
-        verification_results =
-            run_repair_verification(&par2_files, &repair_verify_config, &base_path, extra_files);
+        let reloaded_packets = crate::par2_files::load_par2_packets(&par2_files, false, false);
+        verification_results = run_repair_verification(
+            &reloaded_packets,
+            &repair_verify_config,
+            &base_path,
+            extra_files,
+        );
 
         if repair_verification_is_complete(&verification_results) {
             return Ok((
@@ -1147,30 +1162,19 @@ pub fn repair_files_with_base_path_and_extra_files(
 }
 
 fn run_repair_verification(
-    par2_files: &[PathBuf],
+    packet_set: &crate::par2_files::PacketSet,
     repair_verify_config: &crate::verify::VerificationConfig,
     base_path: &Path,
     extra_files: &[PathBuf],
 ) -> crate::verify::VerificationResults {
-    let packet_set = crate::par2_files::load_par2_packets(par2_files, false, false);
     let silent_reporter = crate::reporters::SilentVerificationReporter;
-
-    if extra_files.is_empty() {
-        crate::verify::comprehensive_verify_files(
-            packet_set,
-            repair_verify_config,
-            &silent_reporter,
-            base_path,
-        )
-    } else {
-        crate::verify::comprehensive_verify_files_with_extra_files(
-            packet_set,
-            repair_verify_config,
-            &silent_reporter,
-            base_path,
-            extra_files,
-        )
-    }
+    crate::verify::comprehensive_verify_packet_set(
+        packet_set,
+        repair_verify_config,
+        &silent_reporter,
+        base_path,
+        extra_files,
+    )
 }
 
 fn repair_verification_is_complete(results: &crate::verify::VerificationResults) -> bool {

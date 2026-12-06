@@ -852,6 +852,7 @@ fn accumulate_m4ri_half<const W: usize>(
     outputs_tile: &mut [u64],
     table: &mut M4riHalfTable<W>,
 ) {
+    let strip_idx = strip / W;
     let num_groups = active_planes.min(M4RI_HALF_GROUPS * 6).div_ceil(6);
     let tail2_bits = active_planes.saturating_sub(M4RI_HALF_GROUPS * 6);
 
@@ -862,8 +863,8 @@ fn accumulate_m4ri_half<const W: usize>(
         t[0][side] = [0u64; W];
         let bits = (active_planes - g * 6).min(6);
         for bit in 0..bits {
-            let src = &planes[base_plane + g * 6 + bit];
-            let p: [u64; W] = src[strip..strip + W].try_into().unwrap();
+            let (in_strips, _) = planes[base_plane + g * 6 + bit].as_chunks::<W>();
+            let p = in_strips[strip_idx];
             let stride = 1usize << bit;
             for j in 0..stride {
                 let prev = t[j][side];
@@ -878,8 +879,8 @@ fn accumulate_m4ri_half<const W: usize>(
 
     let mut tail2 = [[0u64; W]; 4];
     for bit in 0..tail2_bits {
-        let src = &planes[base_plane + M4RI_HALF_GROUPS * 6 + bit];
-        let p: [u64; W] = src[strip..strip + W].try_into().unwrap();
+        let (in_strips, _) = planes[base_plane + M4RI_HALF_GROUPS * 6 + bit].as_chunks::<W>();
+        let p = in_strips[strip_idx];
         let stride = 1usize << bit;
         for j in 0..stride {
             let prev = tail2[j];
@@ -893,7 +894,6 @@ fn accumulate_m4ri_half<const W: usize>(
 
     let full_pairs = num_groups / 2;
     let has_odd = (num_groups & 1) != 0;
-    let active_pair_tables = &table[..full_pairs];
 
     for (schedule, out_tile) in schedules
         .iter()
@@ -918,39 +918,54 @@ fn accumulate_m4ri_half<const W: usize>(
                 continue;
             }
             let m = &half_masks[out_bit];
-            let out_p = &mut out_planes[out_bit];
-            let mut acc: [u64; W] = out_p[strip..strip + W].try_into().unwrap();
+            let (out_strips, _) = out_planes[out_bit].as_chunks_mut::<W>();
+            let out_w = &mut out_strips[strip_idx];
+            let mut acc = *out_w;
 
-            for (t, &[m0, m1]) in active_pair_tables
-                .iter()
-                .zip(m[..full_pairs * 2].as_chunks::<2>().0.iter())
-            {
-                let a = t[(m0 & 63) as usize][0];
-                let b = t[(m1 & 63) as usize][1];
-                for k in 0..W {
-                    acc[k] ^= a[k] ^ b[k];
-                }
-            }
-            if has_odd {
-                let a = table[full_pairs][(m[num_groups - 1] & 63) as usize][0];
-                if tail2_bits > 0 {
-                    let b = tail2[(m[M4RI_HALF_GROUPS] & 3) as usize];
+            if active_planes == 128 {
+                for pair_idx in 0..10 {
+                    let t = &table[pair_idx];
+                    let a = t[(m[pair_idx * 2] & 63) as usize][0];
+                    let b = t[(m[pair_idx * 2 + 1] & 63) as usize][1];
                     for k in 0..W {
                         acc[k] ^= a[k] ^ b[k];
                     }
-                } else {
-                    for k in 0..W {
-                        acc[k] ^= a[k];
-                    }
                 }
-            } else if tail2_bits > 0 {
+                let a = table[10][(m[20] & 63) as usize][0];
                 let b = tail2[(m[M4RI_HALF_GROUPS] & 3) as usize];
                 for k in 0..W {
-                    acc[k] ^= b[k];
+                    acc[k] ^= a[k] ^ b[k];
+                }
+            } else {
+                for pair_idx in 0..full_pairs {
+                    let t = &table[pair_idx];
+                    let a = t[(m[pair_idx * 2] & 63) as usize][0];
+                    let b = t[(m[pair_idx * 2 + 1] & 63) as usize][1];
+                    for k in 0..W {
+                        acc[k] ^= a[k] ^ b[k];
+                    }
+                }
+                if has_odd {
+                    let a = table[full_pairs][(m[num_groups - 1] & 63) as usize][0];
+                    if tail2_bits > 0 {
+                        let b = tail2[(m[M4RI_HALF_GROUPS] & 3) as usize];
+                        for k in 0..W {
+                            acc[k] ^= a[k] ^ b[k];
+                        }
+                    } else {
+                        for k in 0..W {
+                            acc[k] ^= a[k];
+                        }
+                    }
+                } else if tail2_bits > 0 {
+                    let b = tail2[(m[M4RI_HALF_GROUPS] & 3) as usize];
+                    for k in 0..W {
+                        acc[k] ^= b[k];
+                    }
                 }
             }
 
-            out_p[strip..strip + W].copy_from_slice(&acc);
+            *out_w = acc;
         }
     }
 }
@@ -1355,60 +1370,66 @@ mod tests {
 
     #[test]
     fn bitsliced_m4ri_mul_add_matches_reference_across_batch_lens() {
-        let isa = BitSliceIsa::detect();
+        let detected = BitSliceIsa::detect();
+        let mut isas = vec![BitSliceIsa::Baseline];
+        if detected != BitSliceIsa::Baseline {
+            isas.push(detected);
+        }
         let output_count = M4RI_MIN_OUTPUTS + 4; // 12 outputs -> exercises M4RI fast path
         let tile_len = TILE_BYTES;
 
-        for batch_len in [1usize, 2, 6, 7, 8, 9, 12, 15, 16] {
-            let inputs: Vec<Vec<u8>> = (0..batch_len)
-                .map(|slot| {
-                    (0..tile_len)
-                        .map(|i| ((i * 31 + slot * 53 + 11) & 0xFF) as u8)
-                        .collect()
-                })
-                .collect();
-
-            let mut slab = vec![0u64; TILE_PLANE_WORDS * SLAB_PLANES];
-            for (slot, src) in inputs.iter().enumerate() {
-                prepare_input_slot(src, &mut slab, slot, isa);
-            }
-
-            let mut schedules = Vec::with_capacity(output_count);
-            let mut expected_outputs = Vec::with_capacity(output_count);
-            for out_idx in 0..output_count {
-                let coeffs: Vec<u16> = (0..batch_len)
-                    .map(|slot| match (out_idx + slot) % 7 {
-                        0 => 0,
-                        1 => 1,
-                        _ => (((out_idx * 97 + slot * 251 + 17) & 0xFFFF) as u16).max(2),
+        for isa in isas {
+            for batch_len in [1usize, 2, 6, 7, 8, 9, 12, 15, 16] {
+                let inputs: Vec<Vec<u8>> = (0..batch_len)
+                    .map(|slot| {
+                        (0..tile_len)
+                            .map(|i| ((i * 31 + slot * 53 + 11) & 0xFF) as u8)
+                            .collect()
                     })
                     .collect();
-                schedules.push(BatchXorSchedule::from_coeffs(&coeffs));
 
-                let mut expected = vec![0u8; tile_len];
-                for (input, &coeff) in inputs.iter().zip(&coeffs) {
-                    let tbl = build_split_mul_table(Galois16::new(coeff));
-                    process_slice_multiply_add(input, &mut expected, &tbl);
+                let mut slab = vec![0u64; TILE_PLANE_WORDS * SLAB_PLANES];
+                for (slot, src) in inputs.iter().enumerate() {
+                    prepare_input_slot(src, &mut slab, slot, isa);
                 }
-                expected_outputs.push(expected);
-            }
 
-            let mut out_tiles = vec![0u64; output_count * TILE_TOTAL_WORDS];
-            mul_add_tile_all_outputs(&schedules, &slab, TILE_PLANE_WORDS, &mut out_tiles, isa);
+                let mut schedules = Vec::with_capacity(output_count);
+                let mut expected_outputs = Vec::with_capacity(output_count);
+                for out_idx in 0..output_count {
+                    let coeffs: Vec<u16> = (0..batch_len)
+                        .map(|slot| match (out_idx + slot) % 7 {
+                            0 => 0,
+                            1 => 1,
+                            _ => (((out_idx * 97 + slot * 251 + 17) & 0xFFFF) as u16).max(2),
+                        })
+                        .collect();
+                    schedules.push(BatchXorSchedule::from_coeffs(&coeffs));
 
-            for (out_idx, expected) in expected_outputs.iter().enumerate() {
-                let start = out_idx * TILE_TOTAL_WORDS;
-                let mut actual = vec![0u8; tile_len];
-                finish_tile_bitsliced(
-                    &out_tiles[start..start + TILE_TOTAL_WORDS],
-                    &mut actual,
-                    TILE_PLANE_WORDS,
-                    isa,
-                );
-                assert_eq!(
-                    actual, *expected,
-                    "M4RI mismatch for batch_len={batch_len}, out_idx={out_idx}"
-                );
+                    let mut expected = vec![0u8; tile_len];
+                    for (input, &coeff) in inputs.iter().zip(&coeffs) {
+                        let tbl = build_split_mul_table(Galois16::new(coeff));
+                        process_slice_multiply_add(input, &mut expected, &tbl);
+                    }
+                    expected_outputs.push(expected);
+                }
+
+                let mut out_tiles = vec![0u64; output_count * TILE_TOTAL_WORDS];
+                mul_add_tile_all_outputs(&schedules, &slab, TILE_PLANE_WORDS, &mut out_tiles, isa);
+
+                for (out_idx, expected) in expected_outputs.iter().enumerate() {
+                    let start = out_idx * TILE_TOTAL_WORDS;
+                    let mut actual = vec![0u8; tile_len];
+                    finish_tile_bitsliced(
+                        &out_tiles[start..start + TILE_TOTAL_WORDS],
+                        &mut actual,
+                        TILE_PLANE_WORDS,
+                        isa,
+                    );
+                    assert_eq!(
+                        actual, *expected,
+                        "M4RI mismatch for isa={isa:?}, batch_len={batch_len}, out_idx={out_idx}"
+                    );
+                }
             }
         }
     }

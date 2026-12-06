@@ -15,6 +15,8 @@ pub mod bitsliced;
 pub mod common;
 #[cfg(feature = "fearless-simd")]
 pub mod fearless;
+#[cfg(target_arch = "x86_64")]
+pub mod gfni;
 pub mod portable;
 pub mod pshufb;
 pub mod tiled;

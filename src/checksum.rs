@@ -50,6 +50,65 @@ pub fn compute_md5(data: &[u8]) -> Md5Hash {
     Md5Hash::new(Md5::digest(data).into())
 }
 
+/// Single-stream incremental MD5 hasher dispatched to `Md5State` on non-x86_64
+/// (faster than `md5::Md5` on Apple Silicon) and `md5::Md5` on x86-64.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone)]
+pub struct FileMd5Hasher(Md5);
+
+/// Single-stream incremental MD5 hasher dispatched to `Md5State` on non-x86_64
+/// (faster than `md5::Md5` on Apple Silicon) and `md5::Md5` on x86-64.
+#[cfg(not(target_arch = "x86_64"))]
+#[derive(Clone)]
+pub struct FileMd5Hasher(Md5State);
+
+impl Default for FileMd5Hasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FileMd5Hasher {
+    /// Create a new streaming single-stream MD5 hasher.
+    #[inline]
+    pub fn new() -> Self {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Self(Md5::new())
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            Self(Md5State::new())
+        }
+    }
+
+    /// Update the MD5 state with an arbitrary byte slice.
+    #[inline]
+    pub fn update(&mut self, data: &[u8]) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            Digest::update(&mut self.0, data);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.0.update(data);
+        }
+    }
+
+    /// Finalize the MD5 digest and return raw digest bytes.
+    #[inline]
+    pub fn finalize_bytes(self) -> [u8; 16] {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.0.finalize().into()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            self.0.finalize_bytes()
+        }
+    }
+}
+
 /// Create a new MD5 hasher for incremental hashing
 #[inline]
 pub fn new_md5_hasher() -> Md5 {
@@ -287,7 +346,7 @@ pub fn calculate_file_md5(file_path: &std::path::Path) -> std::io::Result<Md5Has
     };
 
     let mut file = file;
-    let mut hasher = new_md5_hasher();
+    let mut hasher = FileMd5Hasher::new();
 
     // Pre-allocate aligned buffer for optimal CPU cache performance
     let mut buffer = vec![0; buffer_size];
@@ -316,7 +375,7 @@ pub fn calculate_file_md5(file_path: &std::path::Path) -> std::io::Result<Md5Has
         remaining -= buffer_size;
     }
 
-    Ok(finalize_md5(hasher))
+    Ok(Md5Hash::new(hasher.finalize_bytes()))
 }
 
 // ============================================================================
@@ -1138,5 +1197,24 @@ mod tests {
                 "padded CRC32 mismatch for target_size={target_size}"
             );
         }
+    }
+
+    #[test]
+    fn test_file_md5_hasher_clone_mid_block() {
+        let prefix: Vec<u8> = (0..73).map(|i| (i * 29 + 3) as u8).collect();
+        let tail_a: Vec<u8> = (0..57).map(|i| (i * 11 + 5) as u8).collect();
+        let tail_b: Vec<u8> = (0..91).map(|i| (i * 17 + 1) as u8).collect();
+
+        let mut base = FileMd5Hasher::new();
+        base.update(&prefix);
+        let mut branch_b = base.clone();
+
+        base.update(&tail_a);
+        branch_b.update(&tail_b);
+
+        let full_a = [prefix.as_slice(), tail_a.as_slice()].concat();
+        let full_b = [prefix.as_slice(), tail_b.as_slice()].concat();
+        assert_eq!(base.finalize_bytes(), compute_md5_bytes(&full_a));
+        assert_eq!(branch_b.finalize_bytes(), compute_md5_bytes(&full_b));
     }
 }

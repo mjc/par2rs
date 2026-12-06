@@ -72,6 +72,17 @@ pub fn comprehensive_verify_files_with_extra_files<R: VerificationReporter>(
     base_dir: impl AsRef<Path>,
     extra_files: &[PathBuf],
 ) -> VerificationResults {
+    comprehensive_verify_packet_set(&packet_set, config, reporter, base_dir, extra_files)
+}
+
+/// Comprehensive verification borrowing an already-loaded [`PacketSet`].
+pub fn comprehensive_verify_packet_set<R: VerificationReporter>(
+    packet_set: &crate::par2_files::PacketSet,
+    config: &VerificationConfig,
+    reporter: &R,
+    base_dir: impl AsRef<Path>,
+    extra_files: &[PathBuf],
+) -> VerificationResults {
     // Note: Rayon thread pool is configured at program start in main binary
     // (see src/bin/par2.rs handle_verify function)
 

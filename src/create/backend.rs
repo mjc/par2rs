@@ -17,6 +17,11 @@ use rayon::prelude::*;
 use crate::reed_solomon::simd::fearless::FearlessBackend;
 
 #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+use crate::reed_solomon::simd::gfni::{
+    finish_gfni_output_tiles_avx512, flush_gfni_tile_slots, gfni_padded_bytes,
+    is_gfni_avx512_supported, prepare_gfni_slot_avx512, GfniTable, GFNI_BATCH_CAP,
+};
+#[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
 use crate::reed_solomon::simd::pshufb::{
     finish_shuffle2x_avx2, flush_shuffle2x_tile_slots, prepare_shuffle2x_avx2,
     shuffle2x_padded_bytes, Shuffle2xTable, SHUFFLE2X_BATCH_CAP, SHUFFLE2X_TILE_BYTES,
@@ -30,12 +35,22 @@ enum TiledBackendState {
     #[cfg(not(feature = "fearless-simd"))]
     BitSliced {
         max_plane_words: usize,
+        max_slab_words: usize,
         current_plane_words: usize,
         output_tiles: Vec<u64>,
         input_slab: Vec<u64>,
         schedules: Vec<BatchXorSchedule>,
         batch_source_indices: [usize; BATCH_CAP],
         engine: BitSlicedEngine,
+    },
+    #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+    GfniAvx512 {
+        max_padded_bytes: usize,
+        current_padded_bytes: usize,
+        output_tiles: Vec<u8>,
+        input_slab: Vec<u8>,
+        batch_tables: Vec<GfniTable>,
+        batch_source_indices: [usize; GFNI_BATCH_CAP],
     },
     #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
     Shuffle2xAvx2 {
@@ -69,6 +84,7 @@ pub struct CreateRecoveryBackend {
     pub source_count: usize,
     pub chunk_len: usize,
     pub coeffs: Vec<u16>,
+    max_chunk_len: usize,
     recovery_count: usize,
     transfer_buffers: Vec<AlignedVec>,
     batch_len: usize,
@@ -96,13 +112,23 @@ impl CreateRecoveryBackend {
         );
 
         #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
-        let state = if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+        let state = if is_gfni_avx512_supported() {
+            let max_padded_bytes = gfni_padded_bytes(max_chunk_len);
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
+                current_padded_bytes: 0,
+                output_tiles: vec![0u8; recovery_count * max_padded_bytes],
+                input_slab: Vec::new(),
+                batch_tables: vec![GfniTable::zeroed(); recovery_count * GFNI_BATCH_CAP],
+                batch_source_indices: [0; GFNI_BATCH_CAP],
+            }
+        } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
             let max_padded_bytes = shuffle2x_padded_bytes(max_chunk_len);
             TiledBackendState::Shuffle2xAvx2 {
                 max_padded_bytes,
                 current_padded_bytes: 0,
                 output_tiles: vec![0u8; recovery_count * max_padded_bytes],
-                input_slab: vec![0u8; SHUFFLE2X_BATCH_CAP * max_padded_bytes],
+                input_slab: Vec::new(),
                 batch_tables: vec![Shuffle2xTable::zeroed(); recovery_count * SHUFFLE2X_BATCH_CAP],
                 batch_source_indices: [0; SHUFFLE2X_BATCH_CAP],
             }
@@ -122,10 +148,9 @@ impl CreateRecoveryBackend {
             source_count,
             chunk_len: 0,
             coeffs,
+            max_chunk_len,
             recovery_count,
-            transfer_buffers: (0..TRANSFER_BUFFER_COUNT)
-                .map(|_| AlignedVec::new_zeroed(max_chunk_len))
-                .collect(),
+            transfer_buffers: Vec::new(),
             batch_len: 0,
             state,
         }
@@ -139,9 +164,10 @@ impl CreateRecoveryBackend {
         let max_slab_words = engine.batch_slab_words(max_chunk_len);
         TiledBackendState::BitSliced {
             max_plane_words,
+            max_slab_words,
             current_plane_words: 0,
             output_tiles: vec![0u64; max_output_words],
-            input_slab: vec![0u64; max_slab_words],
+            input_slab: Vec::new(),
             schedules: vec![BatchXorSchedule::default(); recovery_count],
             batch_source_indices: [0; BATCH_CAP],
             engine,
@@ -174,6 +200,18 @@ impl CreateRecoveryBackend {
                 output_tiles[..active_words].fill(0);
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
+                current_padded_bytes,
+                output_tiles,
+                ..
+            } => {
+                *current_padded_bytes = gfni_padded_bytes(chunk_len);
+                debug_assert!(*current_padded_bytes <= *max_padded_bytes);
+                let active_bytes = self.recovery_count * (*current_padded_bytes);
+                output_tiles[..active_bytes].fill(0);
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 max_padded_bytes,
                 current_padded_bytes,
@@ -198,7 +236,9 @@ impl CreateRecoveryBackend {
         }
         #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
         {
-            if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
+            if is_gfni_avx512_supported() {
+                GFNI_BATCH_CAP
+            } else if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("ssse3") {
                 SHUFFLE2X_BATCH_CAP
             } else {
                 BATCH_CAP
@@ -210,6 +250,20 @@ impl CreateRecoveryBackend {
         }
     }
 
+    /// Staging slab + transfer-buffer slots allocated by `process_batch_slots` for
+    /// the active backend. Direct-slot tile backends stage per-tile on the stack.
+    #[inline]
+    pub const fn active_creation_staging_slots() -> usize {
+        #[cfg(feature = "fearless-simd")]
+        {
+            FearlessBackend::batch_capacity()
+        }
+        #[cfg(not(feature = "fearless-simd"))]
+        {
+            0
+        }
+    }
+
     #[inline]
     pub fn batch_capacity(&self) -> usize {
         match &self.state {
@@ -217,6 +271,8 @@ impl CreateRecoveryBackend {
             TiledBackendState::FearlessSimd(_) => FearlessBackend::batch_capacity(),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced { .. } => BATCH_CAP,
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 { .. } => GFNI_BATCH_CAP,
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 { .. } => SHUFFLE2X_BATCH_CAP,
         }
@@ -263,6 +319,18 @@ impl CreateRecoveryBackend {
                 self.flush_batch_with_slots(Some(slots));
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                batch_source_indices,
+                ..
+            } => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
+                    batch_source_indices[slot_idx] = slot.source_idx;
+                }
+                self.batch_len = slots.len();
+                self.flush_batch_with_slots(Some(slots));
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
                 batch_source_indices,
                 ..
@@ -278,7 +346,18 @@ impl CreateRecoveryBackend {
     }
 
     #[inline]
+    fn ensure_transfer_buffers(&mut self) {
+        if self.transfer_buffers.is_empty() {
+            let max_chunk_len = self.max_chunk_len;
+            self.transfer_buffers = (0..TRANSFER_BUFFER_COUNT)
+                .map(|_| AlignedVec::new_zeroed(max_chunk_len))
+                .collect();
+        }
+    }
+
+    #[inline]
     pub fn prepare_transfer_buffer(&mut self, ring_index: usize) -> &mut [u8] {
+        self.ensure_transfer_buffers();
         let idx = ring_index % self.transfer_buffers.len();
         let chunk = &mut self.transfer_buffers[idx][..self.chunk_len];
         chunk.fill(0);
@@ -296,24 +375,49 @@ impl CreateRecoveryBackend {
             TiledBackendState::FearlessSimd(state) => state.stage(input_chunk, source_idx, slot),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
+                max_slab_words,
                 current_plane_words,
                 input_slab,
                 batch_source_indices,
                 engine,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(*max_slab_words, 0);
+                }
                 let slab_words = (*current_plane_words) * SLAB_PLANES;
                 engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == BATCH_CAP
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
-            TiledBackendState::Shuffle2xAvx2 {
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
                 current_padded_bytes,
                 input_slab,
                 batch_source_indices,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(GFNI_BATCH_CAP * (*max_padded_bytes), 0);
+                }
+                unsafe {
+                    prepare_gfni_slot_avx512(input_chunk, *current_padded_bytes, input_slab, slot);
+                }
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == GFNI_BATCH_CAP
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::Shuffle2xAvx2 {
+                max_padded_bytes,
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(SHUFFLE2X_BATCH_CAP * (*max_padded_bytes), 0);
+                }
                 Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == SHUFFLE2X_BATCH_CAP
@@ -328,6 +432,7 @@ impl CreateRecoveryBackend {
 
     #[inline]
     pub fn add_transfer_input(&mut self, source_idx: usize, ring_index: usize) {
+        self.ensure_transfer_buffers();
         let idx = ring_index % self.transfer_buffers.len();
         debug_assert!(self.chunk_len <= self.transfer_buffers[idx].len());
 
@@ -338,24 +443,49 @@ impl CreateRecoveryBackend {
             TiledBackendState::FearlessSimd(state) => state.stage(input_chunk, source_idx, slot),
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
+                max_slab_words,
                 current_plane_words,
                 input_slab,
                 batch_source_indices,
                 engine,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(*max_slab_words, 0);
+                }
                 let slab_words = (*current_plane_words) * SLAB_PLANES;
                 engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == BATCH_CAP
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
-            TiledBackendState::Shuffle2xAvx2 {
+            TiledBackendState::GfniAvx512 {
+                max_padded_bytes,
                 current_padded_bytes,
                 input_slab,
                 batch_source_indices,
                 ..
             } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(GFNI_BATCH_CAP * (*max_padded_bytes), 0);
+                }
+                unsafe {
+                    prepare_gfni_slot_avx512(input_chunk, *current_padded_bytes, input_slab, slot);
+                }
+                batch_source_indices[slot] = source_idx;
+                slot + 1 == GFNI_BATCH_CAP
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::Shuffle2xAvx2 {
+                max_padded_bytes,
+                current_padded_bytes,
+                input_slab,
+                batch_source_indices,
+                ..
+            } => {
+                if input_slab.is_empty() {
+                    input_slab.resize(SHUFFLE2X_BATCH_CAP * (*max_padded_bytes), 0);
+                }
                 Self::prepare_shuffle2x_slot(input_chunk, *current_padded_bytes, input_slab, slot);
                 batch_source_indices[slot] = source_idx;
                 slot + 1 == SHUFFLE2X_BATCH_CAP
@@ -452,6 +582,27 @@ impl CreateRecoveryBackend {
                                 &mut out_dst[byte_start..byte_end],
                                 plane_words,
                                 isa,
+                            );
+                        }
+                    },
+                );
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 { output_tiles, .. } => {
+                recovery_blocks.par_iter_mut().enumerate().for_each(
+                    |(recovery_idx, (_, recovery_data))| {
+                        debug_assert!(recovery_data.capacity() >= block_size);
+                        debug_assert!(recovery_data.len() + chunk_len <= recovery_data.capacity());
+                        let old_len = recovery_data.len();
+                        recovery_data.resize(old_len + chunk_len, 0);
+                        let out_dst = &mut recovery_data[old_len..old_len + chunk_len];
+                        unsafe {
+                            finish_gfni_output_tiles_avx512(
+                                output_tiles,
+                                recovery_count,
+                                chunk_len,
+                                recovery_idx,
+                                out_dst,
                             );
                         }
                     },
@@ -569,6 +720,35 @@ impl CreateRecoveryBackend {
                     slot_slices,
                     input_slab,
                 );
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::GfniAvx512 {
+                output_tiles,
+                input_slab,
+                batch_tables,
+                batch_source_indices,
+                ..
+            } => {
+                let mut slot_refs = [&[][..]; GFNI_BATCH_CAP];
+                let slot_slices = direct_slots.map(|slots| {
+                    for (dst, slot) in slot_refs.iter_mut().zip(slots.iter()) {
+                        *dst = &slot.data[..chunk_len];
+                    }
+                    &slot_refs[..batch_len]
+                });
+                unsafe {
+                    flush_gfni_tile_slots(
+                        batch_tables,
+                        coeffs,
+                        source_count,
+                        recovery_count,
+                        &batch_source_indices[..batch_len],
+                        chunk_len,
+                        output_tiles,
+                        slot_slices,
+                        input_slab,
+                    );
+                }
             }
             #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
             TiledBackendState::Shuffle2xAvx2 {
@@ -730,6 +910,39 @@ mod tests {
         };
         slot1.data.as_mut_slice().copy_from_slice(&inputs[1]);
         backend.process_batch_slots(&[slot1]);
+        backend.finish_chunk(&mut recovery_blocks, block_size);
+
+        let refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        for (exponent, recovery_data) in &recovery_blocks {
+            let expected = encoder.encode_recovery_block(*exponent, &refs).unwrap();
+            assert_eq!(recovery_data, &expected, "mismatch for exponent={exponent}");
+        }
+    }
+
+    #[test]
+    fn backend_multi_tile_transfer_input_matches_encoder() {
+        let block_size = 1544; // Multi-tile (> 1024 bytes) with full + tail tile, 4-byte aligned
+        let source_count = 36; // Spans multiple GFNI (16) / Shuffle2x (16) / BitSliced (64) batches
+        let recovery_count = 5;
+        let inputs: Vec<Vec<u8>> = (0..source_count)
+            .map(|s| {
+                (0..block_size)
+                    .map(|i| ((s * 41 + i * 13 + 7) & 0xFF) as u8)
+                    .collect()
+            })
+            .collect();
+
+        let encoder = RecoveryBlockEncoder::new(block_size, source_count);
+        let mut backend =
+            CreateRecoveryBackend::new(encoder.base_values(), 1, recovery_count, block_size);
+        let mut recovery_blocks = backend.recovery_blocks(block_size);
+
+        backend.begin_chunk(block_size);
+        for (s, input) in inputs.iter().enumerate() {
+            let buf = backend.prepare_transfer_buffer(s);
+            buf.copy_from_slice(input);
+            backend.add_transfer_input(s, s);
+        }
         backend.finish_chunk(&mut recovery_blocks, block_size);
 
         let refs = inputs.iter().map(Vec::as_slice).collect::<Vec<_>>();

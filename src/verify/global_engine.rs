@@ -90,12 +90,12 @@ const HASH_16K_THRESHOLD: u64 = 16 * 1024;
 
 /// Single-stream file MD5 hasher with 16 KiB prefix capture.
 ///
-/// Backed by `md5::Md5` (asm-accelerated on aarch64 and x86-64) and cheaply
-/// cloneable at batch boundaries so a mid-batch mismatch in parallel Phase 1
-/// can rewind cleanly to the exact mismatch boundary for Phase 2 handoff.
+/// Backed by `FileMd5Hasher` (`md5::Md5` on x86-64, `Md5State` on non-x86_64)
+/// and cheaply cloneable at batch boundaries so a mid-batch mismatch in parallel
+/// Phase 1 can rewind cleanly to the exact mismatch boundary for Phase 2 handoff.
 #[derive(Clone)]
 struct StreamingFileMd5 {
-    hasher: md5::Md5,
+    hasher: crate::checksum::FileMd5Hasher,
     hash_16k: Option<Md5Hash>,
     total_bytes: u64,
 }
@@ -104,7 +104,7 @@ impl StreamingFileMd5 {
     #[inline]
     fn new() -> Self {
         Self {
-            hasher: crate::checksum::new_md5_hasher(),
+            hasher: crate::checksum::FileMd5Hasher::new(),
             hash_16k: None,
             total_bytes: 0,
         }
@@ -112,8 +112,6 @@ impl StreamingFileMd5 {
 
     #[inline]
     fn update(&mut self, data: &[u8]) {
-        use md5::Digest;
-
         if data.is_empty() {
             return;
         }
@@ -123,7 +121,7 @@ impl StreamingFileMd5 {
                 let (head, tail) = data.split_at(remaining);
                 self.hasher.update(head);
                 self.total_bytes = self.total_bytes.wrapping_add(head.len() as u64);
-                let digest: [u8; 16] = self.hasher.clone().finalize().into();
+                let digest = self.hasher.clone().finalize_bytes();
                 self.hash_16k = Some(Md5Hash::new(digest));
                 if !tail.is_empty() {
                     self.hasher.update(tail);
@@ -138,9 +136,7 @@ impl StreamingFileMd5 {
 
     #[inline]
     fn finalize_with_len(self) -> (Md5Hash, Md5Hash, u64) {
-        use md5::Digest;
-
-        let digest: [u8; 16] = self.hasher.finalize().into();
+        let digest = self.hasher.finalize_bytes();
         let hash_full = Md5Hash::new(digest);
         let hash_16k = self.hash_16k.unwrap_or(hash_full);
         (hash_16k, hash_full, self.total_bytes)
