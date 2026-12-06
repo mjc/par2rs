@@ -375,3 +375,43 @@ fn cli_verify_accepts_strict_md5_flag() {
         Md5Hash::new([0; 16])
     );
 }
+
+#[test]
+fn cli_repair_rejects_strict_md5_flag() {
+    let tmp = TempDir::new().expect("tempdir");
+    let data_path = tmp.path().join("cli_repair_test.bin");
+    write_deterministic_file(&data_path, 32 * 1024 + 17, 808);
+
+    let par2_path = tmp.path().join("cli_repair_test.par2");
+    let mut ctx = CreateContextBuilder::new()
+        .output_name(par2_path.to_str().expect("utf8 path"))
+        .source_files(vec![data_path])
+        .block_size(4096)
+        .recovery_block_count(1)
+        .quiet(true)
+        .build()
+        .expect("build create context");
+    ctx.create().expect("create par2");
+
+    if let Some(par2_bin) = option_env!("CARGO_BIN_EXE_par2") {
+        let out = Command::new(par2_bin)
+            .args(["repair", "-q", "--strict-md5", par2_path.to_str().unwrap()])
+            .output()
+            .expect("run par2 repair --strict-md5");
+        assert!(
+            !out.status.success(),
+            "par2 repair --strict-md5 must reject unsupported flag"
+        );
+    }
+
+    if let Some(par2repair_bin) = option_env!("CARGO_BIN_EXE_par2repair") {
+        let out = Command::new(par2repair_bin)
+            .args(["-q", "--strict-md5", par2_path.to_str().unwrap()])
+            .output()
+            .expect("run par2repair --strict-md5");
+        assert!(
+            !out.status.success(),
+            "par2repair --strict-md5 must reject unsupported flag"
+        );
+    }
+}

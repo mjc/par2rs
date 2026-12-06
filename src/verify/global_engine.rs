@@ -373,6 +373,39 @@ fn should_use_batched_phase1(
 }
 
 #[inline]
+fn fallback_concurrency_and_budget(
+    total_budget: usize,
+    block_size: usize,
+    available_workers: usize,
+) -> (usize, usize) {
+    // Damaged or misaligned fallback files can enter Phase 2 rolling-CRC scanning,
+    // which has an inherent `2 * block_size` sliding-window lower bound. When a
+    // single file's rolling window meets or exceeds `total_budget`, concurrency
+    // clamps to 1 so only one file's scan window is live at a time.
+    let per_file_peak = block_size
+        .saturating_mul(2)
+        .max(super::ifsc::MIN_WORKER_STAGING_BYTES);
+    let max_concurrent = (total_budget / per_file_peak.max(1)).clamp(1, available_workers.max(1));
+    let per_file_budget =
+        (total_budget / max_concurrent).clamp(1, super::ifsc::MAX_WORKER_STAGING_BYTES);
+    (max_concurrent, per_file_budget)
+}
+
+#[inline]
+fn large_block_stream_chunk_cap(
+    max_batch_bytes: Option<usize>,
+    default_cap: usize,
+    block_size_usize: usize,
+    buffer_count: usize,
+) -> usize {
+    let cap = match max_batch_bytes {
+        Some(budget) => (budget / buffer_count.max(1)).max(1).min(default_cap),
+        None => default_cap,
+    };
+    cap.min(block_size_usize.max(1)).max(1)
+}
+
+#[inline]
 fn effective_parallel_batch_blocks(
     block_size: usize,
     max_batch_bytes: Option<usize>,
@@ -627,7 +660,7 @@ impl GlobalVerificationEngine {
             file_order,
             base_dir: base_dir.as_ref().to_path_buf(),
             recovery_block_count,
-            skip_full_md5: config.skip_full_file_md5,
+            skip_full_md5: config.skip_full_file_md5 && !config.strict_full_file_md5,
             strict_full_md5: config.strict_full_file_md5,
             memory_limit: config.memory_limit,
             data_skipping: config.data_skipping,
@@ -722,12 +755,13 @@ impl GlobalVerificationEngine {
 
         let use_parallel_pool = parallel && rayon::current_num_threads() > 1;
         let parallelize_files = use_parallel_pool && files_to_scan.len() > 1;
+        let skip_full_md5 = self.skip_full_md5 && !self.strict_full_md5;
         // When computing full-file MD5s across at least as many target files as
         // Rayon workers, file-level parallelism already saturates all cores and
         // per-file 2-way interleaved `DualMd5` delivers higher aggregate
         // throughput per CPU core than splitting each file across threads.
         let parallelize_blocks =
-            parallel && (self.skip_full_md5 || files_to_scan.len() < rayon::current_num_threads());
+            parallel && (skip_full_md5 || files_to_scan.len() < rayon::current_num_threads());
 
         let worker_batch_budget = if parallelize_files || self.memory_limit.is_some() {
             let workers = if parallelize_files {
@@ -735,9 +769,9 @@ impl GlobalVerificationEngine {
             } else {
                 1
             };
-            Some(super::ifsc::worker_staging_budget(
-                workers,
-                self.memory_limit,
+            Some(self.memory_limit.map_or_else(
+                || super::ifsc::worker_staging_budget(workers, None),
+                |limit| (limit / workers).clamp(1, super::ifsc::MAX_WORKER_STAGING_BYTES),
             ))
         } else {
             None
@@ -775,21 +809,48 @@ impl GlobalVerificationEngine {
                 .collect();
 
             if !remaining.is_empty() {
-                let fallback_results: Vec<(usize, ProcessedFileResult)> = remaining
-                    .par_iter()
-                    .map(|&(idx, file_description)| {
+                let block_size = self.block_table.block_size() as usize;
+                let total_budget = self
+                    .memory_limit
+                    .unwrap_or(super::ifsc::DEFAULT_VERIFY_STAGING_BUDGET);
+                let available_workers = rayon::current_num_threads().max(1);
+                let (max_concurrent, per_file_budget) =
+                    fallback_concurrency_and_budget(total_budget, block_size, available_workers);
+                let fallback_parallelize_blocks = max_concurrent == 1 && parallelize_blocks;
+
+                let run_fallback_item =
+                    |&(idx, file_description): &(usize, &FileDescriptionPacket)| {
                         (
                             idx,
                             self.process_single_file_with_budget(
                                 file_description,
                                 &reporter_lock,
-                                parallelize_blocks,
+                                fallback_parallelize_blocks,
                                 false,
-                                worker_batch_budget,
+                                Some(per_file_budget),
                             ),
                         )
-                    })
-                    .collect();
+                    };
+
+                let fallback_results: Vec<(usize, ProcessedFileResult)> = if max_concurrent <= 1
+                    || remaining.len() <= 1
+                {
+                    remaining.iter().map(run_fallback_item).collect()
+                } else if max_concurrent >= available_workers || remaining.len() <= max_concurrent {
+                    remaining.par_iter().map(run_fallback_item).collect()
+                } else if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+                    .num_threads(max_concurrent)
+                    .build()
+                {
+                    pool.install(|| remaining.par_iter().map(run_fallback_item).collect())
+                } else {
+                    let mut bounded = Vec::with_capacity(remaining.len());
+                    for chunk in remaining.chunks(max_concurrent) {
+                        bounded.extend(chunk.par_iter().map(run_fallback_item).collect::<Vec<_>>());
+                    }
+                    bounded
+                };
+
                 for (idx, result) in fallback_results {
                     results[idx] = Some(result);
                 }
@@ -1080,7 +1141,7 @@ impl GlobalVerificationEngine {
             &file_path,
             file_size,
             Some(file_description.file_id),
-            !self.skip_full_md5,
+            !self.skip_full_md5 || self.strict_full_md5,
             parallel,
             report_inline,
             reporter_lock,
@@ -1199,7 +1260,6 @@ impl GlobalVerificationEngine {
         use crate::checksum::{compute_crc32, DualMd5, HashAccumulator};
         use crate::verify::scanner_state::ScannerState;
         use crate::verify::types::{BlockSize, BufferPosition, BufferSize, ScanBuffer};
-        use std::fs::File;
         use std::io::Read;
 
         let block_size = BlockSize::new(self.block_table.block_size() as usize);
@@ -1212,7 +1272,7 @@ impl GlobalVerificationEngine {
         let mut local_block_map =
             HashMap::with_capacity_and_hasher(expected_blocks, Default::default());
 
-        let mut file = match File::open(file_path) {
+        let mut file = match super::ifsc::open_regular_file_nonblocking(file_path) {
             Ok(f) => f,
             Err(_) => return (local_block_map, FileScanMetadata::new()),
         };
@@ -1289,6 +1349,7 @@ impl GlobalVerificationEngine {
                 0,
                 0,
                 use_parallel_batch_tasks,
+                max_batch_bytes,
                 block_size,
                 file_size,
                 &mut state,
@@ -1738,6 +1799,7 @@ impl GlobalVerificationEngine {
                             reentry_pos,
                             reentry_avail,
                             use_parallel_batch_tasks,
+                            max_batch_bytes,
                             block_size,
                             file_size,
                             &mut state,
@@ -2380,6 +2442,7 @@ impl GlobalVerificationEngine {
         initial_pos: usize,
         initial_avail: usize,
         use_parallel_batch_tasks: bool,
+        max_batch_bytes: Option<usize>,
         block_size: super::types::BlockSize,
         file_size: super::types::FileSize,
         state: &mut ScannerState,
@@ -2555,11 +2618,24 @@ impl GlobalVerificationEngine {
         #[cfg(unix)]
         if file_hasher.is_none() && use_parallel_batch_tasks {
             if let Some(actual_len) = actual_file_size {
-                let wave_blocks = rayon::current_num_threads().clamp(2, 16);
-                let chunk_cap = LARGE_BLOCK_STREAM_CHUNK_BYTES.min(block_size_usize);
+                let desired_waves = rayon::current_num_threads().clamp(2, 16);
+                let chunk_cap = match max_batch_bytes {
+                    Some(budget) => (budget / desired_waves)
+                        .max(4096.min(block_size_usize.max(1)))
+                        .min(LARGE_BLOCK_STREAM_CHUNK_BYTES)
+                        .min(block_size_usize.max(1))
+                        .max(1),
+                    None => LARGE_BLOCK_STREAM_CHUNK_BYTES.min(block_size_usize.max(1)),
+                };
+                let wave_blocks = match max_batch_bytes {
+                    Some(budget) => (budget / chunk_cap.max(1)).clamp(1, desired_waves),
+                    None => desired_waves,
+                };
                 let mut did_pread = false;
 
-                while curr_file_offset.saturating_add(block_size_usize as u64) <= actual_len {
+                while wave_blocks >= 2
+                    && curr_file_offset.saturating_add(block_size_usize as u64) <= actual_len
+                {
                     let avail_blocks =
                         ((actual_len - curr_file_offset) / block_size_usize as u64) as usize;
                     if avail_blocks < 2 {
@@ -2676,9 +2752,14 @@ impl GlobalVerificationEngine {
             }
         }
 
-        // Path B: Double-buffered 1 MiB streaming overlapping read + file_md5 + (block_md5 + crc32).
+        // Path B: Double-buffered streaming overlapping read + file_md5 + (block_md5 + crc32).
         if file_hasher.is_some() && use_parallel_batch_tasks {
-            let chunk_cap = LARGE_BLOCK_OVERLAP_CHUNK_BYTES.min(block_size_usize);
+            let chunk_cap = large_block_stream_chunk_cap(
+                max_batch_bytes,
+                LARGE_BLOCK_OVERLAP_CHUNK_BYTES,
+                block_size_usize,
+                2,
+            );
             let mut curr_chunk = vec![0u8; chunk_cap];
             let mut next_chunk = vec![0u8; chunk_cap];
 
@@ -2855,10 +2936,15 @@ impl GlobalVerificationEngine {
             }
         }
 
-        // Path C: Single-threaded L2-resident 256 KiB streaming.
+        // Path C: Single-threaded L2-resident streaming.
         // Uses 2-way interleaved `DualMd5` when computing file hashes in outer-parallel
         // multi-file mode, or single-stream `FileMd5Hasher` when file hashes are skipped.
-        let chunk_cap = LARGE_BLOCK_STREAM_CHUNK_BYTES.min(block_size_usize);
+        let chunk_cap = large_block_stream_chunk_cap(
+            max_batch_bytes,
+            LARGE_BLOCK_STREAM_CHUNK_BYTES,
+            block_size_usize,
+            1,
+        );
         let mut scratch = vec![0u8; chunk_cap];
 
         enum SingleThreadHasher {
@@ -3067,7 +3153,7 @@ impl GlobalVerificationEngine {
         skip_full_md5: bool,
         metadata: &mut FileScanMetadata,
     ) {
-        if skip_full_md5 {
+        if skip_full_md5 || super::ifsc::open_regular_file_nonblocking(file_path).is_err() {
             return;
         }
 
@@ -3161,7 +3247,7 @@ impl GlobalVerificationEngine {
         actual_size: u64,
         file_statuses: &FileStatusMap,
     ) -> bool {
-        let mut file = match std::fs::File::open(file_path) {
+        let mut file = match super::ifsc::open_regular_file_nonblocking(file_path) {
             Ok(file) => file,
             Err(_) => return false,
         };
@@ -7774,5 +7860,186 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn strict_full_file_md5_overrides_skip_full_file_md5_config() {
+        use crate::checksum::{compute_block_checksums, compute_md5};
+        use crate::domain::RecoverySetId;
+        use crate::packets::{FileDescriptionPacket, InputFileSliceChecksumPacket, MainPacket};
+        use crate::reporters::SilentVerificationReporter;
+        use crate::verify::FileStatus;
+        use crate::Packet;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let block_size = 4096usize;
+        let data: Vec<u8> = (0..(6 * block_size))
+            .map(|i| ((i.wrapping_mul(41)) & 0xFF) as u8)
+            .collect();
+        let file_path = tmp.path().join("strict_override.bin");
+        std::fs::write(&file_path, &data).unwrap();
+
+        let file_id = FileId::new([21; 16]);
+        let set_id = RecoverySetId::new([22; 16]);
+        let checksums: Vec<(Md5Hash, Crc32Value)> = data
+            .chunks(block_size)
+            .map(compute_block_checksums)
+            .collect();
+        // Flip full-file MD5 in descriptor while keeping md5_16k and IFSC exact.
+        let mut wrong_full_md5 = *compute_md5(&data).as_bytes();
+        wrong_full_md5[0] ^= 0xFF;
+
+        let desc = FileDescriptionPacket {
+            length: 120 + "strict_override.bin".len() as u64,
+            md5: Md5Hash::new([0; 16]),
+            set_id,
+            packet_type: *b"PAR 2.0\0FileDesc",
+            file_id,
+            md5_hash: Md5Hash::new(wrong_full_md5),
+            md5_16k: compute_md5(&data[..16 * 1024]),
+            file_length: data.len() as u64,
+            file_name: b"strict_override.bin".to_vec(),
+        };
+        let main = MainPacket {
+            length: 92,
+            md5: Md5Hash::new([0; 16]),
+            set_id,
+            slice_size: block_size as u64,
+            file_count: 1,
+            file_ids: vec![file_id],
+            non_recovery_file_ids: Vec::new(),
+        };
+        let ifsc = InputFileSliceChecksumPacket {
+            length: 64 + 16 + (checksums.len() as u64 * 20),
+            md5: Md5Hash::new([0; 16]),
+            set_id,
+            file_id,
+            slice_checksums: checksums,
+        };
+        let packets = vec![
+            Packet::Main(main),
+            Packet::FileDescription(desc),
+            Packet::InputFileSliceChecksum(ifsc),
+        ];
+
+        // When skip_full_file_md5=true and strict_full_file_md5=false, IFSC accepts it.
+        let non_strict = super::super::VerificationConfig {
+            skip_full_file_md5: true,
+            strict_full_file_md5: false,
+            ..Default::default()
+        };
+        let engine_non_strict =
+            GlobalVerificationEngine::from_packets_with_config(&packets, tmp.path(), &non_strict)
+                .unwrap();
+        let res_non_strict =
+            engine_non_strict.verify_recovery_set(&SilentVerificationReporter, true);
+        assert_eq!(res_non_strict.files[0].status, FileStatus::Present);
+
+        // strict_full_file_md5=true must override skip_full_file_md5=true and catch MD5 mismatch.
+        let strict_override = super::super::VerificationConfig {
+            skip_full_file_md5: true,
+            strict_full_file_md5: true,
+            ..Default::default()
+        };
+        let engine_strict = GlobalVerificationEngine::from_packets_with_config(
+            &packets,
+            tmp.path(),
+            &strict_override,
+        )
+        .unwrap();
+        let res_strict = engine_strict.verify_recovery_set(&SilentVerificationReporter, true);
+        assert_eq!(res_strict.files[0].status, FileStatus::Corrupted);
+        assert_eq!(res_strict.corrupted_file_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn global_engine_treats_fifo_target_as_missing_without_blocking() {
+        use crate::checksum::compute_md5;
+        use crate::domain::RecoverySetId;
+        use crate::packets::{FileDescriptionPacket, MainPacket};
+        use crate::reporters::SilentVerificationReporter;
+        use crate::verify::FileStatus;
+        use crate::Packet;
+        use tempfile::TempDir;
+
+        let tmp = TempDir::new().unwrap();
+        let fifo_path = tmp.path().join("fifo_target.bin");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let block_size = 4096u64;
+        let sample = vec![0x5Au8; block_size as usize * 2];
+        let file_id = FileId::new([31; 16]);
+        let set_id = RecoverySetId::new([32; 16]);
+        let packets = vec![
+            Packet::Main(MainPacket {
+                length: 92,
+                md5: Md5Hash::new([0; 16]),
+                set_id,
+                slice_size: block_size,
+                file_count: 1,
+                file_ids: vec![file_id],
+                non_recovery_file_ids: Vec::new(),
+            }),
+            Packet::FileDescription(FileDescriptionPacket {
+                length: 120 + "fifo_target.bin".len() as u64,
+                md5: Md5Hash::new([0; 16]),
+                set_id,
+                packet_type: *b"PAR 2.0\0FileDesc",
+                file_id,
+                md5_hash: compute_md5(&sample),
+                md5_16k: compute_md5(&sample),
+                file_length: sample.len() as u64,
+                file_name: b"fifo_target.bin".to_vec(),
+            }),
+        ];
+
+        let engine = GlobalVerificationEngine::from_packets_with_config(
+            &packets,
+            tmp.path(),
+            &super::super::VerificationConfig::default(),
+        )
+        .unwrap();
+        let results = engine.verify_recovery_set(&SilentVerificationReporter, true);
+        assert_eq!(results.present_file_count, 0);
+        assert_eq!(results.missing_file_count, 1);
+        assert_eq!(results.files[0].status, FileStatus::Missing);
+    }
+
+    #[test]
+    fn fallback_concurrency_and_large_block_chunks_respect_memory_budget() {
+        // When 2 * block_size exceeds budget, fallback concurrency clamps to 1.
+        let (conc, budget) = fallback_concurrency_and_budget(512 * 1024, 512 * 1024, 16);
+        assert_eq!(conc, 1);
+        assert_eq!(budget, 512 * 1024);
+
+        // When budget accommodates multiple 2 * block_size files, product stays within total budget.
+        let (conc2, budget2) = fallback_concurrency_and_budget(2 * 1024 * 1024, 256 * 1024, 16);
+        assert_eq!(conc2, 4);
+        assert!(conc2 * budget2 <= 2 * 1024 * 1024);
+
+        // Double-buffered overlap chunk cap obeys tight per-worker budget (`2 * cap <= budget`).
+        let overlap_cap = large_block_stream_chunk_cap(
+            Some(256 * 1024),
+            LARGE_BLOCK_OVERLAP_CHUNK_BYTES,
+            4 * 1024 * 1024,
+            2,
+        );
+        assert_eq!(overlap_cap, 128 * 1024);
+        assert!(overlap_cap * 2 <= 256 * 1024);
+
+        // Single-buffer streaming chunk cap obeys tight budget.
+        let single_cap = large_block_stream_chunk_cap(
+            Some(64 * 1024),
+            LARGE_BLOCK_STREAM_CHUNK_BYTES,
+            4 * 1024 * 1024,
+            1,
+        );
+        assert_eq!(single_cap, 64 * 1024);
     }
 }

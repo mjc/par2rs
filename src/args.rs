@@ -204,12 +204,6 @@ pub fn parse_repair_args() -> clap::ArgMatches {
                 .short('S')
                 .value_name("N"),
         )
-        .arg(
-            Arg::new("strict_md5")
-                .help("Force full-file MD5 verification even when complete IFSC slice checksums are present")
-                .long("strict-md5")
-                .action(ArgAction::SetTrue),
-        )
         .get_matches_from(args)
 }
 

@@ -9,13 +9,14 @@ use crate::checksum::{
 use crate::domain::{Crc32Value, FileId, Md5Hash};
 use crate::packets::FileDescriptionPacket;
 use rayon::prelude::*;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 #[cfg(not(unix))]
-use std::io::Read;
-use std::path::Path;
-#[cfg(not(unix))]
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(unix))]
+use std::sync::Mutex;
+use std::time::SystemTime;
 
 /// Default total staging buffer budget across verify workers (32 MiB).
 pub(super) const DEFAULT_VERIFY_STAGING_BUDGET: usize = 32 * 1024 * 1024;
@@ -28,6 +29,81 @@ pub(super) const MAX_OPEN_IFSC_FILES: usize = 64;
 /// PAR2 16 KiB file prefix MD5 length.
 const HASH_16K_LEN: usize = 16 * 1024;
 
+/// Open a regular file without blocking on FIFOs or special device nodes.
+///
+/// Rejects non-regular files (directories, FIFOs, sockets, device nodes) with
+/// `ErrorKind::InvalidInput` before reading any bytes.
+pub(super) fn open_regular_file_nonblocking(path: &Path) -> std::io::Result<File> {
+    let pre_meta = std::fs::metadata(path)?;
+    if !pre_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "target path is not a regular file",
+        ));
+    }
+
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            if let Some(o_nonblock) = unix_o_nonblock_flag() {
+                opts.custom_flags(o_nonblock);
+            }
+            opts.open(path)?
+        }
+        #[cfg(not(unix))]
+        {
+            OpenOptions::new().read(true).open(path)?
+        }
+    };
+
+    let post_meta = file.metadata()?;
+    if !post_meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "opened descriptor is not a regular file",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+const fn unix_o_nonblock_flag() -> Option<i32> {
+    #[cfg(all(
+        target_os = "linux",
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            target_arch = "x86",
+            target_arch = "arm",
+            target_arch = "riscv64",
+            target_arch = "loongarch64",
+            target_arch = "powerpc64",
+            target_arch = "powerpc",
+            target_arch = "s390x",
+        )
+    ))]
+    {
+        return Some(0o4000);
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        return Some(0x0004);
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
 /// Verified metadata for a target file that passed IFSC-first verification.
 pub(super) struct IfscVerifiedFile<'a> {
     pub index: usize,
@@ -38,17 +114,55 @@ pub(super) struct IfscVerifiedFile<'a> {
     pub slots: &'a [Option<FileBlockRef>],
 }
 
+/// Snapshot of handle/path metadata taken when opening an IFSC candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileIdentitySnapshot {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl FileIdentitySnapshot {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
 /// Prepared IFSC-first candidate before slice verification.
 struct IfscCandidate<'a> {
     index: usize,
     file_id: FileId,
     file_name: String,
-    #[cfg(not(unix))]
     file_path: PathBuf,
     file_length: u64,
     actual_16k: Md5Hash,
     slots: &'a [Option<FileBlockRef>],
+    #[cfg(unix)]
     file: File,
+    #[cfg(not(unix))]
+    file: Mutex<File>,
+    initial_identity: FileIdentitySnapshot,
     already_verified: bool,
     mismatch: AtomicBool,
 }
@@ -127,45 +241,28 @@ fn read_exact_at_or_eof(file: &File, mut offset: u64, buf: &mut [u8]) -> ReadOut
 }
 
 #[cfg(not(unix))]
-fn read_exact_at_or_eof_with_cache(
-    candidate_idx: usize,
-    path: &Path,
-    cache: &mut Option<(usize, File)>,
+fn read_exact_at_or_eof_locked(
+    file_lock: &Mutex<File>,
     offset: u64,
     buf: &mut [u8],
 ) -> ReadOutcome {
-    use std::io::{Seek, SeekFrom};
-
-    let needs_open = match cache {
-        Some((idx, _)) => *idx != candidate_idx,
-        None => true,
-    };
-    if needs_open {
-        let Ok(file) = File::open(path) else {
-            return ReadOutcome {
-                bytes_read: 0,
-                hit_error: true,
-            };
+    let Ok(mut file) = file_lock.lock() else {
+        return ReadOutcome {
+            bytes_read: 0,
+            hit_error: true,
         };
-        *cache = Some((candidate_idx, file));
-    }
-    let (_, file) = cache.as_mut().expect("cache populated");
+    };
     if file.seek(SeekFrom::Start(offset)).is_err() {
         return ReadOutcome {
             bytes_read: 0,
             hit_error: true,
         };
     }
-    read_full_or_eof(file, buf)
+    read_full_or_eof(&mut *file, buf)
 }
 
 struct WorkerIo<'a> {
     buf: Vec<u8>,
-    #[cfg(not(unix))]
-    file_cache: Option<(usize, File)>,
-    #[cfg(not(unix))]
-    _marker: std::marker::PhantomData<&'a ()>,
-    #[cfg(unix)]
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
@@ -173,8 +270,6 @@ impl<'a> WorkerIo<'a> {
     fn new() -> Self {
         Self {
             buf: Vec::new(),
-            #[cfg(not(unix))]
-            file_cache: None,
             _marker: std::marker::PhantomData,
         }
     }
@@ -186,13 +281,7 @@ impl<'a> WorkerIo<'a> {
         }
     }
 
-    fn read_at(
-        &mut self,
-        #[cfg_attr(unix, allow(unused_variables))] candidate_idx: usize,
-        candidate: &IfscCandidate<'_>,
-        offset: u64,
-        len: usize,
-    ) -> Option<&[u8]> {
+    fn read_at(&mut self, candidate: &IfscCandidate<'_>, offset: u64, len: usize) -> Option<&[u8]> {
         self.ensure_buf(len);
         let outcome = {
             #[cfg(unix)]
@@ -201,13 +290,7 @@ impl<'a> WorkerIo<'a> {
             }
             #[cfg(not(unix))]
             {
-                read_exact_at_or_eof_with_cache(
-                    candidate_idx,
-                    &candidate.file_path,
-                    &mut self.file_cache,
-                    offset,
-                    &mut self.buf[..len],
-                )
+                read_exact_at_or_eof_locked(&candidate.file, offset, &mut self.buf[..len])
             }
         };
         if outcome.hit_error || outcome.bytes_read < len {
@@ -219,7 +302,6 @@ impl<'a> WorkerIo<'a> {
 
     fn read_at_into_offset(
         &mut self,
-        #[cfg_attr(unix, allow(unused_variables))] candidate_idx: usize,
         candidate: &IfscCandidate<'_>,
         offset: u64,
         buf_offset: usize,
@@ -236,10 +318,8 @@ impl<'a> WorkerIo<'a> {
             }
             #[cfg(not(unix))]
             {
-                read_exact_at_or_eof_with_cache(
-                    candidate_idx,
-                    &candidate.file_path,
-                    &mut self.file_cache,
+                read_exact_at_or_eof_locked(
+                    &candidate.file,
                     offset,
                     &mut self.buf[buf_offset..buf_offset + len],
                 )
@@ -288,11 +368,12 @@ fn prepare_candidate<'a>(
     let block_size = block_table.block_size() as usize;
     let file_name = extract_file_name(desc);
     let file_path = base_dir.join(&file_name);
-    let file = File::open(&file_path).ok()?;
+    let file = open_regular_file_nonblocking(&file_path).ok()?;
     let meta = file.metadata().ok()?;
     if !meta.is_file() || meta.len() != desc.file_length {
         return None;
     }
+    let initial_identity = FileIdentitySnapshot::from_metadata(&meta);
 
     let head_len = desc.file_length.min(HASH_16K_LEN as u64) as usize;
     let mut head_buf = [0u8; HASH_16K_LEN];
@@ -335,15 +416,52 @@ fn prepare_candidate<'a>(
         index,
         file_id: desc.file_id,
         file_name,
-        #[cfg(not(unix))]
         file_path,
         file_length: desc.file_length,
         actual_16k,
         slots,
+        #[cfg(unix)]
         file,
+        #[cfg(not(unix))]
+        file: Mutex::new(file),
+        initial_identity,
         already_verified,
         mismatch: AtomicBool::new(false),
     })
+}
+
+fn revalidate_candidate(candidate: &IfscCandidate<'_>) -> bool {
+    let handle_meta = {
+        #[cfg(unix)]
+        {
+            candidate.file.metadata().ok()
+        }
+        #[cfg(not(unix))]
+        {
+            candidate
+                .file
+                .lock()
+                .ok()
+                .and_then(|file| file.metadata().ok())
+        }
+    };
+    let Some(handle_meta) = handle_meta else {
+        return false;
+    };
+    if !handle_meta.is_file() || handle_meta.len() != candidate.file_length {
+        return false;
+    }
+    if FileIdentitySnapshot::from_metadata(&handle_meta) != candidate.initial_identity {
+        return false;
+    }
+
+    let Ok(path_meta) = std::fs::metadata(&candidate.file_path) else {
+        return false;
+    };
+    if !path_meta.is_file() || path_meta.len() != candidate.file_length {
+        return false;
+    }
+    FileIdentitySnapshot::from_metadata(&path_meta) == candidate.initial_identity
 }
 
 fn choose_simd_width(total_full_slices: usize, num_workers: usize, use_parallel: bool) -> usize {
@@ -443,7 +561,6 @@ fn check_slice_pair(
 
 fn verify_single_slice_streaming(
     io: &mut WorkerIo<'_>,
-    candidate_idx: usize,
     candidate: &IfscCandidate<'_>,
     slice_idx: usize,
     slice_len: usize,
@@ -452,7 +569,7 @@ fn verify_single_slice_streaming(
 ) -> bool {
     let base_offset = (slice_idx as u64).saturating_mul(block_size as u64);
     if slice_len <= per_worker_budget {
-        let Some(data) = io.read_at(candidate_idx, candidate, base_offset, slice_len) else {
+        let Some(data) = io.read_at(candidate, base_offset, slice_len) else {
             return false;
         };
         let (md5, crc) = if slice_len == block_size {
@@ -473,7 +590,7 @@ fn verify_single_slice_streaming(
             return false;
         }
         let want = (slice_len - pos).min(chunk_cap);
-        if !io.read_at_into_offset(candidate_idx, candidate, base_offset + pos as u64, 0, want) {
+        if !io.read_at_into_offset(candidate, base_offset + pos as u64, 0, want) {
             return false;
         }
         let chunk = &io.buf[..want];
@@ -511,7 +628,6 @@ fn verify_work_unit(
         let tail_len = (candidate.file_length % block_size as u64) as usize;
         if !verify_single_slice_streaming(
             io,
-            unit.candidate_idx,
             candidate,
             unit.start_slice,
             tail_len,
@@ -526,7 +642,6 @@ fn verify_work_unit(
     if unit.count == 1 {
         if !verify_single_slice_streaming(
             io,
-            unit.candidate_idx,
             candidate,
             unit.start_slice,
             block_size,
@@ -542,7 +657,7 @@ fn verify_work_unit(
     if total_bytes <= per_worker_budget {
         // Resident path: one contiguous positional read, then multi-buffer SIMD waves.
         let base_offset = (unit.start_slice as u64).saturating_mul(block_size as u64);
-        let Some(data) = io.read_at(unit.candidate_idx, candidate, base_offset, total_bytes) else {
+        let Some(data) = io.read_at(candidate, base_offset, total_bytes) else {
             candidate.mismatch.store(true, Ordering::Relaxed);
             return;
         };
@@ -591,8 +706,7 @@ fn verify_work_unit(
         for (i, crc_hasher) in crcs[..unit.count].iter_mut().enumerate() {
             let slice_off = (unit.start_slice + i) as u64 * block_size as u64 + pos as u64;
             let buf_off = i * stripe_len;
-            if !io.read_at_into_offset(unit.candidate_idx, candidate, slice_off, buf_off, chunk_len)
-            {
+            if !io.read_at_into_offset(candidate, slice_off, buf_off, chunk_len) {
                 candidate.mismatch.store(true, Ordering::Relaxed);
                 return;
             }
@@ -686,8 +800,11 @@ pub(super) fn verify_ifsc_candidates<'a>(
             }
         }
 
+        #[cfg(test)]
+        run_post_verify_hook();
+
         for candidate in candidates {
-            if !candidate.mismatch.load(Ordering::Relaxed) {
+            if !candidate.mismatch.load(Ordering::Relaxed) && revalidate_candidate(&candidate) {
                 verified.push(IfscVerifiedFile {
                     index: candidate.index,
                     file_id: candidate.file_id,
@@ -701,6 +818,44 @@ pub(super) fn verify_ifsc_candidates<'a>(
     }
 
     verified
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static POST_IFSC_VERIFY_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn run_post_verify_hook() {
+    POST_IFSC_VERIFY_HOOK.with(|hook| {
+        if let Some(callback) = hook.borrow_mut().as_mut() {
+            callback();
+        }
+    });
+}
+
+#[cfg(test)]
+struct PostVerifyHookGuard;
+
+#[cfg(test)]
+impl Drop for PostVerifyHookGuard {
+    fn drop(&mut self) {
+        POST_IFSC_VERIFY_HOOK.with(|hook| {
+            *hook.borrow_mut() = None;
+        });
+    }
+}
+
+#[cfg(test)]
+fn set_post_verify_hook<F>(hook: F) -> PostVerifyHookGuard
+where
+    F: FnMut() + 'static,
+{
+    POST_IFSC_VERIFY_HOOK.with(|cell| {
+        *cell.borrow_mut() = Some(Box::new(hook));
+    });
+    PostVerifyHookGuard
 }
 
 #[cfg(test)]
@@ -811,5 +966,97 @@ mod tests {
         File::create(&path).unwrap().write_all(&damaged).unwrap();
         let damaged_res = verify_ifsc_candidates(&[(0, &desc)], tmp.path(), &table, true, None);
         assert!(damaged_res.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_file_nonblocking_rejects_fifo_without_blocking() {
+        let tmp = TempDir::new().unwrap();
+        let fifo_path = tmp.path().join("pipe.bin");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .expect("invoke mkfifo");
+        assert!(status.success(), "mkfifo failed");
+
+        let link_path = tmp.path().join("pipe_link.bin");
+        std::os::unix::fs::symlink(&fifo_path, &link_path).expect("symlink to fifo");
+
+        let direct_err = open_regular_file_nonblocking(&fifo_path).unwrap_err();
+        assert_eq!(direct_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let link_err = open_regular_file_nonblocking(&link_path).unwrap_err();
+        assert_eq!(link_err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let block_size = 4096usize;
+        let data = vec![0xA5u8; block_size * 4];
+        let file_id = FileId::new([11; 16]);
+        let desc = make_desc(file_id, "pipe.bin", &data);
+        let table = build_ifsc_table(file_id, &data, block_size, 0);
+
+        let verified = verify_ifsc_candidates(&[(0, &desc)], tmp.path(), &table, true, None);
+        assert!(verified.is_empty());
+    }
+
+    #[test]
+    fn verify_ifsc_candidates_rejects_file_appended_before_revalidation() {
+        let tmp = TempDir::new().unwrap();
+        let block_size = 4096usize;
+        let data: Vec<u8> = (0..(8 * block_size + 55))
+            .map(|i| ((i.wrapping_mul(19)) & 0xFF) as u8)
+            .collect();
+        let file_id = FileId::new([12; 16]);
+        let path = tmp.path().join("appended.bin");
+        File::create(&path).unwrap().write_all(&data).unwrap();
+
+        let desc = make_desc(file_id, "appended.bin", &data);
+        let table = build_ifsc_table(file_id, &data, block_size, 0);
+
+        let hook_path = path.clone();
+        let _guard = set_post_verify_hook(move || {
+            let mut f = OpenOptions::new().append(true).open(&hook_path).unwrap();
+            f.write_all(b"TRAILING").unwrap();
+            f.sync_all().unwrap();
+        });
+
+        let verified = verify_ifsc_candidates(&[(0, &desc)], tmp.path(), &table, true, None);
+        assert!(
+            verified.is_empty(),
+            "appended file must fail IFSC handle/path revalidation"
+        );
+    }
+
+    #[test]
+    fn verify_ifsc_candidates_rejects_atomically_replaced_file() {
+        let tmp = TempDir::new().unwrap();
+        let block_size = 4096usize;
+        let data: Vec<u8> = (0..(8 * block_size + 55))
+            .map(|i| ((i.wrapping_mul(29)) & 0xFF) as u8)
+            .collect();
+        let file_id = FileId::new([13; 16]);
+        let path = tmp.path().join("replaced.bin");
+        File::create(&path).unwrap().write_all(&data).unwrap();
+
+        let desc = make_desc(file_id, "replaced.bin", &data);
+        let table = build_ifsc_table(file_id, &data, block_size, 0);
+
+        let staging_path = tmp.path().join("replaced.staging");
+        let mut replacement = data.clone();
+        replacement[5 * block_size + 10] ^= 0xFF;
+        File::create(&staging_path)
+            .unwrap()
+            .write_all(&replacement)
+            .unwrap();
+
+        let hook_path = path.clone();
+        let _guard = set_post_verify_hook(move || {
+            std::fs::rename(&staging_path, &hook_path).unwrap();
+        });
+
+        let verified = verify_ifsc_candidates(&[(0, &desc)], tmp.path(), &table, true, None);
+        assert!(
+            verified.is_empty(),
+            "atomically replaced file must fail IFSC path identity revalidation"
+        );
     }
 }

@@ -32,7 +32,7 @@ impl FileVerifier {
     pub fn with_config<P: AsRef<Path>>(base_path: P, config: &super::VerificationConfig) -> Self {
         Self {
             base_path: base_path.as_ref().to_path_buf(),
-            skip_full_md5: config.skip_full_file_md5,
+            skip_full_md5: config.skip_full_file_md5 && !config.strict_full_file_md5,
         }
     }
 
