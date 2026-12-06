@@ -254,6 +254,12 @@ fn main() -> Result<()> {
                         .short('S')
                         .help("Skip leeway (distance +/- from expected block position)")
                         .value_name("N"),
+                )
+                .arg(
+                    Arg::new("strict_md5")
+                        .long("strict-md5")
+                        .help("Force full-file MD5 verification even when complete IFSC slice checksums are present")
+                        .action(ArgAction::SetTrue),
                 ),
         )
         .subcommand(
@@ -351,6 +357,12 @@ fn main() -> Result<()> {
                         .short('S')
                         .help("Skip leeway (distance +/- from expected block position)")
                         .value_name("N"),
+                )
+                .arg(
+                    Arg::new("strict_md5")
+                        .long("strict-md5")
+                        .help("Force full-file MD5 verification even when complete IFSC slice checksums are present")
+                        .action(ArgAction::SetTrue),
                 ),
         )
         .get_matches_from(args);
