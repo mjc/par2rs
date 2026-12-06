@@ -224,6 +224,10 @@ impl CreateRecoveryBackend {
 
     /// Stage a prefilled batch of source block chunks and accumulate them into
     /// all recovery outputs in one flush.
+    ///
+    /// On AVX2 and BitSliced backends, staging is done per tile inside the parallel
+    /// multiply-add pass so every 12–16 KiB tile slab stays L1d-resident and no
+    /// single-threaded pre-transposition serializes worker threads.
     #[inline]
     pub fn process_batch_slots(&mut self, slots: &[BatchInputSlot]) {
         if slots.is_empty() || self.chunk_len == 0 || self.recovery_count == 0 {
@@ -234,47 +238,43 @@ impl CreateRecoveryBackend {
         }
         debug_assert!(slots.len() <= self.batch_capacity());
 
+        #[cfg(feature = "fearless-simd")]
         let chunk_len = self.chunk_len;
-        for (slot_idx, slot) in slots.iter().enumerate() {
-            debug_assert!(slot.source_idx < self.source_count);
-            let input_chunk = &slot.data[..chunk_len];
-            match &mut self.state {
-                #[cfg(feature = "fearless-simd")]
-                TiledBackendState::FearlessSimd(state) => {
-                    state.stage(input_chunk, slot.source_idx, slot_idx);
+        match &mut self.state {
+            #[cfg(feature = "fearless-simd")]
+            TiledBackendState::FearlessSimd(state) => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
+                    state.stage(&slot.data[..chunk_len], slot.source_idx, slot_idx);
                 }
-                #[cfg(not(feature = "fearless-simd"))]
-                TiledBackendState::BitSliced {
-                    current_plane_words,
-                    input_slab,
-                    batch_source_indices,
-                    engine,
-                    ..
-                } => {
-                    let slab_words = (*current_plane_words) * SLAB_PLANES;
-                    engine.prepare_input_slot(input_chunk, &mut input_slab[..slab_words], slot_idx);
+                self.batch_len = slots.len();
+                self.flush_batch();
+            }
+            #[cfg(not(feature = "fearless-simd"))]
+            TiledBackendState::BitSliced {
+                batch_source_indices,
+                ..
+            } => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
                     batch_source_indices[slot_idx] = slot.source_idx;
                 }
-                #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
-                TiledBackendState::Shuffle2xAvx2 {
-                    current_padded_bytes,
-                    input_slab,
-                    batch_source_indices,
-                    ..
-                } => {
-                    Self::prepare_shuffle2x_slot(
-                        input_chunk,
-                        *current_padded_bytes,
-                        input_slab,
-                        slot_idx,
-                    );
+                self.batch_len = slots.len();
+                self.flush_batch_with_slots(Some(slots));
+            }
+            #[cfg(all(not(feature = "fearless-simd"), target_arch = "x86_64"))]
+            TiledBackendState::Shuffle2xAvx2 {
+                batch_source_indices,
+                ..
+            } => {
+                for (slot_idx, slot) in slots.iter().enumerate() {
+                    debug_assert!(slot.source_idx < self.source_count);
                     batch_source_indices[slot_idx] = slot.source_idx;
                 }
+                self.batch_len = slots.len();
+                self.flush_batch_with_slots(Some(slots));
             }
         }
-
-        self.batch_len = slots.len();
-        self.flush_batch();
     }
 
     #[inline]
@@ -516,11 +516,16 @@ impl CreateRecoveryBackend {
 
     #[inline]
     fn flush_batch(&mut self) {
+        self.flush_batch_with_slots(None);
+    }
+
+    fn flush_batch_with_slots(&mut self, direct_slots: Option<&[BatchInputSlot]>) {
         if self.batch_len == 0 || self.chunk_len == 0 || self.recovery_count == 0 {
             self.batch_len = 0;
             return;
         }
 
+        let chunk_len = self.chunk_len;
         let source_count = self.source_count;
         #[cfg(not(feature = "fearless-simd"))]
         let recovery_count = self.recovery_count;
@@ -529,7 +534,10 @@ impl CreateRecoveryBackend {
 
         match &mut self.state {
             #[cfg(feature = "fearless-simd")]
-            TiledBackendState::FearlessSimd(state) => state.flush(coeffs, source_count, batch_len),
+            TiledBackendState::FearlessSimd(state) => {
+                let _ = direct_slots;
+                state.flush(coeffs, source_count, batch_len);
+            }
             #[cfg(not(feature = "fearless-simd"))]
             TiledBackendState::BitSliced {
                 current_plane_words,
@@ -567,11 +575,40 @@ impl CreateRecoveryBackend {
                 let (full_outputs, tail_outputs) = output_tiles
                     [..recovery_count * total_plane_words * GF16_BITS]
                     .split_at_mut(full_out_total);
-                let (full_slabs, tail_slab) =
-                    input_slab[..total_plane_words * SLAB_PLANES].split_at(full_slab_total);
+
+                #[repr(C, align(64))]
+                struct AlignedBitTileSlab([u64; TILE_PLANE_WORDS * SLAB_PLANES]);
 
                 let mut run_full = || {
-                    if full_tiles > 0 {
+                    if full_tiles == 0 {
+                        return;
+                    }
+                    if let Some(slots) = direct_slots {
+                        full_outputs
+                            .par_chunks_exact_mut(full_out_tile_words)
+                            .enumerate()
+                            .for_each(|(tile_idx, out_tile)| {
+                                let byte_start = tile_idx * TILE_BYTES;
+                                let byte_end = (byte_start + TILE_BYTES).min(chunk_len);
+                                let mut local_slab =
+                                    AlignedBitTileSlab([0u64; TILE_PLANE_WORDS * SLAB_PLANES]);
+                                for (slot_idx, slot) in slots.iter().enumerate() {
+                                    engine.prepare_input_slot(
+                                        &slot.data[byte_start..byte_end],
+                                        &mut local_slab.0,
+                                        slot_idx,
+                                    );
+                                }
+                                mul_add_tile_all_outputs(
+                                    schedules_ref,
+                                    &local_slab.0,
+                                    TILE_PLANE_WORDS,
+                                    out_tile,
+                                    isa,
+                                );
+                            });
+                    } else {
+                        let full_slabs = &input_slab[..full_slab_total];
                         full_outputs
                             .par_chunks_exact_mut(full_out_tile_words)
                             .zip(full_slabs.par_chunks_exact(full_slab_tile_words))
@@ -587,15 +624,38 @@ impl CreateRecoveryBackend {
                     }
                 };
                 if tail_words > 0 {
-                    rayon::join(run_full, || {
-                        mul_add_tile_all_outputs(
-                            schedules_ref,
-                            tail_slab,
-                            tail_words,
-                            tail_outputs,
-                            isa,
-                        );
-                    });
+                    if let Some(slots) = direct_slots {
+                        rayon::join(run_full, || {
+                            let tail_byte_start = full_tiles * TILE_BYTES;
+                            let mut tail_slab = vec![0u64; tail_words * SLAB_PLANES];
+                            for (slot_idx, slot) in slots.iter().enumerate() {
+                                engine.prepare_input_slot(
+                                    &slot.data[tail_byte_start..chunk_len],
+                                    &mut tail_slab,
+                                    slot_idx,
+                                );
+                            }
+                            mul_add_tile_all_outputs(
+                                schedules_ref,
+                                &tail_slab,
+                                tail_words,
+                                tail_outputs,
+                                isa,
+                            );
+                        });
+                    } else {
+                        let tail_slab =
+                            &input_slab[full_slab_total..total_plane_words * SLAB_PLANES];
+                        rayon::join(run_full, || {
+                            mul_add_tile_all_outputs(
+                                schedules_ref,
+                                tail_slab,
+                                tail_words,
+                                tail_outputs,
+                                isa,
+                            );
+                        });
+                    }
                 } else {
                     run_full();
                 }
@@ -636,11 +696,50 @@ impl CreateRecoveryBackend {
 
                 let (full_outputs, tail_outputs) =
                     output_tiles[..recovery_count * padded_bytes].split_at_mut(full_out_total);
-                let (full_slabs, tail_slab) =
-                    input_slab[..SHUFFLE2X_BATCH_CAP * padded_bytes].split_at(full_slab_total);
+
+                #[repr(C, align(32))]
+                struct AlignedShuffleTileSlab([u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES]);
 
                 let mut run_full = || {
-                    if full_tiles > 0 {
+                    if full_tiles == 0 {
+                        return;
+                    }
+                    if let Some(slots) = direct_slots {
+                        full_outputs
+                            .par_chunks_exact_mut(full_out_tile_bytes)
+                            .enumerate()
+                            .for_each(|(tile_idx, out_tile)| {
+                                let byte_start = tile_idx * SHUFFLE2X_TILE_BYTES;
+                                let byte_end = (byte_start + SHUFFLE2X_TILE_BYTES).min(chunk_len);
+                                let mut local_slab = AlignedShuffleTileSlab(
+                                    [0u8; SHUFFLE2X_BATCH_CAP * SHUFFLE2X_TILE_BYTES],
+                                );
+                                for (slot_idx, slot) in slots.iter().enumerate() {
+                                    let dst_start = slot_idx * SHUFFLE2X_TILE_BYTES;
+                                    unsafe {
+                                        prepare_shuffle2x_avx2(
+                                            &slot.data[byte_start..byte_end],
+                                            &mut local_slab.0
+                                                [dst_start..dst_start + SHUFFLE2X_TILE_BYTES],
+                                        );
+                                    }
+                                }
+                                unsafe {
+                                    mul_add_shuffle2x_tile_all_outputs_avx2(
+                                        &local_slab.0[..batch_len * SHUFFLE2X_TILE_BYTES],
+                                        SHUFFLE2X_TILE_BYTES,
+                                        batch_len,
+                                        SHUFFLE2X_BATCH_CAP,
+                                        source_indices,
+                                        source_count,
+                                        coeffs,
+                                        batch_tables_ref,
+                                        out_tile,
+                                    );
+                                }
+                            });
+                    } else {
+                        let full_slabs = &input_slab[..full_slab_total];
                         full_outputs
                             .par_chunks_exact_mut(full_out_tile_bytes)
                             .zip(full_slabs.par_chunks_exact(full_slab_tile_bytes))
@@ -661,19 +760,46 @@ impl CreateRecoveryBackend {
                 };
 
                 if tail_bytes > 0 {
-                    rayon::join(run_full, || unsafe {
-                        mul_add_shuffle2x_tile_all_outputs_avx2(
-                            tail_slab,
-                            tail_bytes,
-                            batch_len,
-                            SHUFFLE2X_BATCH_CAP,
-                            source_indices,
-                            source_count,
-                            coeffs,
-                            batch_tables_ref,
-                            tail_outputs,
-                        );
-                    });
+                    if let Some(slots) = direct_slots {
+                        rayon::join(run_full, || unsafe {
+                            let tail_byte_start = full_tiles * SHUFFLE2X_TILE_BYTES;
+                            let mut tail_slab = vec![0u8; batch_len * tail_bytes];
+                            for (slot_idx, slot) in slots.iter().enumerate() {
+                                let dst_start = slot_idx * tail_bytes;
+                                prepare_shuffle2x_avx2(
+                                    &slot.data[tail_byte_start..chunk_len],
+                                    &mut tail_slab[dst_start..dst_start + tail_bytes],
+                                );
+                            }
+                            mul_add_shuffle2x_tile_all_outputs_avx2(
+                                &tail_slab,
+                                tail_bytes,
+                                batch_len,
+                                SHUFFLE2X_BATCH_CAP,
+                                source_indices,
+                                source_count,
+                                coeffs,
+                                batch_tables_ref,
+                                tail_outputs,
+                            );
+                        });
+                    } else {
+                        let tail_slab =
+                            &input_slab[full_slab_total..SHUFFLE2X_BATCH_CAP * padded_bytes];
+                        rayon::join(run_full, || unsafe {
+                            mul_add_shuffle2x_tile_all_outputs_avx2(
+                                tail_slab,
+                                tail_bytes,
+                                batch_len,
+                                SHUFFLE2X_BATCH_CAP,
+                                source_indices,
+                                source_count,
+                                coeffs,
+                                batch_tables_ref,
+                                tail_outputs,
+                            );
+                        });
+                    }
                 } else {
                     run_full();
                 }
