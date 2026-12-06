@@ -82,17 +82,16 @@ fn calculate_chunk_size_impl(
     memory_limit: usize,
 ) -> usize {
     let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+    let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
     let batch_cap = backend_batch_cap.min(source_block_count).max(1);
     let raw_batch_slots = if source_block_count > batch_cap {
         batch_cap.saturating_mul(2)
     } else {
         batch_cap
     };
-    // Budget transfer buffers (2), backend input slab (backend_batch_cap),
+    // Budget backend staging buffers (0 on direct-slot tile paths, batch_cap on fearless-simd),
     // allocated raw batch slots (1 or 2 batches), and recovery output tiles.
-    let block_overhead = 2usize
-        .saturating_add(backend_batch_cap)
-        .saturating_add(raw_batch_slots);
+    let block_overhead = staging_slots.saturating_add(raw_batch_slots);
     let total_slots = recovery_block_count.saturating_add(block_overhead).max(1);
     let full_block_memory = block_size.saturating_mul(total_slots);
     if full_block_memory <= memory_limit {
@@ -1170,7 +1169,8 @@ mod tests {
         let recovery_count = 2;
         let source_count = 1_000;
         let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
-        let total_slots = recovery_count + 2 + backend_batch_cap + backend_batch_cap * 2;
+        let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+        let total_slots = recovery_count + staging_slots + backend_batch_cap * 2;
         let memory_limit = block_size * total_slots;
 
         let result =
@@ -1181,13 +1181,19 @@ mod tests {
 
     #[test]
     fn chunk_size_budgets_double_buffered_raw_batches() {
-        // 23 source blocks > 16-slot batch (triggers double buffering on 16-slot backends)
         let block_size = 1024 * 1024;
-        let memory_limit = 29 * 1024 * 1024;
-        let result = calculate_chunk_size_impl(block_size, 23, 3, memory_limit);
+        let recovery_count = 3;
+        let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
+        let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+        let source_count = backend_batch_cap + 1;
+        // Double buffering needs 2 * backend_batch_cap raw batch slots; 1 slot less must chunk.
+        let memory_limit =
+            (recovery_count + staging_slots + backend_batch_cap * 2 - 1) * block_size;
+        let result =
+            calculate_chunk_size_impl(block_size, source_count, recovery_count, memory_limit);
         assert!(
             result < block_size,
-            "29 MiB limit must chunk 1 MiB blocks when raw batches + slab exceed limit"
+            "budget below double-buffered raw batch footprint must chunk"
         );
         assert_eq!(result % 4, 0);
     }
@@ -1195,12 +1201,22 @@ mod tests {
     #[test]
     fn chunk_size_respects_explicit_memory_limit() {
         let block_size = 1024;
-        let backend_batch_cap = CreateRecoveryBackend::active_batch_capacity();
-        // Single batch (source_count = 2 <= backend_batch_cap): 2 + 2 + backend_batch_cap + 2 slots.
-        let total_slots = 2 + 2 + backend_batch_cap + 2;
+        let staging_slots = CreateRecoveryBackend::active_creation_staging_slots();
+        // Single batch (source_count = 2 <= backend_batch_cap): 2 + staging_slots + 2 slots.
+        let total_slots = 2 + staging_slots + 2;
         let memory_limit = total_slots * 16;
         let result = calculate_chunk_size_impl(block_size, 2, 2, memory_limit);
         assert_eq!(result, 16);
+    }
+
+    #[cfg(not(feature = "fearless-simd"))]
+    #[test]
+    fn chunk_size_fits_single_pass_for_direct_slot_backends() {
+        // 576 MiB (24 x 24 MiB source blocks), 3 recovery blocks, 1 GiB limit:
+        // direct-slot backends need 3 + 32 = 35 slots (840 MiB <= 1 GiB) and must not split.
+        let block_size = 24 * 1024 * 1024;
+        let result = calculate_chunk_size_impl(block_size, 24, 3, DEFAULT_MEMORY_LIMIT);
+        assert_eq!(result, block_size);
     }
 
     #[test]

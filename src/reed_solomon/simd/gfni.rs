@@ -401,11 +401,31 @@ pub unsafe fn prepare_gfni_slot_avx512(
     input_slab: &mut [u8],
     slot: usize,
 ) {
+    assert!(
+        slot < GFNI_BATCH_CAP,
+        "GFNI slot {slot} exceeds batch capacity {GFNI_BATCH_CAP}"
+    );
+    assert!(
+        padded_bytes.is_multiple_of(GFNI_PAIR_BYTES),
+        "padded_bytes ({padded_bytes}) must be a multiple of GFNI_PAIR_BYTES ({GFNI_PAIR_BYTES})"
+    );
+    assert!(
+        src.len() <= padded_bytes,
+        "src.len() ({}) exceeds padded_bytes ({padded_bytes})",
+        src.len()
+    );
+    assert!(
+        input_slab.len() >= GFNI_BATCH_CAP * padded_bytes,
+        "input_slab too small: {} < {}",
+        input_slab.len(),
+        GFNI_BATCH_CAP * padded_bytes
+    );
+
     let full_tiles = padded_bytes / GFNI_TILE_BYTES;
     let tail_bytes = padded_bytes % GFNI_TILE_BYTES;
 
     for tile_idx in 0..full_tiles {
-        let byte_start = tile_idx * GFNI_TILE_BYTES;
+        let byte_start = (tile_idx * GFNI_TILE_BYTES).min(src.len());
         let byte_end = (byte_start + GFNI_TILE_BYTES).min(src.len());
         let dst_start = tile_idx * GFNI_BATCH_CAP * GFNI_TILE_BYTES + slot * GFNI_TILE_BYTES;
         prepare_gfni_avx512(
@@ -415,7 +435,7 @@ pub unsafe fn prepare_gfni_slot_avx512(
     }
 
     if tail_bytes > 0 {
-        let byte_start = full_tiles * GFNI_TILE_BYTES;
+        let byte_start = (full_tiles * GFNI_TILE_BYTES).min(src.len());
         let byte_end = src.len();
         let dst_start = full_tiles * GFNI_BATCH_CAP * GFNI_TILE_BYTES + slot * tail_bytes;
         prepare_gfni_avx512(
@@ -814,6 +834,42 @@ mod tests {
                     "slab mismatch chunk_len={chunk_len} o={o}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gfni_overpadded_slot_zero_fills_trailing_tiles() {
+        if !is_gfni_avx512_supported() {
+            return;
+        }
+        let src: Vec<u8> = (0..128).map(|i| (i * 7 + 3) as u8).collect();
+        for &padded_bytes in &[1152usize, 2048] {
+            let mut slab = vec![0xAAu8; GFNI_BATCH_CAP * padded_bytes];
+            unsafe {
+                prepare_gfni_slot_avx512(&src, padded_bytes, &mut slab, 0);
+            }
+            let mut roundtrip = vec![0u8; padded_bytes];
+            let full_tiles = padded_bytes / GFNI_TILE_BYTES;
+            let tail_bytes = padded_bytes % GFNI_TILE_BYTES;
+            for tile_idx in 0..full_tiles {
+                let s = tile_idx * GFNI_BATCH_CAP * GFNI_TILE_BYTES;
+                let d = tile_idx * GFNI_TILE_BYTES;
+                unsafe {
+                    finish_gfni_avx512(
+                        &slab[s..s + GFNI_TILE_BYTES],
+                        &mut roundtrip[d..d + GFNI_TILE_BYTES],
+                    );
+                }
+            }
+            if tail_bytes > 0 {
+                let s = full_tiles * GFNI_BATCH_CAP * GFNI_TILE_BYTES;
+                let d = full_tiles * GFNI_TILE_BYTES;
+                unsafe {
+                    finish_gfni_avx512(&slab[s..s + tail_bytes], &mut roundtrip[d..d + tail_bytes]);
+                }
+            }
+            assert_eq!(&roundtrip[..src.len()], src.as_slice());
+            assert!(roundtrip[src.len()..].iter().all(|&b| b == 0));
         }
     }
 }

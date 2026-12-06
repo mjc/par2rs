@@ -250,6 +250,20 @@ impl CreateRecoveryBackend {
         }
     }
 
+    /// Staging slab + transfer-buffer slots allocated by `process_batch_slots` for
+    /// the active backend. Direct-slot tile backends stage per-tile on the stack.
+    #[inline]
+    pub const fn active_creation_staging_slots() -> usize {
+        #[cfg(feature = "fearless-simd")]
+        {
+            FearlessBackend::batch_capacity()
+        }
+        #[cfg(not(feature = "fearless-simd"))]
+        {
+            0
+        }
+    }
+
     #[inline]
     pub fn batch_capacity(&self) -> usize {
         match &self.state {

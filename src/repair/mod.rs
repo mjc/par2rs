@@ -1106,10 +1106,8 @@ pub fn repair_files_with_base_path_and_extra_files(
         .packets(initial_packet_set.packets)
         .metadata(metadata)
         .base_path(base_path.clone())
-        .reporter(reporter);
-    if !verify_config.parallel || verify_config.threads > 0 {
-        repair_builder = repair_builder.threads(verify_config.effective_threads());
-    }
+        .reporter(reporter)
+        .threads(verify_config.effective_threads());
     if let Some(memory_limit) = verify_config.memory_limit {
         repair_builder = repair_builder.memory_limit(memory_limit);
     }
