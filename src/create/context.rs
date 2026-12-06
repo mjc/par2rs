@@ -102,6 +102,15 @@ fn write_recovery_slice_packet<W: std::io::Write>(
     writer.write_all(recovery_data)
 }
 
+/// Plan `(reread_buf_len, max_workers)` for multi-chunk MD5 rereads so total
+/// worker read buffers never exceed `memory_limit` (even for tiny `< 4 KiB` limits).
+#[inline]
+fn plan_md5_reread_budget(memory_limit: usize, thread_count: usize) -> (usize, usize) {
+    let reread_buf_len = MULTI_CHUNK_MD5_BUF_BYTES.min(memory_limit.max(1));
+    let max_workers = (memory_limit / reread_buf_len).clamp(1, thread_count.max(1));
+    (reread_buf_len, max_workers)
+}
+
 /// Compute `(chunk_size, batch_cap)` for creation streaming.
 ///
 /// Prefers keeping `chunk_size == block_size` (single-pass full-block mode so
@@ -979,8 +988,8 @@ fn encode_and_stream_recovery_files(
             .map(FileMd5Hasher::finalize_bytes)
             .collect()
     } else {
-        let reread_buf_len = MULTI_CHUNK_MD5_BUF_BYTES.min(memory_limit.max(4096));
-        let max_reread_workers = (memory_limit / reread_buf_len).clamp(1, thread_count.max(1));
+        let (reread_buf_len, max_reread_workers) =
+            plan_md5_reread_budget(memory_limit, thread_count);
 
         #[cfg(unix)]
         {
@@ -2432,6 +2441,17 @@ mod tests {
         use proptest::prelude::*;
 
         proptest! {
+            #[test]
+            fn prop_plan_md5_reread_budget_stays_within_memory_limit(
+                memory_limit in 1usize..=(64 * 1024 * 1024),
+                threads in 1usize..=64,
+            ) {
+                let (buf_len, workers) = plan_md5_reread_budget(memory_limit, threads);
+                prop_assert!(buf_len >= 1 && buf_len <= MULTI_CHUNK_MD5_BUF_BYTES);
+                prop_assert!(workers >= 1 && workers <= threads);
+                prop_assert!(buf_len.saturating_mul(workers) <= memory_limit);
+            }
+
             #[test]
             fn prop_plan_create_chunk_and_batch_respects_budget_and_alignment(
                 block_words in 1usize..=(16 * 1024 * 1024),

@@ -2139,8 +2139,14 @@ impl GlobalVerificationEngine {
             state.scan_phase.mark_advanced();
         }
 
+        let reloaded_crc = if io_ok && loaded >= block_size.as_usize() {
+            crate::checksum::compute_crc32(&buffer.as_slice()[..block_size.as_usize()])
+        } else {
+            initial_crc
+        };
+
         BatchedSegmentExit::Mismatch {
-            initial_crc,
+            initial_crc: reloaded_crc,
             at_eof: hit_eof,
             io_error: !io_ok,
         }
@@ -7268,6 +7274,66 @@ mod tests {
         assert!(!meta.found_blocks.iter().any(|&(_, _, b)| b == 1));
         assert_eq!(meta.actual_file_hash, Some(damaged_hashes.hash_full));
         assert_eq!(meta.actual_file_hash_16k, Some(damaged_hashes.hash_16k));
+    }
+
+    #[test]
+    fn test_handoff_large_block_mismatch_recomputes_crc_from_reloaded_bytes() {
+        use super::super::types::{BlockSize, ScanBuffer};
+        use std::fs::OpenOptions;
+        use std::io::Write;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("overwrite_reload.bin");
+        let block_size = 4096usize;
+        let orig = vec![0x11u8; block_size * 2];
+        let overwritten = vec![0x77u8; block_size * 2];
+        std::fs::write(&path, &orig).unwrap();
+
+        let mut reader = std::fs::File::open(&path).unwrap();
+        let stale_crc = crate::checksum::compute_crc32(&orig[..block_size]);
+
+        // Simulate concurrent overwrite between initial streaming read and mismatch reload.
+        OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .write_all(&overwritten)
+            .unwrap();
+
+        let mut buffer = ScanBuffer::with_capacity(0);
+        let mut state = ScannerState::new(0);
+        let mut file_hasher = Some(Phase2FileHasher::DualLane(
+            crate::checksum::HashAccumulator::new(),
+        ));
+        let exit = GlobalVerificationEngine::handoff_large_block_mismatch(
+            &mut reader,
+            &mut buffer,
+            0,
+            BlockSize::new(block_size),
+            &mut state,
+            &mut file_hasher,
+            stale_crc,
+        );
+
+        let expected_crc = crate::checksum::compute_crc32(&overwritten[..block_size]);
+        assert_ne!(expected_crc, stale_crc);
+        match exit {
+            BatchedSegmentExit::Mismatch {
+                initial_crc,
+                io_error,
+                ..
+            } => {
+                assert!(!io_error);
+                assert_eq!(initial_crc, expected_crc);
+            }
+            other => panic!(
+                "expected Mismatch exit, got {:?}",
+                std::mem::discriminant(&other)
+            ),
+        }
+        let (_, full_md5, len) = file_hasher.unwrap().finalize_with_len();
+        assert_eq!(len, overwritten.len() as u64);
+        assert_eq!(full_md5, crate::checksum::compute_md5(&overwritten));
     }
 
     mod prop_tests {
