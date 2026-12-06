@@ -211,6 +211,12 @@ impl Galois16 {
     }
 
     /// Get the global table (no unsafe needed - direct static initialization)
+    #[inline]
+    pub(crate) fn table() -> &'static GaloisTable {
+        Self::get_table()
+    }
+
+    /// Get the global table (no unsafe needed - direct static initialization)
     fn get_table() -> &'static GaloisTable {
         use std::sync::OnceLock;
         static TABLE: OnceLock<GaloisTable> = OnceLock::new();
