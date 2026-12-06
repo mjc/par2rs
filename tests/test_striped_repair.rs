@@ -274,3 +274,156 @@ fn displaced_blocks_reassembly_repairs_exact_bytes() {
     assert!(matches!(res, RepairResult::Success { .. }));
     assert_eq!(fs::read(&disp_path).expect("read repaired"), orig);
 }
+
+#[test]
+fn multipass_odd_remainder_stripe_with_two_threads_does_not_panic() {
+    // Reproduces first-stripe < slice_size with 2 missing slices, 2 threads, and odd
+    // remainder slice size (46,336 B) across both 1 MiB and 256 KiB memory budgets.
+    let slice_size = 46_336u64;
+    let orig = synthetic_bytes(66, (slice_size * 4) as usize);
+    for &budget in &[1024 * 1024usize, 256 * 1024usize] {
+        let temp = TempDir::new().expect("temp dir");
+        let par2_path = create_par2_set(temp.path(), &[("odd.bin", orig.clone())], slice_size, 3);
+        let target_path = temp.path().join("odd.bin");
+        let mut damaged = orig.clone();
+        damaged[500..532].fill(0x11);
+        damaged[slice_size as usize + 500..slice_size as usize + 532].fill(0x22);
+        fs::write(&target_path, &damaged).expect("write damaged");
+
+        let mut cfg = VerificationConfig::for_repair(2, true);
+        cfg.memory_limit = Some(budget);
+        let (_ctx, res) = repair_files_with_base_path(
+            par2_path.to_str().expect("utf8 path"),
+            Box::new(SilentReporter::new()),
+            &cfg,
+            None,
+        )
+        .expect("repair");
+        assert!(matches!(res, RepairResult::Success { .. }));
+        assert_eq!(fs::read(&target_path).expect("read repaired"), orig);
+    }
+}
+
+#[test]
+fn extra_file_supplying_damaged_slice_repairs_corrupt_target() {
+    let slice_size = 32_768usize;
+    let orig = synthetic_bytes(77, slice_size * 3);
+
+    // Case 1: Only slice 0 is damaged on disk while extra_donor supplies valid slice 0
+    // (0 damaged blocks reported globally, yet target file on disk is still corrupt!).
+    {
+        let temp = TempDir::new().expect("temp dir");
+        let par2_path = create_par2_set(
+            temp.path(),
+            &[("target.bin", orig.clone())],
+            slice_size as u64,
+            1,
+        );
+        let target_path = temp.path().join("target.bin");
+        let mut corrupt = orig.clone();
+        corrupt[200..264].fill(0xFF);
+        fs::write(&target_path, &corrupt).expect("write corrupt target");
+
+        let extra_path = temp.path().join("donor.bin");
+        let mut donor = orig[0..slice_size].to_vec();
+        donor.extend_from_slice(b"trailing_extra_bytes_so_not_renamed");
+        fs::write(&extra_path, &donor).expect("write donor");
+
+        let cfg = VerificationConfig::for_repair(2, true);
+        let (_ctx, res) = repair_files_with_base_path_and_extra_files(
+            par2_path.to_str().expect("utf8 path"),
+            Box::new(SilentReporter::new()),
+            &cfg,
+            None,
+            &[extra_path],
+        )
+        .expect("repair");
+        assert!(
+            matches!(res, RepairResult::Success { .. }),
+            "must repair corrupt target rather than returning NoRepairNeeded, got {res:?}"
+        );
+        assert_eq!(fs::read(&target_path).expect("read repaired"), orig);
+    }
+
+    // Case 2: Both slice 0 and slice 1 are damaged on disk, donor supplies slice 0,
+    // and RS must use slice 0 from donor (not corrupt target.bin) to rebuild slice 1.
+    {
+        let temp = TempDir::new().expect("temp dir");
+        let par2_path = create_par2_set(
+            temp.path(),
+            &[("target.bin", orig.clone())],
+            slice_size as u64,
+            1,
+        );
+        let target_path = temp.path().join("target.bin");
+        let mut corrupt = orig.clone();
+        corrupt[200..264].fill(0xFF);
+        corrupt[slice_size + 200..slice_size + 264].fill(0xAA);
+        fs::write(&target_path, &corrupt).expect("write corrupt target");
+
+        let extra_path = temp.path().join("donor.bin");
+        let mut donor = vec![0x99u8; 123];
+        donor.extend_from_slice(&orig[0..slice_size]);
+        fs::write(&extra_path, &donor).expect("write donor");
+
+        let cfg = VerificationConfig::for_repair(2, true);
+        let (_ctx, res) = repair_files_with_base_path_and_extra_files(
+            par2_path.to_str().expect("utf8 path"),
+            Box::new(SilentReporter::new()),
+            &cfg,
+            None,
+            &[extra_path],
+        )
+        .expect("repair");
+        assert!(matches!(res, RepairResult::Success { .. }));
+        assert_eq!(fs::read(&target_path).expect("read repaired"), orig);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn hardlinked_backup_retains_original_bytes_and_preexisting_par2_tmp_stays_intact() {
+    let temp = TempDir::new().expect("temp dir");
+    let slice_size = 32_768u64;
+    let orig = synthetic_bytes(88, 131_072);
+    let par2_path = create_par2_set(temp.path(), &[("linked.bin", orig.clone())], slice_size, 2);
+
+    let target_path = temp.path().join("linked.bin");
+    let mut corrupt = orig.clone();
+    corrupt[1024..1088].fill(0x00);
+    fs::write(&target_path, &corrupt).expect("write corrupt");
+
+    // Hard-linked backup shares the corrupt inode before repair.
+    let hardlink_backup = temp.path().join("linked_backup.bin");
+    fs::hard_link(&target_path, &hardlink_backup).expect("create hard link");
+
+    // Pre-existing `.par2_tmp` symlink pointing to an external sentinel file.
+    let legacy_tmp = temp.path().join("linked.bin.par2_tmp");
+    let external = temp.path().join("sentinel.bin");
+    fs::write(&external, b"untouched sentinel").expect("write sentinel");
+    std::os::unix::fs::symlink(&external, &legacy_tmp).expect("create legacy_tmp symlink");
+
+    // Pre-existing regular `.par2_tmp` for another missing target case won't be overwritten either.
+    let cfg = VerificationConfig::for_repair(2, true);
+    let (_ctx, res) = repair_files_with_base_path(
+        par2_path.to_str().expect("utf8 path"),
+        Box::new(SilentReporter::new()),
+        &cfg,
+        None,
+    )
+    .expect("repair");
+
+    assert!(matches!(res, RepairResult::Success { .. }));
+    assert_eq!(fs::read(&target_path).expect("read repaired"), orig);
+    assert_eq!(
+        fs::read(&hardlink_backup).expect("read hardlink backup"),
+        corrupt,
+        "hard-linked alias must retain pre-repair bytes when target is repaired"
+    );
+    assert_eq!(
+        fs::read(&external).expect("read sentinel"),
+        b"untouched sentinel",
+        "pre-existing .par2_tmp symlink must not be followed"
+    );
+    assert!(fs::symlink_metadata(&legacy_tmp).is_ok());
+}

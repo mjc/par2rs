@@ -17,6 +17,7 @@ pub struct RepairContext {
     pub base_path: PathBuf,
     pub memory_limit: Option<usize>,
     pub(crate) threads: Option<usize>,
+    pub(crate) extra_files: Vec<PathBuf>,
     reporter: Box<dyn ProgressReporter>,
     repair_created_backups: Mutex<Vec<PathBuf>>,
 }
@@ -53,6 +54,7 @@ impl RepairContext {
             base_path,
             memory_limit: None,
             threads: None,
+            extra_files: Vec::new(),
             reporter,
             repair_created_backups: Mutex::new(Vec::new()),
         })
@@ -72,6 +74,7 @@ impl RepairContext {
             base_path,
             memory_limit: None,
             threads: None,
+            extra_files: Vec::new(),
             reporter,
             repair_created_backups: Mutex::new(Vec::new()),
         })
@@ -83,6 +86,10 @@ impl RepairContext {
 
     pub(super) fn set_threads(&mut self, threads: Option<usize>) {
         self.threads = threads;
+    }
+
+    pub(super) fn set_extra_files(&mut self, extra_files: Vec<PathBuf>) {
+        self.extra_files = extra_files;
     }
 
     /// Get a reference to the progress reporter

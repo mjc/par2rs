@@ -8,7 +8,10 @@
 //! before mutating files on disk, and patch intact-aligned files in place (falling
 //! back to sibling `.par2_tmp` atomic replacement when needed).
 
-use crate::checksum::{calculate_file_md5, compute_block_checksums};
+use crate::checksum::{
+    calculate_file_md5, compute_block_checksums, compute_block_checksums_padded, compute_crc32,
+    crc_zero_pad, rolling_crc::RollingCrcTable, Md5State,
+};
 use crate::domain::{Crc32Value, LocalSliceIndex, Md5Hash};
 use crate::packets::RecoverySliceMetadata;
 use crate::reed_solomon::galois::{gcd, Galois16};
@@ -44,6 +47,8 @@ use rustc_hash::FxHashSet as HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
@@ -54,10 +59,14 @@ const DEFAULT_REPAIR_MEMORY_BUDGET: usize = 128 * 1024 * 1024;
 const MIN_THREAD_BYTES: usize = 16 * 1024;
 /// Maximum number of pre-opened read-only files shared directly across threads.
 const MAX_SHARED_OPEN_FILES: usize = 128;
+/// Maximum number of open temporary output file descriptors held simultaneously.
+const OUTPUT_HANDLE_CACHE_CAP: usize = 64;
 /// Maximum precomputed kernel table count (~2 MiB for GFNI at 32 bytes/entry).
 const MAX_PRECOMPUTED_TABLES: usize = 65_536;
 /// Chunk size for bounded-memory streaming verification/copying.
-const STREAM_CHUNK_BYTES: usize = 1024 * 1024;
+const STREAM_CHUNK_BYTES: usize = 256 * 1024;
+/// Global counter guaranteeing unique exclusive temp-file names across concurrent repairs.
+static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug)]
 enum KernelKind {
@@ -104,12 +113,289 @@ impl KernelKind {
 }
 
 /// A target file queued for repair (may have zero missing slices when only
-/// length truncation or displaced-block reassembly is required).
+/// length truncation, extra-file reassembly, or displaced-block reassembly is required).
 pub(crate) struct RepairTarget<'a> {
     pub file_info: &'a FileInfo,
     pub missing_local_slices: Vec<usize>,
     pub valid_slice_indices: &'a HashSet<usize>,
     pub block_positions: Option<&'a HashMap<u32, usize>>,
+    pub override_slice_sources: HashMap<usize, (PathBuf, u64)>,
+    pub allow_in_place: bool,
+}
+
+/// Verified per-slice provenance resolved for a file when extra files were scanned.
+pub(crate) struct ResolvedFileProvenance {
+    pub valid_on_target: HashSet<usize>,
+    pub target_block_positions: HashMap<u32, usize>,
+    pub override_slice_sources: HashMap<usize, (PathBuf, u64)>,
+    pub missing_local_slices: Vec<usize>,
+}
+
+/// Resolve exact `(path, offset)` provenance for every slice of `file_info` when
+/// verification scanned `extra_files`, ensuring corrupt target files never masquerade
+/// as valid and extra-file slices are copied/read from the actual verified source file.
+pub(crate) fn resolve_extra_file_provenance(
+    target_path: &Path,
+    file_info: &FileInfo,
+    reported_valid: &HashSet<usize>,
+    reported_positions: Option<&HashMap<u32, usize>>,
+    recovery_set: &RecoverySetInfo,
+    extra_files: &[PathBuf],
+) -> Result<ResolvedFileProvenance> {
+    let slice_size = recovery_set.slice_size.as_usize();
+    let slice_count = file_info.slice_count.as_usize();
+    let mut valid_on_target = HashSet::default();
+    let mut target_block_positions = HashMap::default();
+    let mut override_slice_sources = HashMap::default();
+    let mut missing_local_slices = Vec::new();
+
+    let Some(ifsc) = recovery_set.file_slice_checksums.get(&file_info.file_id) else {
+        // Without IFSC checksums, extra-file per-slice provenance cannot be established;
+        // missing slices stay whatever verification flagged as damaged.
+        for idx in 0..slice_count {
+            if !reported_valid.contains(&idx) {
+                missing_local_slices.push(idx);
+            }
+        }
+        return Ok(ResolvedFileProvenance {
+            valid_on_target,
+            target_block_positions,
+            override_slice_sources,
+            missing_local_slices,
+        });
+    };
+
+    let target_len = fs::metadata(target_path).map(|m| m.len()).unwrap_or(0);
+    let mut target_file = open_for_reading(target_path).ok();
+    let mut chunk_buf = vec![0u8; slice_size.clamp(1, STREAM_CHUNK_BYTES)];
+    let mut unresolved: Vec<usize> = Vec::new();
+
+    for idx in 0..slice_count {
+        if !reported_valid.contains(&idx) {
+            missing_local_slices.push(idx);
+            continue;
+        }
+        let Some(&(expected_md5, expected_crc)) = ifsc.slice_checksums.get(idx) else {
+            missing_local_slices.push(idx);
+            continue;
+        };
+        let actual_len = expected_slice_len(file_info, idx, slice_size);
+        let aligned_off = (idx * slice_size) as u64;
+        let hinted_off = reported_positions
+            .and_then(|pos| pos.get(&(idx as u32)))
+            .map(|&p| p as u64);
+
+        let mut verified_on_target = None;
+        if let Some(ref mut f) = target_file {
+            if aligned_off + actual_len as u64 <= target_len
+                && streamed_slice_matches(
+                    f,
+                    aligned_off,
+                    actual_len,
+                    slice_size,
+                    expected_md5,
+                    expected_crc,
+                    &mut chunk_buf,
+                )?
+            {
+                verified_on_target = Some(aligned_off);
+            } else if let Some(hoff) = hinted_off.filter(|&h| h != aligned_off) {
+                if hoff + actual_len as u64 <= target_len
+                    && streamed_slice_matches(
+                        f,
+                        hoff,
+                        actual_len,
+                        slice_size,
+                        expected_md5,
+                        expected_crc,
+                        &mut chunk_buf,
+                    )?
+                {
+                    verified_on_target = Some(hoff);
+                }
+            }
+        }
+
+        if let Some(off) = verified_on_target {
+            valid_on_target.insert(idx);
+            target_block_positions.insert(idx as u32, off as usize);
+        } else {
+            unresolved.push(idx);
+        }
+    }
+
+    // First try O(1) offset probes across each extra file at hinted and canonical offsets.
+    let mut still_unresolved = Vec::new();
+    for idx in unresolved {
+        let (expected_md5, expected_crc) = ifsc.slice_checksums[idx];
+        let actual_len = expected_slice_len(file_info, idx, slice_size);
+        let aligned_off = (idx * slice_size) as u64;
+        let hinted_off = reported_positions
+            .and_then(|pos| pos.get(&(idx as u32)))
+            .map(|&p| p as u64);
+        let mut found = None;
+
+        'probe: for extra_path in extra_files {
+            let Ok(extra_len) = fs::metadata(extra_path).map(|m| m.len()) else {
+                continue;
+            };
+            let Ok(mut extra_file) = open_for_reading(extra_path) else {
+                continue;
+            };
+            let mut candidates = Vec::with_capacity(3);
+            if let Some(hoff) = hinted_off {
+                candidates.push(hoff);
+            }
+            if !candidates.contains(&aligned_off) {
+                candidates.push(aligned_off);
+            }
+            if actual_len < slice_size && extra_len >= actual_len as u64 {
+                let tail_off = extra_len - actual_len as u64;
+                if !candidates.contains(&tail_off) {
+                    candidates.push(tail_off);
+                }
+            }
+            for cand_off in candidates {
+                if cand_off + actual_len as u64 <= extra_len
+                    && streamed_slice_matches(
+                        &mut extra_file,
+                        cand_off,
+                        actual_len,
+                        slice_size,
+                        expected_md5,
+                        expected_crc,
+                        &mut chunk_buf,
+                    )?
+                {
+                    found = Some((extra_path.clone(), cand_off));
+                    break 'probe;
+                }
+            }
+        }
+
+        if let Some(src) = found {
+            override_slice_sources.insert(idx, src);
+        } else {
+            still_unresolved.push(idx);
+        }
+    }
+
+    // Fallback rolling scan in extra files for displaced slices whose offsets differed.
+    if !still_unresolved.is_empty() && slice_size > 0 {
+        let mut crc_lookup: HashMap<Crc32Value, Vec<(usize, Md5Hash, usize)>> = HashMap::default();
+        for &idx in &still_unresolved {
+            let (md5, crc) = ifsc.slice_checksums[idx];
+            let actual_len = expected_slice_len(file_info, idx, slice_size);
+            crc_lookup
+                .entry(crc)
+                .or_default()
+                .push((idx, md5, actual_len));
+        }
+
+        for extra_path in extra_files {
+            if still_unresolved
+                .iter()
+                .all(|idx| override_slice_sources.contains_key(idx))
+            {
+                break;
+            }
+            let Ok(mut f) = open_for_reading(extra_path) else {
+                continue;
+            };
+            let chunk_step = STREAM_CHUNK_BYTES.max(slice_size);
+            let mut window = vec![0u8; slice_size + chunk_step];
+            let mut buffered = 0usize;
+            let mut base_file_off = 0u64;
+            let rolling = RollingCrcTable::new(slice_size);
+
+            loop {
+                while buffered < window.len() {
+                    let n = f.read(&mut window[buffered..]).unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buffered += n;
+                }
+                if buffered == 0 {
+                    break;
+                }
+
+                if buffered >= slice_size {
+                    let max_pos = buffered - slice_size;
+                    let mut crc = compute_crc32(&window[..slice_size]).as_u32();
+                    for pos in 0..=max_pos {
+                        if let Some(cands) = crc_lookup.get(&Crc32Value::new(crc)) {
+                            for &(idx, md5, actual_len) in cands {
+                                if actual_len == slice_size
+                                    && !override_slice_sources.contains_key(&idx)
+                                    && compute_block_checksums(&window[pos..pos + slice_size]).0
+                                        == md5
+                                {
+                                    override_slice_sources.insert(
+                                        idx,
+                                        (extra_path.clone(), base_file_off + pos as u64),
+                                    );
+                                }
+                            }
+                        }
+                        if pos < max_pos {
+                            crc = rolling.slide(crc, window[pos + slice_size], window[pos]);
+                        }
+                    }
+                }
+
+                // Also check partial tail slices within this window.
+                let remaining_partial: Vec<usize> = still_unresolved
+                    .iter()
+                    .copied()
+                    .filter(|idx| {
+                        !override_slice_sources.contains_key(idx)
+                            && expected_slice_len(file_info, *idx, slice_size) < slice_size
+                    })
+                    .collect();
+                for idx in remaining_partial {
+                    let (expected_md5, expected_crc) = ifsc.slice_checksums[idx];
+                    let actual_len = expected_slice_len(file_info, idx, slice_size);
+                    if actual_len > 0 && buffered >= actual_len {
+                        for pos in 0..=buffered - actual_len {
+                            let (md5, crc) = compute_block_checksums_padded(
+                                &window[pos..pos + actual_len],
+                                slice_size,
+                            );
+                            if crc == expected_crc && md5 == expected_md5 {
+                                override_slice_sources
+                                    .insert(idx, (extra_path.clone(), base_file_off + pos as u64));
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if buffered < window.len() {
+                    break;
+                }
+                let keep = slice_size.saturating_sub(1).min(buffered);
+                let advance = buffered - keep;
+                window.copy_within(advance..buffered, 0);
+                buffered = keep;
+                base_file_off += advance as u64;
+            }
+        }
+
+        for idx in still_unresolved {
+            if !override_slice_sources.contains_key(&idx) {
+                missing_local_slices.push(idx);
+            }
+        }
+        missing_local_slices.sort_unstable();
+    }
+
+    Ok(ResolvedFileProvenance {
+        valid_on_target,
+        target_block_positions,
+        override_slice_sources,
+        missing_local_slices,
+    })
 }
 
 /// Per-file outcome returned to `perform_reed_solomon_repair`.
@@ -286,10 +572,46 @@ pub(crate) fn all_valid_blocks_aligned(
     })
 }
 
-fn temp_path_for(target_path: &Path) -> PathBuf {
-    let mut os = target_path.as_os_str().to_os_string();
-    os.push(".par2_tmp");
-    PathBuf::from(os)
+fn create_unique_temp_file(target_path: &Path) -> Result<(PathBuf, File, TempFileGuard)> {
+    let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+    let base_name = target_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "target".to_string());
+    let pid = std::process::id();
+
+    for _ in 0..64 {
+        let seq = NEXT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!("{base_name}.{pid}.{seq}.par2_tmp"));
+        match OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                // Arm cleanup only AFTER exclusive creation succeeds so a pre-existing
+                // sibling `.par2_tmp` file or symlink is never followed or deleted.
+                let guard = TempFileGuard::new(candidate.clone());
+                return Ok((candidate, file, guard));
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(source) => {
+                return Err(RepairError::FileCreateError {
+                    file: candidate,
+                    source,
+                });
+            }
+        }
+    }
+
+    Err(RepairError::FileCreateError {
+        file: target_path.to_path_buf(),
+        source: io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "exhausted unique temporary filename attempts",
+        ),
+    })
 }
 
 struct TempFileGuard {
@@ -311,11 +633,138 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Bounded open-file-descriptor cache for multipass temp-file writes, preventing `EMFILE`
+/// when repairing sets with more target files than the process FD limit.
+struct OutputFileCache {
+    cap: usize,
+    inner: Mutex<OutputFileCacheInner>,
+}
+
+struct OutputFileCacheInner {
+    stamp: u64,
+    #[cfg(unix)]
+    entries: HashMap<usize, (Arc<File>, u64)>,
+    #[cfg(not(unix))]
+    entries: HashMap<usize, (Arc<Mutex<File>>, u64)>,
+}
+
+impl OutputFileCache {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            inner: Mutex::new(OutputFileCacheInner {
+                stamp: 0,
+                entries: HashMap::default(),
+            }),
+        }
+    }
+
+    #[cfg(unix)]
+    fn get_or_open(&self, target_idx: usize, path: &Path) -> Result<Arc<File>> {
+        {
+            let mut guard = self.inner.lock().expect("output cache mutex poisoned");
+            guard.stamp = guard.stamp.wrapping_add(1);
+            let stamp = guard.stamp;
+            if let Some((handle, last_used)) = guard.entries.get_mut(&target_idx) {
+                *last_used = stamp;
+                return Ok(Arc::clone(handle));
+            }
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|source| RepairError::FileOpenError {
+                file: path.to_path_buf(),
+                source,
+            })?;
+        let arc = Arc::new(file);
+
+        let mut guard = self.inner.lock().expect("output cache mutex poisoned");
+        guard.stamp = guard.stamp.wrapping_add(1);
+        let stamp = guard.stamp;
+        if let Some((existing, last_used)) = guard.entries.get_mut(&target_idx) {
+            *last_used = stamp;
+            return Ok(Arc::clone(existing));
+        }
+        if guard.entries.len() >= self.cap {
+            if let Some(&evict_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k)
+            {
+                guard.entries.remove(&evict_key);
+            }
+        }
+        guard.entries.insert(target_idx, (Arc::clone(&arc), stamp));
+        Ok(arc)
+    }
+
+    #[cfg(not(unix))]
+    fn get_or_open(&self, target_idx: usize, path: &Path) -> Result<Arc<Mutex<File>>> {
+        {
+            let mut guard = self.inner.lock().expect("output cache mutex poisoned");
+            guard.stamp = guard.stamp.wrapping_add(1);
+            let stamp = guard.stamp;
+            if let Some((handle, last_used)) = guard.entries.get_mut(&target_idx) {
+                *last_used = stamp;
+                return Ok(Arc::clone(handle));
+            }
+        }
+
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .map_err(|source| RepairError::FileOpenError {
+                file: path.to_path_buf(),
+                source,
+            })?;
+        let arc = Arc::new(Mutex::new(file));
+
+        let mut guard = self.inner.lock().expect("output cache mutex poisoned");
+        guard.stamp = guard.stamp.wrapping_add(1);
+        let stamp = guard.stamp;
+        if let Some((existing, last_used)) = guard.entries.get_mut(&target_idx) {
+            *last_used = stamp;
+            return Ok(Arc::clone(existing));
+        }
+        if guard.entries.len() >= self.cap {
+            if let Some(&evict_key) = guard
+                .entries
+                .iter()
+                .min_by_key(|(_, (_, ts))| *ts)
+                .map(|(k, _)| k)
+            {
+                guard.entries.remove(&evict_key);
+            }
+        }
+        guard.entries.insert(target_idx, (Arc::clone(&arc), stamp));
+        Ok(arc)
+    }
+
+    fn clear(&self) {
+        let mut guard = self.inner.lock().expect("output cache mutex poisoned");
+        guard.entries.clear();
+    }
+
+    #[cfg(test)]
+    fn cached_len(&self) -> usize {
+        self.inner
+            .lock()
+            .expect("output cache mutex poisoned")
+            .entries
+            .len()
+    }
+}
+
 fn is_symlink(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
-/// Open an existing regular non-symlink writable target for in-place patching.
+/// Open an existing regular non-symlink, single-link writable target for in-place patching.
 /// Returns `Ok(None)` when we should fall back to sibling `.par2_tmp` replacement.
 fn try_open_in_place(path: &Path) -> Result<Option<(File, u64)>> {
     let Ok(sym_meta) = fs::symlink_metadata(path) else {
@@ -323,6 +772,14 @@ fn try_open_in_place(path: &Path) -> Result<Option<(File, u64)>> {
     };
     if !sym_meta.file_type().is_file() || sym_meta.permissions().readonly() {
         return Ok(None);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // Never mutate an inode with hard-linked aliases in place.
+        if sym_meta.nlink() != 1 {
+            return Ok(None);
+        }
     }
 
     match OpenOptions::new()
@@ -336,7 +793,10 @@ fn try_open_in_place(path: &Path) -> Result<Option<(File, u64)>> {
             {
                 use std::os::unix::fs::MetadataExt;
                 if let Ok(fd_meta) = file.metadata() {
-                    if fd_meta.dev() != sym_meta.dev() || fd_meta.ino() != sym_meta.ino() {
+                    if fd_meta.dev() != sym_meta.dev()
+                        || fd_meta.ino() != sym_meta.ino()
+                        || fd_meta.nlink() != 1
+                    {
                         return Ok(None);
                     }
                 }
@@ -356,88 +816,67 @@ fn try_open_in_place(path: &Path) -> Result<Option<(File, u64)>> {
     }
 }
 
-/// Seed a sibling `.par2_tmp` file with surviving bytes/slices from an existing
-/// target file and size it to `target_len`.
+/// Seed an exclusively created sibling temp file with surviving slices from `target_path`
+/// and any `override_slice_sources`, then size it to `target_len`.
+#[allow(clippy::too_many_arguments)]
 fn seed_temp_file(
     target_path: &Path,
-    temp_path: &Path,
+    dst: &mut File,
     file_info: &FileInfo,
     valid_slice_indices: &HashSet<usize>,
     block_positions: Option<&HashMap<u32, usize>>,
+    override_slice_sources: &HashMap<usize, (PathBuf, u64)>,
     slice_size: usize,
     aligned_valid: bool,
-) -> Result<File> {
+) -> Result<()> {
     let target_len = file_info.file_length.as_u64();
 
-    if valid_slice_indices.is_empty() || !target_path.exists() {
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(temp_path)
-            .map_err(|source| RepairError::FileCreateError {
-                file: temp_path.to_path_buf(),
-                source,
-            })?;
-        file.set_len(target_len)?;
-        return Ok(file);
+    if valid_slice_indices.is_empty() && override_slice_sources.is_empty() {
+        dst.set_len(target_len)?;
+        return Ok(());
     }
 
-    if aligned_valid {
-        let meta = fs::symlink_metadata(target_path);
-        let fast_copy_ok = meta
-            .as_ref()
-            .is_ok_and(|m| m.file_type().is_file() && !m.permissions().readonly())
-            && fs::copy(target_path, temp_path).is_ok();
-        if fast_copy_ok {
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(temp_path)
-                .map_err(|source| RepairError::FileOpenError {
-                    file: temp_path.to_path_buf(),
-                    source,
-                })?;
-            file.set_len(target_len)?;
-            return Ok(file);
+    if aligned_valid
+        && override_slice_sources.is_empty()
+        && fs::symlink_metadata(target_path).is_ok_and(|m| m.file_type().is_file())
+    {
+        let mut src = open_for_reading(target_path)?;
+        let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
+        let to_copy = src_len.min(target_len);
+        dst.set_len(target_len)?;
+        let mut buf = vec![0u8; STREAM_CHUNK_BYTES.min(to_copy.max(1) as usize)];
+        let mut remaining = to_copy;
+        while remaining > 0 {
+            let want = (remaining as usize).min(buf.len());
+            src.read_exact(&mut buf[..want])?;
+            dst.write_all(&buf[..want])?;
+            remaining -= want as u64;
         }
+        dst.flush()?;
+        return Ok(());
     }
 
-    // Stream surviving valid slices (handles displaced blocks, read-only sources, and symlinks).
-    let mut src = open_for_reading(target_path)?;
-    let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut dst = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(temp_path)
-        .map_err(|source| RepairError::FileCreateError {
-            file: temp_path.to_path_buf(),
-            source,
-        })?;
     dst.set_len(target_len)?;
-
     let buf_cap = slice_size.clamp(1, STREAM_CHUNK_BYTES);
     let mut buf = vec![0u8; buf_cap];
-    let mut valid_sorted: Vec<usize> = valid_slice_indices.iter().copied().collect();
-    valid_sorted.sort_unstable();
 
-    for slice_idx in valid_sorted {
-        let dst_off = (slice_idx * slice_size) as u64;
-        if dst_off >= target_len {
-            continue;
+    let copy_range = |src: &mut File,
+                      src_len: u64,
+                      src_off: u64,
+                      dst: &mut File,
+                      dst_off: u64,
+                      expected_len: usize,
+                      buf: &mut [u8]|
+     -> Result<()> {
+        if src_off >= src_len || dst_off >= target_len {
+            return Ok(());
         }
-        let expected_len = expected_slice_len(file_info, slice_idx, slice_size);
-        let src_off = block_positions
-            .and_then(|pos| pos.get(&(slice_idx as u32)))
-            .map(|&p| p as u64)
-            .unwrap_or(dst_off);
-        if src_off >= src_len {
-            continue;
+        let avail = ((src_len - src_off) as usize)
+            .min(expected_len)
+            .min((target_len - dst_off) as usize);
+        if avail == 0 {
+            return Ok(());
         }
-        let avail = ((src_len - src_off) as usize).min(expected_len);
         src.seek(SeekFrom::Start(src_off))?;
         dst.seek(SeekFrom::Start(dst_off))?;
         let mut remaining = avail;
@@ -447,9 +886,98 @@ fn seed_temp_file(
             dst.write_all(&buf[..want])?;
             remaining -= want;
         }
+        Ok(())
+    };
+
+    if !valid_slice_indices.is_empty() && target_path.exists() {
+        let mut src = open_for_reading(target_path)?;
+        let src_len = src.metadata().map(|m| m.len()).unwrap_or(0);
+        let mut valid_sorted: Vec<usize> = valid_slice_indices.iter().copied().collect();
+        valid_sorted.sort_unstable();
+        for slice_idx in valid_sorted {
+            if override_slice_sources.contains_key(&slice_idx) {
+                continue;
+            }
+            let dst_off = (slice_idx * slice_size) as u64;
+            let expected_len = expected_slice_len(file_info, slice_idx, slice_size);
+            let src_off = block_positions
+                .and_then(|pos| pos.get(&(slice_idx as u32)))
+                .map(|&p| p as u64)
+                .unwrap_or(dst_off);
+            copy_range(
+                &mut src,
+                src_len,
+                src_off,
+                dst,
+                dst_off,
+                expected_len,
+                &mut buf,
+            )?;
+        }
     }
+
+    if !override_slice_sources.is_empty() {
+        let mut override_sorted: Vec<usize> = override_slice_sources.keys().copied().collect();
+        override_sorted.sort_unstable();
+        let mut cached_src: Option<(PathBuf, File, u64)> = None;
+        for slice_idx in override_sorted {
+            let (ref src_path, src_off) = override_slice_sources[&slice_idx];
+            if cached_src.as_ref().is_none_or(|(p, _, _)| p != src_path) {
+                let f = open_for_reading(src_path)?;
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                cached_src = Some((src_path.clone(), f, len));
+            }
+            let (_, ref mut src, src_len) = cached_src.as_mut().expect("opened above");
+            let dst_off = (slice_idx * slice_size) as u64;
+            let expected_len = expected_slice_len(file_info, slice_idx, slice_size);
+            copy_range(src, *src_len, src_off, dst, dst_off, expected_len, &mut buf)?;
+        }
+    }
+
     dst.flush()?;
-    Ok(dst)
+    Ok(())
+}
+
+fn streamed_slice_checksum(
+    file: &mut File,
+    offset: u64,
+    actual_len: usize,
+    slice_size: usize,
+    chunk_buf: &mut [u8],
+) -> io::Result<(Md5Hash, Crc32Value)> {
+    file.seek(SeekFrom::Start(offset))?;
+    let mut md5 = Md5State::new();
+    let mut crc = crc32fast::Hasher::new();
+    let mut remaining = actual_len;
+    while remaining > 0 {
+        let want = remaining.min(chunk_buf.len());
+        file.read_exact(&mut chunk_buf[..want])?;
+        md5.update(&chunk_buf[..want]);
+        crc.update(&chunk_buf[..want]);
+        remaining -= want;
+    }
+    let zero_pad = slice_size.saturating_sub(actual_len);
+    if zero_pad > 0 {
+        md5.update_zero_pad(zero_pad);
+    }
+    let crc_val = crc_zero_pad(crc.finalize(), zero_pad);
+    Ok((md5.finalize(), Crc32Value::new(crc_val)))
+}
+
+fn streamed_slice_matches(
+    file: &mut File,
+    offset: u64,
+    actual_len: usize,
+    slice_size: usize,
+    expected_md5: Md5Hash,
+    expected_crc: Crc32Value,
+    chunk_buf: &mut [u8],
+) -> Result<bool> {
+    match streamed_slice_checksum(file, offset, actual_len, slice_size, chunk_buf) {
+        Ok((md5, crc)) => Ok(md5 == expected_md5 && crc == expected_crc),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn preserve_permissions_if_regular(source: &Path, temp: &Path) {
@@ -466,27 +994,23 @@ fn verify_file_ifsc_slices(
     file_info: &FileInfo,
     slice_indices: &[usize],
     recovery_set: &RecoverySetInfo,
+    chunk_cap: usize,
 ) -> Result<()> {
     let Some(ifsc) = recovery_set.file_slice_checksums.get(&file_info.file_id) else {
         return verify_file_full_md5(path, file_info);
     };
     let slice_size = recovery_set.slice_size.as_usize();
     let mut file = open_for_reading(path)?;
-    let mut buf = vec![0u8; slice_size];
+    let buf_len = slice_size.min(chunk_cap.max(1)).max(1);
+    let mut buf = vec![0u8; buf_len];
     for &local_idx in slice_indices {
         let Some(&(expected_md5, expected_crc)) = ifsc.slice_checksums.get(local_idx) else {
             return verify_file_full_md5(path, file_info);
         };
         let actual_len = expected_slice_len(file_info, local_idx, slice_size);
         let offset = (local_idx * slice_size) as u64;
-        file.seek(SeekFrom::Start(offset))?;
-        if actual_len > 0 {
-            file.read_exact(&mut buf[..actual_len])?;
-        }
-        if actual_len < slice_size {
-            buf[actual_len..slice_size].fill(0);
-        }
-        let (md5, crc) = compute_block_checksums(&buf[..slice_size]);
+        let (md5, crc) =
+            streamed_slice_checksum(&mut file, offset, actual_len, slice_size, &mut buf)?;
         if md5 != expected_md5 || crc != expected_crc {
             return Err(RepairError::ReconstructionFailed(format!(
                 "Reconstructed slice {} of {} failed IFSC checksum verification",
@@ -553,19 +1077,32 @@ pub(crate) fn reconstruct_and_write_files(
         });
     }
 
-    // Fast path: no missing slices, only truncation / displaced-block reassembly needed.
+    // Fast path: no missing slices, only truncation / extra-file / displaced-block reassembly needed.
     if k == 0 {
         return Ok(run_in_pool(threads, || {
-            targets
-                .par_iter()
-                .map(|target| {
-                    let res = repair_no_missing_slices(base_path, recovery_set, target);
-                    FileRepairOutcome {
-                        file_name: target.file_info.file_name.clone(),
-                        result: res,
-                    }
-                })
-                .collect()
+            if threads > 1 && targets.len() > 1 {
+                targets
+                    .par_iter()
+                    .map(|target| {
+                        let res = repair_no_missing_slices(base_path, recovery_set, target);
+                        FileRepairOutcome {
+                            file_name: target.file_info.file_name.clone(),
+                            result: res,
+                        }
+                    })
+                    .collect()
+            } else {
+                targets
+                    .iter()
+                    .map(|target| {
+                        let res = repair_no_missing_slices(base_path, recovery_set, target);
+                        FileRepairOutcome {
+                            file_name: target.file_info.file_name.clone(),
+                            result: res,
+                        }
+                    })
+                    .collect()
+            }
         }));
     }
 
@@ -592,6 +1129,7 @@ pub(crate) fn reconstruct_and_write_files(
     let prepared = prepare_sources_and_coeffs(
         base_path,
         recovery_set,
+        targets,
         &missing_global,
         validation_cache,
         block_positions_map,
@@ -677,6 +1215,7 @@ pub(crate) fn reconstruct_and_write_files(
             k,
             batch_cap,
             threads,
+            budget,
             &active_sources,
             &active_coeffs,
             &shared_files,
@@ -719,13 +1258,14 @@ fn choose_stripe_len(
 }
 
 fn run_in_pool<R: Send>(threads: usize, f: impl FnOnce() -> R + Send) -> R {
-    if threads <= 1 {
+    let target_threads = threads.max(1);
+    if target_threads == rayon::current_num_threads() {
         return f();
     }
-    if threads == rayon::current_num_threads() {
-        return f();
-    }
-    match rayon::ThreadPoolBuilder::new().num_threads(threads).build() {
+    match rayon::ThreadPoolBuilder::new()
+        .num_threads(target_threads)
+        .build()
+    {
         Ok(pool) => pool.install(f),
         Err(_) => f(),
     }
@@ -741,6 +1281,7 @@ struct PreparedSources {
 fn prepare_sources_and_coeffs(
     base_path: &Path,
     recovery_set: &RecoverySetInfo,
+    targets: &[RepairTarget<'_>],
     missing_global: &[usize],
     validation_cache: &ValidationCache,
     block_positions_map: &HashMap<crate::domain::FileId, HashMap<u32, usize>>,
@@ -801,27 +1342,70 @@ fn prepare_sources_and_coeffs(
         });
     }
 
+    let mut target_by_file_id: HashMap<crate::domain::FileId, &RepairTarget<'_>> =
+        HashMap::default();
+    for target in targets {
+        target_by_file_id.insert(target.file_info.file_id, target);
+    }
+
     let mut avail_global: Vec<usize> = Vec::new();
     let mut avail_sources: Vec<InputSource> = Vec::new();
     for file_info in &recovery_set.files {
-        let valid_slices = validation_cache
-            .get(&file_info.file_id)
-            .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
-        if valid_slices.is_empty() {
+        let target_opt = target_by_file_id.get(&file_info.file_id).copied();
+        let valid_slices = match target_opt {
+            Some(t) => t.valid_slice_indices,
+            None => validation_cache
+                .get(&file_info.file_id)
+                .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?,
+        };
+        let has_overrides = target_opt.is_some_and(|t| !t.override_slice_sources.is_empty());
+        if valid_slices.is_empty() && !has_overrides {
             continue;
         }
         let file_path = base_path.join(&file_info.file_name);
         let actual_file_size = fs::metadata(&file_path).map(|m| m.len()).unwrap_or(0);
-        if actual_file_size == 0 {
-            continue;
-        }
-        let file_idx = intern_path(&file_path);
-        let file_block_positions = block_positions_map.get(&file_info.file_id);
+        let target_file_idx = (actual_file_size > 0).then(|| intern_path(&file_path));
+        let file_block_positions = target_opt
+            .and_then(|t| t.block_positions)
+            .or_else(|| block_positions_map.get(&file_info.file_id));
 
         for slice_index in 0..file_info.slice_count.as_usize() {
+            if let Some((src_path, src_off)) =
+                target_opt.and_then(|t| t.override_slice_sources.get(&slice_index))
+            {
+                let src_len = fs::metadata(src_path).map(|m| m.len()).unwrap_or(0);
+                if *src_off >= src_len {
+                    continue;
+                }
+                let expected_len = expected_slice_len(file_info, slice_index, slice_size);
+                let actual_len = ((src_len - *src_off) as usize).min(expected_len);
+                if actual_len == 0 {
+                    continue;
+                }
+                let global_index = file_info
+                    .local_to_global(LocalSliceIndex::new(slice_index))
+                    .as_usize();
+                if global_index >= total_input_slices {
+                    continue;
+                }
+                let src_file_idx = intern_path(src_path);
+                avail_global.push(global_index);
+                avail_sources.push(InputSource {
+                    backing: SourceBacking::File {
+                        file_idx: src_file_idx,
+                        file_offset: *src_off,
+                    },
+                    actual_len,
+                });
+                continue;
+            }
+
             if !valid_slices.contains(&slice_index) {
                 continue;
             }
+            let Some(file_idx) = target_file_idx else {
+                continue;
+            };
             let offset = file_block_positions
                 .and_then(|pos| pos.get(&(slice_index as u32)))
                 .map(|&p| p as u64)
@@ -1947,16 +2531,21 @@ fn write_single_target_file(
     // 1) complete IFSC coverage (all valid slices + all reconstructed slices verified by IFSC)
     // 2) all valid slices sit at canonical aligned offsets within the existing file
     // 3) target is an existing non-symlink writable regular file
-    let can_try_in_place = complete_ifsc && aligned_valid && expected_len > 0 && {
-        fs::symlink_metadata(&target_path).is_ok_and(|meta| {
-            meta.file_type().is_file()
-                && target.valid_slice_indices.iter().all(|&idx| {
-                    let off = (idx * slice_size) as u64;
-                    let len = expected_slice_len(file_info, idx, slice_size) as u64;
-                    off + len <= meta.len()
-                })
-        })
-    };
+    let can_try_in_place = target.allow_in_place
+        && target.override_slice_sources.is_empty()
+        && complete_ifsc
+        && aligned_valid
+        && expected_len > 0
+        && {
+            fs::symlink_metadata(&target_path).is_ok_and(|meta| {
+                meta.file_type().is_file()
+                    && target.valid_slice_indices.iter().all(|&idx| {
+                        let off = (idx * slice_size) as u64;
+                        let len = expected_slice_len(file_info, idx, slice_size) as u64;
+                        off + len <= meta.len()
+                    })
+            })
+        };
 
     if can_try_in_place {
         if let Some((file, existing_len)) = try_open_in_place(&target_path)? {
@@ -1975,15 +2564,15 @@ fn write_single_target_file(
         }
     }
 
-    // Fallback: atomic sibling `.par2_tmp` creation + rename.
-    let temp_path = temp_path_for(&target_path);
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
-    let temp_file = seed_temp_file(
+    // Fallback: atomic exclusive sibling temp creation + rename.
+    let (temp_path, mut temp_file, mut temp_guard) = create_unique_temp_file(&target_path)?;
+    seed_temp_file(
         &target_path,
-        &temp_path,
+        &mut temp_file,
         file_info,
         target.valid_slice_indices,
         target.block_positions,
+        &target.override_slice_sources,
         slice_size,
         aligned_valid,
     )?;
@@ -1998,8 +2587,8 @@ fn write_single_target_file(
     )?;
     drop(temp_file);
 
-    // Full-file MD5 verification when IFSC is incomplete or valid slices were displaced.
-    if !complete_ifsc || !aligned_valid {
+    // Full-file MD5 verification when IFSC is incomplete, slices were displaced, or in-place was disallowed.
+    if !complete_ifsc || !aligned_valid || !target.allow_in_place {
         verify_file_full_md5(&temp_path, file_info)?;
     }
 
@@ -2082,7 +2671,11 @@ fn repair_no_missing_slices(
         slice_size,
     );
 
-    if complete_ifsc && aligned_valid {
+    if target.allow_in_place
+        && target.override_slice_sources.is_empty()
+        && complete_ifsc
+        && aligned_valid
+    {
         if let Some((file, existing_len)) = try_open_in_place(&target_path)? {
             if existing_len != expected_len {
                 file.set_len(expected_len)?;
@@ -2091,14 +2684,14 @@ fn repair_no_missing_slices(
         }
     }
 
-    let temp_path = temp_path_for(&target_path);
-    let mut temp_guard = TempFileGuard::new(temp_path.clone());
-    let temp_file = seed_temp_file(
+    let (temp_path, mut temp_file, mut temp_guard) = create_unique_temp_file(&target_path)?;
+    seed_temp_file(
         &target_path,
-        &temp_path,
+        &mut temp_file,
         file_info,
         target.valid_slice_indices,
         target.block_positions,
+        &target.override_slice_sources,
         slice_size,
         aligned_valid,
     )?;
@@ -2123,13 +2716,14 @@ fn run_multipass_repair(
     k: usize,
     batch_cap: usize,
     threads: usize,
+    budget: usize,
     active_sources: &[InputSource],
     active_coeffs: &[u16],
     shared_files: &SharedFiles,
     reporter: &dyn ProgressReporter,
 ) -> Result<Vec<FileRepairOutcome>> {
-    // Stage every target file into a sibling `.par2_tmp` before writing any reconstructed bytes,
-    // so originals remain untouched if reconstruction or verification fails mid-way.
+    // Stage every target file into an exclusive sibling `.par2_tmp` before writing any reconstructed
+    // bytes, so originals remain untouched if reconstruction or verification fails mid-way.
     struct TempTarget {
         target_path: PathBuf,
         temp_path: PathBuf,
@@ -2140,129 +2734,180 @@ fn run_multipass_repair(
         _guard: TempFileGuard,
         complete_ifsc: bool,
         aligned_valid: bool,
+        allow_in_place: bool,
     }
+
+    let use_output_cache = targets.len() > OUTPUT_HANDLE_CACHE_CAP;
+    let output_cache = use_output_cache.then(|| OutputFileCache::new(OUTPUT_HANDLE_CACHE_CAP));
 
     let mut temp_targets: Vec<TempTarget> = Vec::with_capacity(targets.len());
     for target in targets {
         let target_path = base_path.join(&target.file_info.file_name);
-        let temp_path = temp_path_for(&target_path);
-        let guard = TempFileGuard::new(temp_path.clone());
         let aligned_valid = all_valid_blocks_aligned(
             target.valid_slice_indices,
             target.block_positions,
             slice_size,
         );
         let complete_ifsc = has_complete_ifsc(recovery_set, target.file_info);
-        let file = seed_temp_file(
+        let (temp_path, mut file, guard) = create_unique_temp_file(&target_path)?;
+        seed_temp_file(
             &target_path,
-            &temp_path,
+            &mut file,
             target.file_info,
             target.valid_slice_indices,
             target.block_positions,
+            &target.override_slice_sources,
             slice_size,
             aligned_valid,
         )?;
+        let retained = if use_output_cache {
+            drop(file);
+            None
+        } else {
+            #[cfg(unix)]
+            {
+                Some(file)
+            }
+            #[cfg(not(unix))]
+            {
+                Some(std::sync::Mutex::new(file))
+            }
+        };
         temp_targets.push(TempTarget {
             target_path,
             temp_path,
-            #[cfg(unix)]
-            file: Some(file),
-            #[cfg(not(unix))]
-            file: Some(std::sync::Mutex::new(file)),
+            file: retained,
             _guard: guard,
             complete_ifsc,
             aligned_valid,
+            allow_in_place: target.allow_in_place && target.override_slice_sources.is_empty(),
         });
     }
 
-    let num_active = active_sources.len();
-    let precomputed = build_precomputed_tables(kernel, k, num_active, active_coeffs);
-    let num_passes = slice_size.div_ceil(stripe_len);
-    let first_pass_ranges = split_stripe_for_workers(stripe_len, threads, kernel.tile_align());
-    let max_rlen = first_pass_ranges
-        .iter()
-        .map(|&(r0, r1)| r1 - r0)
-        .max()
-        .unwrap_or(stripe_len);
+    {
+        let num_active = active_sources.len();
+        let precomputed = build_precomputed_tables(kernel, k, num_active, active_coeffs);
+        let num_passes = slice_size.div_ceil(stripe_len);
+        let first_pass_ranges = split_stripe_for_workers(stripe_len, threads, kernel.tile_align());
+        let max_rlen = first_pass_ranges
+            .iter()
+            .map(|&(r0, r1)| r1 - r0)
+            .max()
+            .unwrap_or(stripe_len);
 
-    // Allocate worker scratches ONCE across all passes!
-    let mut workers: Vec<WorkerScratch> = (0..first_pass_ranges.len())
-        .map(|_| WorkerScratch::new(kernel, k, max_rlen, batch_cap))
-        .collect();
-    let mut out_scratches: Vec<Vec<u8>> = (0..first_pass_ranges.len())
-        .map(|_| vec![0u8; max_rlen])
-        .collect();
+        // Allocate worker scratches ONCE across all passes.
+        let mut workers: Vec<WorkerScratch> = (0..first_pass_ranges.len())
+            .map(|_| WorkerScratch::new(kernel, k, max_rlen, batch_cap))
+            .collect();
+        let mut out_scratches: Vec<Vec<u8>> = (0..first_pass_ranges.len())
+            .map(|_| vec![0u8; max_rlen])
+            .collect();
 
-    reporter.report_computing_progress(0, num_passes);
-    run_in_pool(threads, || -> Result<()> {
-        for pass in 0..num_passes {
-            let c0 = pass * stripe_len;
-            let len = stripe_len.min(slice_size - c0);
-            let ranges = split_stripe_for_workers(len, threads, kernel.tile_align());
-            let active_workers = ranges.len();
+        reporter.report_computing_progress(0, num_passes);
+        run_in_pool(threads, || -> Result<()> {
+            for pass in 0..num_passes {
+                let c0 = pass * stripe_len;
+                let len = stripe_len.min(slice_size - c0);
+                // Clip first-pass worker bounds to the final stripe length so every worker range
+                // remains strictly `<= max_rlen` and never overflows preallocated `WorkerScratch`.
+                let ranges: Vec<(usize, usize)> = if len == stripe_len {
+                    first_pass_ranges.clone()
+                } else {
+                    first_pass_ranges
+                        .iter()
+                        .filter_map(|&(r0, r1)| (r0 < len).then_some((r0, r1.min(len))))
+                        .collect()
+                };
+                let active_workers = ranges.len();
 
-            let pass_res: Vec<Result<()>> = workers[..active_workers]
-                .par_iter_mut()
-                .zip(out_scratches[..active_workers].par_iter_mut())
-                .zip(ranges.par_iter())
-                .map(|((scratch, out_buf), &(r0, r1))| {
-                    let rlen = r1 - r0;
-                    if pass > 0 {
-                        scratch.reset_outputs(rlen);
-                    }
-                    scratch.compute_range(
-                        c0 + r0,
-                        rlen,
-                        active_sources,
-                        active_coeffs,
-                        &precomputed,
-                        shared_files,
-                    )?;
-                    let slice_off_in_slice = (c0 + r0) as u64;
-                    let out_slice = &mut out_buf[..rlen];
-                    for (out_idx, mt) in missing_targets.iter().enumerate() {
-                        scratch.finish_output_row(out_idx, out_slice);
-                        let avail_in_slice = mt.actual_len.saturating_sub(c0 + r0).min(rlen);
-                        if avail_in_slice > 0 {
-                            let file_off = mt.slice_offset + slice_off_in_slice;
-                            if let Some(ref handle) = temp_targets[mt.file_idx].file {
-                                write_all_at_file(handle, file_off, &out_slice[..avail_in_slice])?;
+                let pass_res: Vec<Result<()>> = workers[..active_workers]
+                    .par_iter_mut()
+                    .zip(out_scratches[..active_workers].par_iter_mut())
+                    .zip(ranges.par_iter())
+                    .map(|((scratch, out_buf), &(r0, r1))| {
+                        let rlen = r1 - r0;
+                        debug_assert!(rlen <= max_rlen);
+                        if pass > 0 {
+                            scratch.reset_outputs(rlen);
+                        }
+                        scratch.compute_range(
+                            c0 + r0,
+                            rlen,
+                            active_sources,
+                            active_coeffs,
+                            &precomputed,
+                            shared_files,
+                        )?;
+                        let slice_off_in_slice = (c0 + r0) as u64;
+                        let out_slice = &mut out_buf[..rlen];
+                        for (out_idx, mt) in missing_targets.iter().enumerate() {
+                            scratch.finish_output_row(out_idx, out_slice);
+                            let avail_in_slice = mt.actual_len.saturating_sub(c0 + r0).min(rlen);
+                            if avail_in_slice > 0 {
+                                let file_off = mt.slice_offset + slice_off_in_slice;
+                                if let Some(ref cache) = output_cache {
+                                    let handle = cache.get_or_open(
+                                        mt.file_idx,
+                                        &temp_targets[mt.file_idx].temp_path,
+                                    )?;
+                                    write_all_at_file(
+                                        &handle,
+                                        file_off,
+                                        &out_slice[..avail_in_slice],
+                                    )?;
+                                } else if let Some(ref handle) = temp_targets[mt.file_idx].file {
+                                    write_all_at_file(
+                                        handle,
+                                        file_off,
+                                        &out_slice[..avail_in_slice],
+                                    )?;
+                                }
+                            }
+                            // Ensure padding bytes beyond actual_len in the final slice are zero.
+                            if avail_in_slice < rlen
+                                && out_slice[avail_in_slice..rlen].iter().any(|&b| b != 0)
+                            {
+                                return Err(RepairError::ReconstructionFailed(format!(
+                                    "Reconstructed tail slice {} has non-zero padding bytes",
+                                    mt.local_slice_idx
+                                )));
                             }
                         }
-                        // Ensure padding bytes beyond actual_len in the final slice are zero.
-                        if avail_in_slice < rlen
-                            && out_slice[avail_in_slice..rlen].iter().any(|&b| b != 0)
-                        {
-                            return Err(RepairError::ReconstructionFailed(format!(
-                                "Reconstructed tail slice {} has non-zero padding bytes",
-                                mt.local_slice_idx
-                            )));
-                        }
-                    }
-                    Ok(())
-                })
-                .collect();
-            for res in pass_res {
-                res?;
+                        Ok(())
+                    })
+                    .collect();
+                for res in pass_res {
+                    res?;
+                }
+                reporter.report_computing_progress(pass + 1, num_passes);
             }
-            reporter.report_computing_progress(pass + 1, num_passes);
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
+    }
 
-    // Close open file descriptors before verifying & renaming temp files.
+    // Release cached write file descriptors before verifying & renaming temp files; reconstruction
+    // scratch and kernel tables have already been dropped above so verification stays within `-m`.
+    if let Some(cache) = output_cache {
+        cache.clear();
+    }
+    let verify_chunk_cap = slice_size
+        .clamp(1, STREAM_CHUNK_BYTES)
+        .min((budget / threads.max(1)).max(4096).min(slice_size.max(1)));
+    let verify_threads = (budget / verify_chunk_cap.max(1)).clamp(1, threads);
+
     let verify_and_land = |target: &RepairTarget<'_>, temp: &mut TempTarget| -> Result<()> {
         if let Some(handle) = temp.file.take() {
             #[cfg(unix)]
             let _ = handle.sync_data();
             drop(handle);
         }
-        let verify_res = if temp.complete_ifsc && temp.aligned_valid {
+        let verify_res = if temp.complete_ifsc && temp.aligned_valid && temp.allow_in_place {
             verify_file_ifsc_slices(
                 &temp.temp_path,
                 target.file_info,
                 &target.missing_local_slices,
                 recovery_set,
+                verify_chunk_cap,
             )
         } else {
             verify_file_full_md5(&temp.temp_path, target.file_info)
@@ -2274,8 +2919,8 @@ fn run_multipass_repair(
         Ok(())
     };
 
-    let outcomes: Vec<FileRepairOutcome> = run_in_pool(threads, || {
-        if temp_targets.len() > 1 {
+    let outcomes: Vec<FileRepairOutcome> = run_in_pool(verify_threads, || {
+        if verify_threads > 1 && temp_targets.len() > 1 {
             temp_targets
                 .par_iter_mut()
                 .enumerate()
@@ -2475,5 +3120,170 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn unique_temp_file_does_not_overwrite_or_follow_existing_par2_tmp() {
+        let temp = TempDir::new().expect("temp dir");
+        let target = temp.path().join("data.bin");
+        fs::write(&target, b"target").expect("write target");
+
+        let legacy_tmp = temp.path().join("data.bin.par2_tmp");
+        let external = temp.path().join("external.bin");
+        fs::write(&external, b"do not overwrite").expect("write external");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&external, &legacy_tmp).expect("symlink legacy_tmp");
+        #[cfg(not(unix))]
+        fs::write(&legacy_tmp, b"keep me").expect("write legacy_tmp");
+
+        {
+            let (tmp_path, mut tmp_file, guard) =
+                create_unique_temp_file(&target).expect("create_unique_temp_file");
+            assert_ne!(tmp_path, legacy_tmp);
+            tmp_file.write_all(b"repaired").expect("write temp");
+            drop(tmp_file);
+            assert!(tmp_path.exists());
+            drop(guard);
+            assert!(!tmp_path.exists(), "guard must clean up created temp file");
+        }
+
+        // Dropping or failing must never touch pre-existing `.par2_tmp` entries or symlink targets.
+        assert!(fs::symlink_metadata(&legacy_tmp).is_ok());
+        assert_eq!(
+            fs::read(&external).expect("read external"),
+            b"do not overwrite"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlinked_file_falls_back_from_in_place_open() {
+        let temp = TempDir::new().expect("temp dir");
+        let target = temp.path().join("primary.bin");
+        let backup = temp.path().join("backup_hardlink.bin");
+        fs::write(&target, b"shared inode bytes").expect("write target");
+        fs::hard_link(&target, &backup).expect("create hard link");
+
+        assert!(
+            try_open_in_place(&target)
+                .expect("try_open_in_place")
+                .is_none(),
+            "hardlinked target must not open in place"
+        );
+
+        fs::remove_file(&backup).expect("unlink backup");
+        assert!(
+            try_open_in_place(&target)
+                .expect("try_open_in_place after unlink")
+                .is_some(),
+            "single-link target should allow in-place open"
+        );
+    }
+
+    #[test]
+    fn streamed_ifsc_verification_matches_full_and_partial_slices() {
+        use crate::domain::{BlockCount, FileId, FileSize, GlobalSliceIndex};
+
+        let temp = TempDir::new().expect("temp dir");
+        let file_path = temp.path().join("streamed.bin");
+        let slice_size = 4096usize;
+        let partial_len = 1337usize;
+        let mut s0 = vec![0u8; slice_size];
+        let mut s1 = vec![0u8; partial_len];
+        for (i, b) in s0.iter_mut().enumerate() {
+            *b = ((i * 17 + 3) & 0xff) as u8;
+        }
+        for (i, b) in s1.iter_mut().enumerate() {
+            *b = ((i * 29 + 11) & 0xff) as u8;
+        }
+        let mut disk_bytes = s0.clone();
+        disk_bytes.extend_from_slice(&s1);
+        fs::write(&file_path, &disk_bytes).expect("write streamed");
+
+        let c0 = compute_block_checksums(&s0);
+        let c1 = compute_block_checksums_padded(&s1, slice_size);
+        let file_id = FileId::new([9u8; 16]);
+        let set_id = crate::domain::RecoverySetId::new([7u8; 16]);
+        let file_info = FileInfo {
+            file_id,
+            file_name: "streamed.bin".to_string(),
+            file_length: FileSize::new(disk_bytes.len() as u64),
+            md5_hash: Md5Hash::new([0u8; 16]),
+            md5_16k: Md5Hash::new([0u8; 16]),
+            slice_count: BlockCount::new(2),
+            global_slice_offset: GlobalSliceIndex::new(0),
+        };
+        let mut file_slice_checksums = HashMap::default();
+        file_slice_checksums.insert(
+            file_id,
+            crate::packets::InputFileSliceChecksumPacket {
+                length: 0,
+                md5: Md5Hash::new([0u8; 16]),
+                set_id,
+                file_id,
+                slice_checksums: vec![c0, c1],
+            },
+        );
+        let recovery_set = RecoverySetInfo {
+            set_id,
+            slice_size: crate::domain::BlockSize::new(slice_size as u64),
+            files: vec![file_info.clone()],
+            recovery_slices_metadata: Vec::new(),
+            file_slice_checksums,
+        };
+
+        // Tiny chunk cap forces multiple streaming chunks across both full and partial slices.
+        verify_file_ifsc_slices(&file_path, &file_info, &[0, 1], &recovery_set, 512)
+            .expect("streamed IFSC should match both full and zero-padded partial slices");
+
+        // Corrupt a byte inside the partial slice and ensure verification catches it.
+        disk_bytes[slice_size + 500] ^= 0xff;
+        fs::write(&file_path, &disk_bytes).expect("corrupt streamed");
+        assert!(
+            verify_file_ifsc_slices(&file_path, &file_info, &[0, 1], &recovery_set, 512).is_err()
+        );
+    }
+
+    #[test]
+    fn output_file_cache_bounds_open_handles_below_target_count() {
+        let temp = TempDir::new().expect("temp dir");
+        let cache = OutputFileCache::new(2);
+        let mut paths = Vec::new();
+        for i in 0..8 {
+            let p = temp.path().join(format!("out_{i}.tmp"));
+            fs::write(&p, [0u8; 16]).expect("seed");
+            paths.push(p);
+        }
+
+        for (i, p) in paths.iter().enumerate() {
+            let handle = cache.get_or_open(i, p).expect("open via cache");
+            let payload = [(i as u8) + 1; 4];
+            #[cfg(unix)]
+            write_all_at_file(&handle, 4, &payload).expect("write");
+            #[cfg(not(unix))]
+            write_all_at_file(&handle, 4, &payload).expect("write");
+            assert!(cache.cached_len() <= 2);
+        }
+        cache.clear();
+        assert_eq!(cache.cached_len(), 0);
+
+        for (i, p) in paths.iter().enumerate() {
+            let content = fs::read(p).expect("read back");
+            assert_eq!(&content[4..8], &[(i as u8) + 1; 4]);
+        }
+    }
+
+    #[test]
+    fn run_in_pool_one_forces_single_rayon_worker_thread() {
+        let workers = run_in_pool(1, || {
+            let mut tids: Vec<std::thread::ThreadId> = (0..32)
+                .into_par_iter()
+                .map(|_| std::thread::current().id())
+                .collect();
+            tids.sort_by_key(|id| format!("{id:?}"));
+            tids.dedup();
+            tids.len()
+        });
+        assert_eq!(workers, 1);
     }
 }

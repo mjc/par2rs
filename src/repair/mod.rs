@@ -336,7 +336,8 @@ impl RepairContext {
         if !meta.file_type().is_file() || meta.len() != file_info.file_length.as_u64() {
             return false;
         }
-        if striped::has_complete_ifsc(&self.recovery_set, file_info) {
+        if self.extra_files.is_empty() && striped::has_complete_ifsc(&self.recovery_set, file_info)
+        {
             let Some(valid) = valid_slice_indices else {
                 return false;
             };
@@ -369,9 +370,51 @@ impl RepairContext {
         // Report repair header
         self.reporter().report_repair_header();
 
-        // STEP 1: Identify all files needing repair and collect their missing slices
+        // STEP 1: Identify all files needing repair and collect their missing slices.
+        // When extra files were scanned, resolve true per-slice source provenance first so
+        // corrupt target bytes are never read or left in place when a valid slice came from
+        // an extra file.
+        let mut resolved_provenance: HashMap<FileId, striped::ResolvedFileProvenance> =
+            HashMap::default();
+        let mut effective_validation_cache = ValidationCache::new();
+        let mut effective_block_positions = HashMap::default();
+        if !self.extra_files.is_empty() {
+            for file_info in &self.recovery_set.files {
+                let status = file_status
+                    .get(&file_info.file_name)
+                    .unwrap_or(&FileStatus::Missing);
+                let valid_slice_indices = validation_cache
+                    .get(&file_info.file_id)
+                    .ok_or_else(|| RepairError::NoValidationCache(file_info.file_name.clone()))?;
+                let block_positions = block_positions_map.get(&file_info.file_id);
+                if *status == FileStatus::Present {
+                    effective_validation_cache
+                        .insert(file_info.file_id, valid_slice_indices.clone());
+                    if let Some(pos) = block_positions {
+                        effective_block_positions.insert(file_info.file_id, pos.clone());
+                    }
+                    continue;
+                }
+                let target_path = self.base_path.join(&file_info.file_name);
+                let resolved = striped::resolve_extra_file_provenance(
+                    &target_path,
+                    file_info,
+                    valid_slice_indices,
+                    block_positions,
+                    &self.recovery_set,
+                    &self.extra_files,
+                )?;
+                effective_validation_cache
+                    .insert(file_info.file_id, resolved.valid_on_target.clone());
+                effective_block_positions
+                    .insert(file_info.file_id, resolved.target_block_positions.clone());
+                resolved_provenance.insert(file_info.file_id, resolved);
+            }
+        }
+
         let mut repair_targets: Vec<striped::RepairTarget<'_>> = Vec::new();
         let mut verified_files = Vec::new();
+        let slice_size = self.recovery_set.slice_size.as_usize();
 
         for file_info in &self.recovery_set.files {
             let status = file_status
@@ -380,6 +423,34 @@ impl RepairContext {
 
             if *status == FileStatus::Present {
                 verified_files.push(file_info.file_name.clone());
+                continue;
+            }
+
+            if let Some(resolved) = resolved_provenance.get(&file_info.file_id) {
+                let target_valid = effective_validation_cache
+                    .get(&file_info.file_id)
+                    .expect("inserted above");
+                let target_positions = effective_block_positions.get(&file_info.file_id);
+                if resolved.missing_local_slices.is_empty()
+                    && resolved.override_slice_sources.is_empty()
+                    && self.is_file_verified_without_full_md5(
+                        file_info,
+                        Some(target_valid),
+                        target_positions,
+                    )
+                {
+                    verified_files.push(file_info.file_name.clone());
+                    continue;
+                }
+
+                repair_targets.push(striped::RepairTarget {
+                    file_info,
+                    missing_local_slices: resolved.missing_local_slices.clone(),
+                    valid_slice_indices: target_valid,
+                    block_positions: target_positions,
+                    override_slice_sources: resolved.override_slice_sources.clone(),
+                    allow_in_place: false,
+                });
                 continue;
             }
 
@@ -408,11 +479,15 @@ impl RepairContext {
                 file_info.file_name,
                 missing_slices.len()
             );
+            let aligned_valid =
+                striped::all_valid_blocks_aligned(valid_slice_indices, block_positions, slice_size);
             repair_targets.push(striped::RepairTarget {
                 file_info,
                 missing_local_slices: missing_slices,
                 valid_slice_indices,
                 block_positions,
+                override_slice_sources: HashMap::default(),
+                allow_in_place: self.extra_files.is_empty() && aligned_valid,
             });
         }
 
@@ -424,6 +499,17 @@ impl RepairContext {
             });
         }
 
+        let active_validation_cache = if self.extra_files.is_empty() {
+            validation_cache
+        } else {
+            &effective_validation_cache
+        };
+        let active_block_positions = if self.extra_files.is_empty() {
+            block_positions_map
+        } else {
+            &effective_block_positions
+        };
+
         // STEP 2 & 3: Reconstruct missing slices in bounded-memory striped passes,
         // verify reconstructed slices in memory against IFSC, and write back.
         let threads = self
@@ -434,8 +520,8 @@ impl RepairContext {
             &self.base_path,
             &self.recovery_set,
             &repair_targets,
-            validation_cache,
-            block_positions_map,
+            active_validation_cache,
+            active_block_positions,
             self.memory_limit,
             threads,
             self.reporter(),
@@ -691,7 +777,8 @@ pub fn repair_files_with_base_path_and_extra_files(
     if let Some(memory_limit) = verify_config.memory_limit {
         repair_builder = repair_builder.memory_limit(memory_limit);
     }
-    let repair_context = repair_builder.build()?;
+    let mut repair_context = repair_builder.build()?;
+    repair_context.set_extra_files(filtered_extra_files.clone());
 
     // Report statistics before starting
     repair_context
