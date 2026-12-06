@@ -5,7 +5,6 @@
 
 use crate::domain::Crc32Value;
 use rustc_hash::FxHashSet as HashSet;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -67,7 +66,7 @@ pub fn validate_slices_crc32_with_progress<P: AsRef<Path>>(
     _progress: &dyn crate::repair::ProgressReporter,
     _parallel_mode: bool,
 ) -> io::Result<HashSet<usize>> {
-    let mut file = File::open(file_path)?;
+    let mut file = super::ifsc::open_regular_file_nonblocking(file_path.as_ref())?;
     let mut buf = vec![0u8; slice_size];
     let mut valid = HashSet::default();
 
